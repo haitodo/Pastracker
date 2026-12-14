@@ -496,17 +496,40 @@ pub fn parse_billable_usage_response(resp_json: &str, now_ms: i64) -> Result<CfB
     })
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|v| v.max(0) as u64))
+            .or_else(|| n.as_f64().map(|v| v.max(0.0).round() as u64)),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Deserialize, Default)]
 struct GqlEnvelope {
     #[serde(default)]
     data: Option<GqlData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     errors: Vec<GqlError>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlError {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     message: String,
 }
 
@@ -518,139 +541,139 @@ struct GqlData {
 
 #[derive(Deserialize, Default)]
 struct GqlViewer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     accounts: Vec<GqlAccount>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlAccount {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     d1_daily: Vec<GqlD1DailyRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     d1_storage: Vec<GqlD1StorageRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     r2_ops_month: Vec<GqlR2OpsRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     r2_storage_month: Vec<GqlR2StorageRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     workers_today: Vec<GqlWorkersRow>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlD1DailyRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dimensions: GqlD1Dims,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     sum: GqlD1Sum,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlD1Dims {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     database_id: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlD1Sum {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     rows_read: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     rows_written: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlD1StorageRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dimensions: GqlD1Dims,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     max: GqlD1StorageMax,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlD1StorageMax {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     database_size_bytes: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlR2OpsRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dimensions: GqlR2OpsDims,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     sum: GqlR2OpsSum,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlR2OpsDims {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     action_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     bucket_name: String,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlR2OpsSum {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     requests: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlR2StorageRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dimensions: GqlR2StorageDims,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     max: GqlR2StorageMax,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlR2StorageDims {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     bucket_name: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlR2StorageMax {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     payload_size: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     metadata_size: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlWorkersRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dimensions: GqlWorkersDims,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     sum: GqlWorkersSum,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     quantiles: GqlWorkersQuantiles,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlWorkersDims {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     script_name: String,
 }
 
 #[derive(Deserialize, Default)]
 struct GqlWorkersSum {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     requests: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     errors: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     subrequests: Option<u64>,
 }
 
@@ -1684,5 +1707,53 @@ mod tests {
         assert_eq!(cpu.status, "ok");
         assert_eq!(report.overall_status, "warning");
         assert!(report.alerts.len() >= 2);
+    }
+
+    #[test]
+    fn parses_real_cloudflare_graphql_null_errors_and_null_subfields() {
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 14, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let cfg = CloudflareMonitorConfig {
+            account_id: "0123456789abcdef0123456789abcdef".to_string(),
+            has_api_token: true,
+            ..Default::default()
+        };
+
+        // Cloudflare's real GraphQL endpoint returns `"errors": null` on success, and may return `null` datasets/subfields
+        let real_like = serde_json::json!({
+            "data": {
+                "viewer": {
+                    "accounts": [{
+                        "d1Daily": [{
+                            "dimensions": { "date": "2026-12-14", "databaseId": null },
+                            "sum": { "rowsRead": 4200, "rowsWritten": 120.0 }
+                        }],
+                        "d1Storage": null,
+                        "r2OpsMonth": null,
+                        "r2StorageMonth": [{
+                            "dimensions": { "date": "2026-12-14", "bucketName": "pastracker-archive" },
+                            "max": { "payloadSize": 1024, "metadataSize": null }
+                        }],
+                        "workersToday": [{
+                            "dimensions": null,
+                            "sum": null,
+                            "quantiles": null
+                        }]
+                    }]
+                }
+            },
+            "errors": null
+        });
+
+        let report =
+            parse_graphql_usage_response(&real_like.to_string(), &cfg, now_ms, None, None).unwrap();
+        assert_eq!(report.source, "graphql");
+        assert!(report.warnings.is_empty());
+        let d1_read = report.metrics.iter().find(|m| m.id == "d1_rows_read").unwrap();
+        assert_eq!(d1_read.account_used, 4200);
+        let d1_write = report.metrics.iter().find(|m| m.id == "d1_rows_written").unwrap();
+        assert_eq!(d1_write.account_used, 120);
     }
 }
