@@ -1,1 +1,2 @@
 apps/android/gradlew text eol=lf
+apps/browser-extension/*.bat text eol=crlf

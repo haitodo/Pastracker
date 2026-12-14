@@ -22,9 +22,20 @@
 
 既存の拡張機能 ID を引き継ぐ場合は、ビルド前に従来の署名鍵が `apps/browser-extension/.keys/extension.pem` にあることを確認してください。鍵は Git 管理外で、存在しない場合はビルド時に新規生成されます。
 
-1. `pnpm build:browser` を実行します。開発用フォルダと配布用の ZIP・CRX が `apps/browser-extension/dist/` に生成されます。
-2. `chrome://extensions` または `edge://extensions` で開発者モードを有効にします。
-3. 「パッケージ化されていない拡張機能を読み込む」で **`apps/browser-extension/dist/unpacked/`** を指定します。以前の場所から読み込んでいた場合も、このフォルダを指定し直します。
+Windows では Node.js と pnpm を用意し、[apps/browser-extension/](apps/browser-extension/) にある BAT ファイルをダブルクリックします。初回ビルド時に依存関係が未導入なら pnpm でインストールし、ビルド完了後にエクスプローラーで `dist/` を開きます。
+
+| BAT ファイル | 動作 |
+|---|---|
+| [package.bat](apps/browser-extension/package.bat) | 署名済みの CRX、配布用の ZIP、展開版の `dist/unpacked/` をまとめて作成 |
+| [unpacked.bat](apps/browser-extension/unpacked.bat) | 展開版だけを作成。既存の CRX と ZIP は更新しません |
+| [install.bat](apps/browser-extension/install.bat) | 作成済みの展開版の場所、拡張機能 ID、手動での導入手順を表示 |
+
+コマンドラインからは `pnpm build:browser` で全形式、`pnpm --filter @pastracker/browser-extension build:unpacked` で展開版だけを作成できます。BAT ファイルに `--no-ui` を付けると、エクスプローラーを開かず、キー入力も待ちません。
+
+Chrome・Edge ではローカルの CRX を直接インストールできない場合があります。展開版は次の手順で読み込めます。
+
+1. `chrome://extensions` または `edge://extensions` で開発者モードを有効にします。
+2. 「パッケージ化されていない拡張機能を読み込む」で **`apps/browser-extension/dist/unpacked/`** を指定します。読み込み後もこのフォルダは残してください。
 
 Windows 版との連携に使う拡張機能 ID は `apps/browser-extension/dist/extension-id.txt` にあります。
 
