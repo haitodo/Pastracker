@@ -273,6 +273,9 @@ export interface NativeMessagingStatus {
   manifest_path: string;
   manifest_exists: boolean;
   extension_id: string;
+  bundled_extension_id: string | null;
+  extension_dir: string | null;
+  registration_error: string | null;
   registered_browsers: string[];
   linked_sources: LocalBrowserSourceInfo[];
 }

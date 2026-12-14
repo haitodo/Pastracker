@@ -12,7 +12,7 @@ const btnResume = document.getElementById("btn-resume") as HTMLButtonElement;
 const btnSync = document.getElementById("btn-sync") as HTMLButtonElement;
 const btnOptions = document.getElementById("btn-options") as HTMLButtonElement;
 
-let isNativeConnected = false;
+let isLocalMode = true;
 
 function formatTimeShort(ts: number | null): string {
   if (!ts) return "未同期";
@@ -30,10 +30,14 @@ function formatRemaining(pauseUntil: number | null): string {
 
 async function refresh() {
   const st = await chrome.runtime.sendMessage({ type: "GET_POPUP_STATE" });
-  isNativeConnected = Boolean(st.nativeConnected);
+  isLocalMode = st.connectionMode === "local_only";
 
   if (st.paused) {
     statusBadge.textContent = formatRemaining(st.pauseUntil);
+    statusBadge.style.color = "var(--warn)";
+    brandDot.style.background = "var(--warn)";
+  } else if (isLocalMode && !st.nativeConnected) {
+    statusBadge.textContent = "Windows 再接続待ち";
     statusBadge.style.color = "var(--warn)";
     brandDot.style.background = "var(--warn)";
   } else if (st.lastError) {
@@ -45,7 +49,7 @@ async function refresh() {
     statusBadge.style.color = "var(--ok)";
     brandDot.style.background = "var(--ok)";
   } else if (!st.hasConfig) {
-    statusBadge.textContent = "ローカル待機";
+    statusBadge.textContent = "クラウド未設定";
     statusBadge.style.color = "var(--warn)";
     brandDot.style.background = "var(--warn)";
   } else {
@@ -54,17 +58,16 @@ async function refresh() {
     brandDot.style.background = "var(--ok)";
   }
 
-  syncMeta.textContent = `未送信: ${st.pendingCount}件${st.lastError ? ` · ${st.lastError}` : ""}`;
-  lastSyncEl.textContent = `${st.nativeConnected ? "ローカル反映" : "同期"}: ${formatTimeShort(st.lastSyncAt)}`;
-  btnSync.textContent = st.nativeConnected ? "今すぐローカル反映" : "今すぐ同期";
+  syncMeta.textContent = `未送信: ${st.pendingCount}件${!isLocalMode && st.lastError ? ` · ${st.lastError}` : ""}`;
+  lastSyncEl.textContent = `${isLocalMode ? "ローカル反映" : "同期"}: ${formatTimeShort(st.lastSyncAt)}`;
+  btnSync.textContent = isLocalMode ? "今すぐローカル反映" : "今すぐ同期";
 
   if (st.domain) {
     curDomainEl.textContent = st.domain;
     if (st.isExcluded) {
       domainNoteEl.textContent = "パスワード管理ドメインのため自動的に記録対象外になります。";
-    } else if (st.nativeConnected) {
-      domainNoteEl.textContent =
-        "URL 内のトークンを自動除去し、Windows アプリ経由で E2EE 同期されます。";
+    } else if (isLocalMode) {
+      domainNoteEl.textContent = "この PC に記録します。クラウド同期は Windows 版の設定に従います。";
     } else {
       domainNoteEl.textContent = "URL 内のトークンを自動除去し、E2EE 暗号化して保護されます。";
     }
@@ -73,6 +76,9 @@ async function refresh() {
     domainNoteEl.textContent = "ブラウザ内部ページやシークレットタブは記録されません。";
   }
 
+  const hint = document.getElementById("connection-hint")!;
+  hint.hidden = !isLocalMode || st.nativeConnected;
+  hint.textContent = "Windows 版の設定でブラウザ連携を有効にしてください。保留した履歴は接続時に自動で反映します。";
   pauseButtons.style.display = st.paused ? "none" : "grid";
   btnResume.style.display = st.paused ? "block" : "none";
 }
@@ -101,12 +107,12 @@ btnSync.onclick = async () => {
   btnSync.disabled = false;
   await refresh();
   btnSync.textContent = res.error
-    ? `失敗: ${res.error}`
+    ? isLocalMode ? "未接続・自動で再試行します" : `失敗: ${res.error}`
     : res.via === "local"
       ? `Windows DB へ ${res.synced}件反映`
       : `${res.synced}件を E2EE 同期完了`;
   setTimeout(() => {
-    btnSync.textContent = isNativeConnected ? "今すぐローカル反映" : "今すぐ同期";
+    btnSync.textContent = isLocalMode ? "今すぐローカル反映" : "今すぐ同期";
   }, 2400);
 };
 btnOptions.onclick = () => chrome.runtime.openOptionsPage();

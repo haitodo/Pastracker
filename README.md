@@ -1,5 +1,16 @@
 # Pastracker
 
+## Windows と同じ PC のブラウザで使う
+
+1. Windows インストーラーの最初の画面で **「ブラウザ連携を有効にする」** にチェックを入れてインストールします。後から Windows 版の「設定」→「ブラウザ連携」でも有効にできます。
+2. Chrome では `chrome://extensions`、Edge では `edge://extensions` を開き、開発者モードを有効にします。「パッケージ化されていない拡張機能を読み込む」で、インストール先の **`browser-extension`** フォルダーを選びます。既定の場所は `%LOCALAPPDATA%\Programs\Pastracker\browser-extension` です。Windows 版の「ブラウザ連携」からパスをコピーできます。
+
+拡張機能はプロファイルごとに追加してください。初回はこの PC の過去 24 時間分の閲覧履歴を取り込み、以降は自動で反映します。拡張機能 ID、URL、トークン、暗号化キーの入力は不要です。拡張のポップアップで「Windows 連携中」、Windows 版の「ブラウザ連携」で最終反映時刻と累計件数を確認できます。
+
+接続できない間はブラウザに履歴を保留し、復旧後に再送します。すぐに試すには拡張の「今すぐローカル反映」を押します。Windows 版の「送信待ち」はクラウドへの送信待ち件数です。ほかの端末とも同期したい場合は Windows 版でクラウド同期を設定してください。
+
+Windows 版を更新すると同梱ファイルも更新されます。ブラウザの拡張機能画面で再読み込みしてください。以前に別の開発用フォルダーを読み込んだ場合、そのフォルダーはインストーラーの更新対象外です。
+
 ## フォルダ構成
 
 | フォルダ | 内容 |
@@ -37,13 +48,13 @@ Chrome・Edge ではローカルの CRX を直接インストールできない�
 1. `chrome://extensions` または `edge://extensions` で開発者モードを有効にします。
 2. 「パッケージ化されていない拡張機能を読み込む」で **`apps/browser-extension/dist/unpacked/`** を指定します。読み込み後もこのフォルダは残してください。
 
-Windows 版との連携に使う拡張機能 ID は `apps/browser-extension/dist/extension-id.txt` にあります。
+同梱版と異なる署名鍵の拡張を使う場合は、Windows 版の「設定」→「ブラウザ連携」→「詳細設定」で `apps/browser-extension/dist/extension-id.txt` の ID を登録します。
 
 ### Windows アプリ
 
 初回は Rust と Tauri v2 のビルド環境を用意し、リポジトリ直下で `pnpm install --frozen-lockfile` を実行します。
 
-次のコマンドで UI、Windows アプリ本体、ブラウザ連携用ホストをビルドし、日本語の NSIS インストーラーを作成します。
+次のコマンドで拡張機能、UI、Windows アプリ本体、ブラウザ連携用ホストをビルドし、日本語の NSIS インストーラーを作成します。拡張の公開鍵から求めた ID を本体に埋め込むため、更新版でも同じ `apps/browser-extension/.keys/extension.pem` を使ってください。署名用の秘密鍵は同梱されません。
 
 ```powershell
 pnpm build:windows
@@ -53,7 +64,7 @@ pnpm build:windows
 
 出力先は Cargo のターゲットディレクトリ内の `release\bundle\nsis` です。`CARGO_TARGET_DIR` や Cargo の `build.target-dir` を設定している場合はその設定を使い、未設定の場合はリポジトリ直下の `target\release\bundle\nsis` に出力します。
 
-インストール先の既定値は `%LOCALAPPDATA%\Programs\Pastracker` です。ログオン時の自動起動とブラウザ連携はアプリの設定画面から登録します。以前の実行ファイルで登録していた場合は、インストールしたアプリから再登録してください。アンインストール後も利用履歴は `%LOCALAPPDATA%\Pastracker` に残ります。
+インストール先の既定値は `%LOCALAPPDATA%\Programs\Pastracker` です。ログオン時の自動起動はアプリの設定画面から登録します。ブラウザ連携は初回はオフで、更新時には以前の選択を引き継ぎ、有効なら同梱版の ID で再登録します。アンインストール後も利用履歴は `%LOCALAPPDATA%\Pastracker` に残ります。
 
 ### API のローカル開発
 

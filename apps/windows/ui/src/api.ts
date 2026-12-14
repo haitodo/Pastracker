@@ -237,6 +237,10 @@ export async function registerLogonTask(highestAvailable: boolean): Promise<void
   await invoke("cmd_register_logon_task", { highestAvailable });
 }
 
+export function getNativeMessagingStatus(): Promise<NativeMessagingStatus> {
+  return invoke<NativeMessagingStatus>("cmd_get_native_messaging_status");
+}
+
 export async function registerNativeMessaging(
   extensionId?: string | null,
 ): Promise<NativeMessagingStatus> {

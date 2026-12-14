@@ -640,6 +640,15 @@ pub fn cmd_register_logon_task(highest_available: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn cmd_get_native_messaging_status(
+    state: State<'_, AppState>,
+) -> Result<NativeMessagingStatus, String> {
+    let data_dir = state.db_path.parent().ok_or("missing data directory")?;
+    let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
+    Ok(get_native_messaging_status(data_dir, &store))
+}
+
+#[tauri::command]
 pub fn cmd_register_native_messaging(
     state: State<'_, AppState>,
     extension_id: Option<String>,

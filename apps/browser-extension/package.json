@@ -18,6 +18,7 @@
   "devDependencies": {
     "@types/chrome": "^0.0.313",
     "esbuild": "^0.25.12",
+    "fake-indexeddb": "^6.2.9",
     "typescript": "^5.8.2",
     "vitest": "^3.1.1"
   }

@@ -7,12 +7,11 @@ import {
   getE2eeMasterKey,
   getSystemStatus,
   registerLogonTask,
-  registerNativeMessaging,
   runCloudArchive,
   saveSettings,
   triggerSyncNow,
-  unregisterNativeMessaging,
 } from "../api";
+import { BrowserIntegration } from "../components/BrowserIntegration";
 import { NavTabIcon } from "../components/NavIcons";
 import {
   clampSidebarConfigWidth,
@@ -189,9 +188,6 @@ export function SettingsView({
   const [archiveBusy, setArchiveBusy] = useState(false);
 
   const [exportMsg, setExportMsg] = useState<string | null>(null);
-  const [extIdInput, setExtIdInput] = useState("");
-  const [nmMsg, setNmMsg] = useState<string | null>(null);
-  const [nmBusy, setNmBusy] = useState(false);
 
   const [dryUrl, setDryUrl] = useState(
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&utm_source=x&access_token=secret123",
@@ -207,9 +203,6 @@ export function SettingsView({
       const s = await getSystemStatus();
       setStatus(s);
       setEndpoint((prev) => (prev ? prev : s.ingest_endpoint));
-      if (s.native_messaging?.extension_id) {
-        setExtIdInput(s.native_messaging.extension_id);
-      }
       onSyncedRef.current?.(s.health_alerts ?? []);
       if (s.has_app_sync_token && s.ingest_endpoint) {
         getCloudArchiveStatus()
@@ -285,34 +278,6 @@ export function SettingsView({
       );
     } catch (e) {
       setSaveMsg(`タスク登録エラー: ${String(e)}`);
-    }
-  };
-
-  const handleRegisterNativeMessaging = async () => {
-    setNmBusy(true);
-    try {
-      const res = await registerNativeMessaging(extIdInput.trim() || null);
-      await reloadStatus();
-      setNmMsg(
-        `ブラウザ拡張連携を登録しました（${res.registered_browsers.join(" / ")}）。拡張機能が自動的にローカル DB と直結します。`,
-      );
-    } catch (e) {
-      setNmMsg(`連携登録エラー: ${String(e)}`);
-    } finally {
-      setNmBusy(false);
-    }
-  };
-
-  const handleUnregisterNativeMessaging = async () => {
-    setNmBusy(true);
-    try {
-      await unregisterNativeMessaging();
-      await reloadStatus();
-      setNmMsg("ブラウザ拡張とのローカル連携（HKCU NativeMessagingHosts）を解除しました。");
-    } catch (e) {
-      setNmMsg(`連携解除エラー: ${String(e)}`);
-    } finally {
-      setNmBusy(false);
     }
   };
 
@@ -504,91 +469,7 @@ export function SettingsView({
       {/* 2. 収集・常駐セットアップ */}
       <div className="settings-group-head">収集・常駐セットアップ</div>
       <div className="settings-pair">
-        <div className="card">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-              marginBottom: 6,
-            }}
-          >
-            <h2 className="section-title" style={{ margin: 0 }}>
-              PC ブラウザ拡張とのローカル連携
-            </h2>
-            <span
-              className="status-pill mono"
-              style={{
-                color: status?.native_messaging?.registered
-                  ? "var(--status-live)"
-                  : "var(--text-muted)",
-              }}
-            >
-              {status?.native_messaging?.registered
-                ? `登録済 (${status.native_messaging.registered_browsers.join(" / ")})`
-                : "未登録"}
-            </span>
-          </div>
-          <p className="settings-description">
-            手動導入したブラウザ拡張機能と <code>pastracker-nmhost.exe</code>
-            （ローカルポート開放ゼロ）を直結し、閲覧ログを即座にローカル SQLite へ反映します。
-          </p>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 7, marginBottom: 8 }}>
-            <span className="kicker">許可する拡張機能 ID (allowed_origins)</span>
-            <input
-              className="search-input mono"
-              value={extIdInput}
-              onChange={(e) => setExtIdInput(e.target.value)}
-              placeholder="拡張機能 ID（a〜p の32文字 / extension-id.txt で確認）"
-            />
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="pill-btn primary"
-                disabled={nmBusy}
-                onClick={() => void handleRegisterNativeMessaging()}
-              >
-                {status?.native_messaging?.registered
-                  ? "ローカル連携を再登録"
-                  : "ローカル連携を登録"}
-              </button>
-              {status?.native_messaging?.registered && (
-                <button
-                  type="button"
-                  className="pill-btn"
-                  disabled={nmBusy}
-                  onClick={() => void handleUnregisterNativeMessaging()}
-                >
-                  連携を解除
-                </button>
-              )}
-            </div>
-          </div>
-
-          {status?.native_messaging && !status.native_messaging.host_exe_exists && (
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6 }}>
-              ※ ホスト予定パス: <code className="mono">{status.native_messaging.host_exe_path}</code>
-            </div>
-          )}
-
-          {(status?.native_messaging?.linked_sources.length ?? 0) > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 6 }}>
-              {status!.native_messaging!.linked_sources.map((src) => (
-                <div key={src.source_id} className="inspector-kpi-box">
-                  <div className="kicker">{src.name}</div>
-                  <div className="tabular" style={{ fontSize: 11.5, marginTop: 2 }}>
-                    最終受信: {formatTimestampJa(src.last_seen_at)} · 累計 {src.total_ingested}件
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {nmMsg && <div style={{ fontSize: 11.5, color: "var(--stamp-text)" }}>{nmMsg}</div>}
-        </div>
+        <BrowserIntegration initial={status?.native_messaging} />
 
         <div className="card">
           <h2 className="section-title">バックグラウンドでの記録</h2>

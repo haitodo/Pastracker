@@ -170,7 +170,7 @@ export async function idbAssignBatch(batchId: string, recordIds: string[]): Prom
 }
 
 export async function idbFinalizeBatch(
-  batchId: string,
+  batch: string | PendingLogRow[],
   rejected: Array<{ record_id: string; code: string; message: string }>,
 ): Promise<void> {
   const db = await openDb();
@@ -179,10 +179,7 @@ export async function idbFinalizeBatch(
     const tx = db.transaction(["pending_logs", "quarantine_logs"], "readwrite");
     const pStore = tx.objectStore("pending_logs");
     const qStore = tx.objectStore("quarantine_logs");
-    const idx = pStore.index("by_batch");
-    const req = idx.getAll(IDBKeyRange.only(batchId));
-    req.onsuccess = () => {
-      const rows = (req.result as PendingLogRow[]) ?? [];
+    const finalize = (rows: PendingLogRow[]) => {
       for (const row of rows) {
         const rej = rejMap.get(row.record_id);
         if (rej) {
@@ -191,6 +188,14 @@ export async function idbFinalizeBatch(
         pStore.delete(row.record_id);
       }
     };
+    if (typeof batch === "string") {
+      const req = pStore.index("by_batch").getAll(IDBKeyRange.only(batch));
+      req.onsuccess = () => finalize(req.result);
+    } else {
+      // Native messages acknowledge exactly the sent rows. A disconnected
+      // host must leave sessions editable for later checkpoints.
+      finalize(batch);
+    }
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

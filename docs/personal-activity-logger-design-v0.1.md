@@ -117,7 +117,7 @@ flowchart TD
 
   NMH -->|"直接書込 (WAL) & 一時停止/除外連動"| W_DB
   W_CORE -->|"WinHTTP 一本化バッチ Push (PC + ローカル拡張代理)"| ING
-  IDB -.->|"Windowsアプリ未導入PCのみフォールバック"| ING
+  IDB -.->|"拡張単体でクラウド送信する場合のみ"| ING
   A_CORE -->|OkHttp (ECH/CT) 6hバッチ Push| ING
   W_CORE <-->|"他端末差分 Pull (自PC・ローカル拡張除外) & メタ同期"| SYNC
   A_CORE <-->|オンデマンド差分 Pull & メタ同期| SYNC
@@ -182,8 +182,9 @@ Edge / Chrome / Brave / Vivaldi 向けに TypeScript（**`pnpm` 専用**）で�
    - 初回生成した RSA-2048 鍵（`apps/browser-extension/.keys/extension.pem`、Git 管理外）の公開鍵を `manifest.json` の `"key"` に固定埋め込みする。`apps/browser-extension/` で実行する `pnpm build:unpacked`（`dist/unpacked/`）、`pnpm build:zip`（`.zip`）、`pnpm build:crx`（署名済み CRX3）の**全形態で同一の 32 文字拡張機能 ID が維持**され、更新や読込方式の切替でも `IndexedDB` キュー・`source_id`・Native Messaging の `allowed_origins` が維持される。
 2. **拡張の強制自動登録禁止と Native Messaging ローカル優先直結**：
    - グループポリシー（`ExtensionInstallForcelist`）やブラウザの `External Extensions` / `User Data` への拡張機能自動インストールは一切実装せず、拡張の導入・更新は必ずユーザー自身が手動実施する。
-   - 同一 Windows PC 上での連携は、ローカル HTTP サーバー（待ち受けポート）を一切開かず、ユーザーが Windows アプリ設定画面で明示的に登録した `HKCU\Software\...\NativeMessagingHosts\dev.pastracker.nmhost` を通じて小型 Rust ホスト（`pastracker-nmhost.exe`）をオンデマンド起動する方式を採用する。
-   - これにより、① オフライン環境でも数秒以内にローカル SQLite (`pastracker.db` WAL) へ閲覧区間・訪問履歴・現在閲覧中タブが反映され、② 一時停止とドメイン除外ルールが Windows アプリと双方向連動し、③ クラウド送信が Windows アプリに一本化されて同一 PC 内のクラウド U ターン Pull（無駄な D1 `rows_read`）と拡張側のトークン設定が不要になる。Windows アプリが存在しない別 PC では従来の `POST /v1/ingest` クラウド直接送信へ自動フォールバックする。
+   - 同じ PC ではインストーラーか Windows 版の設定で「ブラウザ連携を有効にする」を選ぶ。Windows 版は同梱拡張の ID だけを `allowed_origins` に指定し、`HKCU\Software\...\NativeMessagingHosts\dev.pastracker.nmhost` にホストを登録する。ブラウザが必要なときだけ `pastracker-nmhost.exe` を起動する。ローカル HTTP サーバーは使用しない。
+   - 新規プロファイルは `local_only` で開始する。拡張機能の追加時とブラウザの起動時に自動接続し、閲覧区間・訪問履歴・現在のタブをローカル SQLite に反映する。Windows 側は連携済みプロファイルをクラウドからの差分取得対象から除外するため、拡張は接続を失ってもクラウドに送信しない。未反映の記録は IndexedDB に保留し、通常の送信に加えて `chrome.alarms` で再試行する。
+   - 拡張単体での直接送信は `cloud_only` で選択できる。旧 `auto` のうち、クラウド接続情報が揃い、Windows と接続した実績のないプロファイルのみ、初回の接続成功まで従来の送信設定を維持する。Windows から応答があれば `local_only` に固定する。
 3. **フォーカス漏れ・`Win+L` ロック・SPA 旧タイトル・履歴切り捨て対策**：
    - `chrome.idle.onStateChanged`（`locked` 即時クローズ、`idle` 時の `getLastFocused` 確認）＋開区間中のみの5分 `chrome.alarms` チェックポイント＋分析時の **OS 側ブラウザ `app_sessions` との時間積集合クリップ** により、フォーカスイベント取りこぼしによる過大計上を完全に防ぐ。
    - SPA 遷移時は URL 変化直後の旧タイトルを保留し、`changeInfo.title` 更新イベントで確定させる。`history.search` は5秒の確定猶予（`now - 5000ms`）を置き、`maxResults: 500` の `endTime` 逆方向ページング＋ `getVisits` 範囲フィルタ＋ `UUIDv5` 決定的 `record_id` で取りこぼしゼロを実現する（初回バックフィル既定は過去24時間）。
@@ -432,7 +433,7 @@ sequenceDiagram
 
 ### 10.3 各端末への手動導入・更新規約
 
-- **Windows 版（Tauri v2）**：`pnpm build:windows` で本体と Native Messaging ホストを同梱した NSIS インストーラーを作成する。現在のユーザー向けに、既定で `%LOCALAPPDATA%\Programs\Pastracker` へインストールする。自動起動とブラウザ連携は設定画面で明示的に登録する。アンインストール時はこのインストール先を参照する登録を解除し、利用履歴は保持する。
+- **Windows 版（Tauri v2）**　`pnpm build:windows` で拡張をビルドし、公開鍵に対応する ID を本体に埋め込む。NSIS は本体、Native Messaging ホスト、展開版拡張を既定で `%LOCALAPPDATA%\Programs\Pastracker` に配置する。初回のブラウザ連携はオフで、選択した場合に限り、ファイル配置後に `--register-browser` で登録する。更新時は以前のホストの登録先を確認し、有効なら同梱版の ID と新しい配置先で再登録する。自動起動はアプリの設定から登録する。アンインストール時はこのインストール先を参照する登録を解除し、利用履歴は保持する。
 - **PC ブラウザ拡張**：リポジトリ直下で `pnpm build:browser` を実行し、開発者モード用ディレクトリ（`apps/browser-extension/dist/unpacked/`）とパッケージ（`.zip` / `.crx`）を出力する。**インストールおよび更新は必ずユーザーが手動でブラウザ上から実施する（レジストリやポリシーによる自動登録は一切行わない）**。
 - **Android 17 版**：固定署名鍵で署名した 16KB アライン済みリリース APK を USB `adb install -r`（または本人限定 Google Play 内部テストトラック／手動導入）でインストールし、アプリ内ヘルスチェック画面から4つの OS 設定（利用状況アクセス・自動休止除外・バッテリー制限なし・バックグラウンド許可）を有効化する。
 

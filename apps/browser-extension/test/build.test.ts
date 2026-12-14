@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -29,6 +30,8 @@ describe("Browser extension manual-install & dual packaging verification", () =>
     expect(fs.existsSync(extIdPath)).toBe(true);
     const extId = fs.readFileSync(extIdPath, "utf8").trim();
     expect(extId).toMatch(/^[a-p]{32}$/);
+    const digest = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex");
+    expect(extId).toBe(digest.slice(0, 32).replace(/./g, (n) => "abcdefghijklmnop"[parseInt(n, 16)]));
 
     const zipPath = path.join(DIST, "pastracker-browser-ext-v0.1.0.zip");
     expect(fs.existsSync(zipPath)).toBe(true);

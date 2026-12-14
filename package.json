@@ -13,7 +13,7 @@
     "test:api": "pnpm --filter @pastracker/api test",
     "build:browser": "pnpm --filter @pastracker/browser-extension build:all",
     "build:ui": "pnpm --filter @pastracker/windows-ui build",
-    "build:windows": "pnpm build:ui && cargo build --locked --release -p pastracker-windows-tauri -p pastracker-nmhost && node apps/windows/scripts/bundle.mjs",
+    "build:windows": "pnpm build:browser && pnpm build:ui && node apps/windows/scripts/bundle.mjs",
     "typecheck": "pnpm -r typecheck"
   }
 }

@@ -4,6 +4,7 @@ import {
   type EncryptedIngestRecord,
   PrivacyEngine,
 } from "@pastracker/privacy-engine";
+import { connectionMode, hasCloudConfig, type ConnectionMode } from "./connection";
 import {
   idbAddPausedInterval,
   idbAssignBatch,
@@ -22,14 +23,12 @@ import {
 const NATIVE_HOST_NAME = "dev.pastracker.nmhost";
 const ALARM_CHECKPOINT = "session_checkpoint";
 const ALARM_SYNC = "sync_batch";
+const ALARM_LOCAL_RETRY = "retry_windows";
 const ALARM_RESUME = "pause_auto_resume";
 const SAFE_LAG_MS = 5_000;
 const MAX_INTERVAL_MS = 86_400_000;
 const MAX_BATCH_BYTES = 240 * 1024;
 const LOCAL_FLUSH_DEBOUNCE_MS = 2_500;
-const NATIVE_DISCOVERY_COOLDOWN_MS = 5 * 60_000;
-
-export type ConnectionMode = "auto" | "local_only" | "cloud_only";
 
 interface ExtensionSettings {
   source_id: string;
@@ -69,13 +68,13 @@ interface NativeHostResponse {
 const privacyEngine = new PrivacyEngine(DEFAULT_PRIVACY_RULES);
 
 let transitionQueue: Promise<void> = Promise.resolve();
-function enqueueTransition(task: () => Promise<void>): void {
-  transitionQueue = transitionQueue.then(task).catch(() => {});
+function enqueueTransition(task: () => Promise<void>, onError: (err: unknown) => void = () => {}) {
+  transitionQueue = transitionQueue.then(task).catch(onError);
 }
 
 let syncInFlight = false;
 let localFlushTimer: ReturnType<typeof setTimeout> | null = null;
-let lastNativeMissAt = 0;
+let nextLegacyProbeAt = 0;
 
 function sendNativeHostMessage(
   payload: Record<string, unknown>,
@@ -132,10 +131,7 @@ async function loadSettings(): Promise<ExtensionSettings> {
     sourceId = (await idbGetKv<string>("source_id")) ?? crypto.randomUUID();
     await idbSetKv("source_id", sourceId);
   }
-  const mode: ConnectionMode =
-    cur?.connection_mode === "local_only" || cur?.connection_mode === "cloud_only"
-      ? cur.connection_mode
-      : "auto";
+  const mode = connectionMode(cur);
   const merged: ExtensionSettings = {
     source_id: sourceId,
     connection_mode: mode,
@@ -152,7 +148,7 @@ async function loadSettings(): Promise<ExtensionSettings> {
     last_sync_at: cur?.last_sync_at ?? null,
     last_error: cur?.last_error ?? null,
   };
-  if (!cur?.source_id) {
+  if (!cur?.source_id || cur.connection_mode !== mode) {
     await chrome.storage.local.set({ pastracker_settings: merged });
   }
   return merged;
@@ -180,7 +176,12 @@ async function applyNativeHostState(
   resp: NativeHostResponse,
   nowMs: number,
 ): Promise<void> {
+  // Once Windows has acknowledged this source it excludes it from cloud
+  // downloads. Never divert a later batch from this source to the cloud.
+  settings.connection_mode = "local_only";
   settings.native_connected = true;
+  nextLegacyProbeAt = 0;
+  settings.last_error = null;
   if (resp.host_version) {
     settings.native_host_version = resp.host_version;
   }
@@ -213,6 +214,24 @@ async function applyNativeHostState(
   }
 }
 
+async function markHostUnavailable(settings: ExtensionSettings, reason: string | null): Promise<void> {
+  const wasConnected = settings.native_connected;
+  settings.native_connected = false;
+  if (settings.connection_mode === "local_only") {
+    settings.last_error = reason ?? "Windows に接続できません";
+    // A named alarm survives MV3 worker suspension. Repeated tab changes or
+    // opening the popup must not keep postponing a scheduled retry.
+    if (!(await chrome.alarms.get(ALARM_LOCAL_RETRY))) {
+      await chrome.alarms.create(ALARM_LOCAL_RETRY, { delayInMinutes: wasConnected ? 1 : 5 });
+    }
+  } else {
+    // Older standalone profiles do not need periodic Windows wakeups.
+    nextLegacyProbeAt = Date.now() + 5 * 60_000;
+  }
+  await saveSettings(settings);
+  await updateBadge(settings);
+}
+
 function scheduleDebouncedLocalFlush(): void {
   if (localFlushTimer !== null) {
     clearTimeout(localFlushTimer);
@@ -220,11 +239,6 @@ function scheduleDebouncedLocalFlush(): void {
   localFlushTimer = setTimeout(() => {
     localFlushTimer = null;
     enqueueTransition(async () => {
-      const s = await loadSettings();
-      if (s.connection_mode === "cloud_only") return;
-      if (!s.native_connected && Date.now() - lastNativeMissAt < NATIVE_DISCOVERY_COOLDOWN_MS) {
-        return;
-      }
       await syncPendingToLocalHost(false);
     });
   }, LOCAL_FLUSH_DEBOUNCE_MS);
@@ -540,7 +554,9 @@ async function syncPendingToLocalHost(
   if (
     !forceProbe &&
     !initialSettings.native_connected &&
-    Date.now() - lastNativeMissAt < NATIVE_DISCOVERY_COOLDOWN_MS
+    (initialSettings.connection_mode === "auto"
+      ? Date.now() < nextLegacyProbeAt
+      : await chrome.alarms.get(ALARM_LOCAL_RETRY))
   ) {
     return { localAvailable: false, synced: 0, error: null };
   }
@@ -572,29 +588,13 @@ async function syncPendingToLocalHost(
         break;
       }
 
-      let batchId: string | null = null;
-      let batchRows: PendingLogRow[] = [];
-
-      if (pending.length > 0) {
-        const existingBid = pending.find((r) => r.assigned_batch_id)?.assigned_batch_id;
-        batchId = existingBid ?? crypto.randomUUID();
-        if (existingBid) {
-          batchRows = pending.filter((r) => r.assigned_batch_id === batchId);
-        } else {
-          let approxBytes = 512;
-          for (const r of pending) {
-            const itemLen = JSON.stringify(r.payload).length;
-            if (batchRows.length > 0 && approxBytes + itemLen > MAX_BATCH_BYTES) {
-              break;
-            }
-            approxBytes += itemLen + 2;
-            batchRows.push(r);
-          }
-          await idbAssignBatch(
-            batchId,
-            batchRows.map((r) => r.record_id),
-          );
-        }
+      const batchRows: PendingLogRow[] = [];
+      let approxBytes = 512;
+      for (const r of pending) {
+        const itemLen = JSON.stringify(r.payload).length;
+        if (batchRows.length > 0 && approxBytes + itemLen > MAX_BATCH_BYTES) break;
+        approxBytes += itemLen + 2;
+        batchRows.push(r);
       }
 
       const stepNow = Date.now();
@@ -610,16 +610,7 @@ async function syncPendingToLocalHost(
       });
 
       if (!resp || !resp.ok) {
-        lastNativeMissAt = Date.now();
-        settings.native_connected = false;
-        if (settings.connection_mode === "local_only") {
-          settings.last_error =
-            resp?.error ??
-            error ??
-            "Windows ローカル連携ホストが見つかりません（Windows アプリの「設定」から連携登録してください）";
-        }
-        await saveSettings(settings);
-        await updateBadge(settings);
+        await markHostUnavailable(settings, resp?.error ?? error);
         return {
           localAvailable: false,
           synced: totalSynced,
@@ -628,12 +619,13 @@ async function syncPendingToLocalHost(
       }
 
       sentAtLeastOnce = true;
-      lastNativeMissAt = 0;
-      if (batchId) {
-        await idbFinalizeBatch(batchId, resp.rejected ?? []);
+      if (settings.connection_mode === "auto") {
+        settings.connection_mode = "local_only";
+        await saveSettings(settings);
       }
-      totalSynced += resp.accepted_count ?? batchRows.length;
+      if (batchRows.length) await idbFinalizeBatch(batchRows, resp.rejected ?? []);
       await applyNativeHostState(settings, resp, stepNow);
+      totalSynced += resp.accepted_count ?? batchRows.length;
 
       if (batchRows.length === 0) {
         break;
@@ -645,6 +637,8 @@ async function syncPendingToLocalHost(
     settings.last_error = null;
     await saveSettings(settings);
     await updateBadge(settings);
+    await chrome.alarms.clear(ALARM_LOCAL_RETRY);
+    if (await idbPendingCount()) scheduleDebouncedLocalFlush();
     return { localAvailable: true, synced: totalSynced, error: null };
   } finally {
     syncInFlight = false;
@@ -742,14 +736,14 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
     await harvestHistoryDiff();
     const nowMs = Date.now();
     const settings = await checkAndAutoResume(nowMs);
+    if (settings.connection_mode === "local_only") {
+      return { synced: 0, error: "Windows の再接続を待っています" };
+    }
     const baseUrl = normalizeCloudBaseUrl(settings.ingest_endpoint);
     if (!baseUrl || !settings.ingest_token.trim() || !settings.e2ee_master_key.trim()) {
       return {
         synced: 0,
-        error:
-          settings.connection_mode === "cloud_only"
-            ? "クラウド同期先 URL・トークン・E2EE マスターキーのいずれかが未設定です"
-            : "Windows ローカル連携が未登録、かつクラウド設定も未入力です",
+        error: "クラウド同期先 URL・トークン・E2EE マスターキーのいずれかが未設定です",
       };
     }
 
@@ -899,16 +893,12 @@ async function syncNowUnified(
     if (localRes.localAvailable) {
       return { synced: localRes.synced, via: "local", error: null };
     }
-    if (settings.connection_mode === "local_only") {
+    // An earlier page in this same attempt may already have been committed.
+    if (settings.connection_mode === "local_only" || (await loadSettings()).connection_mode === "local_only") {
       return { synced: localRes.synced, via: "none", error: localRes.error };
     }
   }
-  const hasCloud = Boolean(
-    normalizeCloudBaseUrl(settings.ingest_endpoint) &&
-      settings.ingest_token.trim() &&
-      settings.e2ee_master_key.trim(),
-  );
-  if (!hasCloud && !forceLocalProbe) {
+  if (!hasCloudConfig(settings) && !forceLocalProbe) {
     return { synced: 0, via: "none", error: null };
   }
   const cloudRes = await syncPendingToCloud();
@@ -921,24 +911,27 @@ async function syncNowUnified(
 
 // ---------- MV3 Event Listeners ----------
 
-chrome.runtime.onInstalled.addListener(() => {
+function initializeCollector() {
   chrome.alarms.create(ALARM_SYNC, { periodInMinutes: 360 });
   chrome.idle.setDetectionInterval(60);
   enqueueTransition(async () => {
-    await syncPendingToLocalHost(true);
+    const settings = await loadSettings();
+    if (settings.connection_mode === "cloud_only") {
+      await chrome.alarms.clear(ALARM_LOCAL_RETRY);
+      await harvestHistoryDiff();
+    } else {
+      await syncPendingToLocalHost(true);
+    }
+    const win = await chrome.windows.getLastFocused({ populate: true }).catch(() => null);
+    if (win?.focused && !win.incognito) {
+      await startSessionFromTab(win.tabs?.find((tab) => tab.active), Date.now());
+    }
+    await updateBadge(await loadSettings());
   });
-});
+}
 
-chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create(ALARM_SYNC, { periodInMinutes: 360 });
-  chrome.idle.setDetectionInterval(60);
-  enqueueTransition(async () => {
-    await harvestHistoryDiff();
-    await syncPendingToLocalHost(true);
-    const s = await loadSettings();
-    await updateBadge(s);
-  });
-});
+chrome.runtime.onInstalled.addListener(initializeCollector);
+chrome.runtime.onStartup.addListener(initializeCollector);
 
 chrome.tabs.onActivated.addListener((info) => {
   enqueueTransition(async () => {
@@ -1023,6 +1016,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       }
       await checkpointActiveSession(Date.now());
     });
+  } else if (alarm.name === ALARM_LOCAL_RETRY) {
+    enqueueTransition(async () => {
+      await syncPendingToLocalHost(true);
+    });
   } else if (alarm.name === ALARM_SYNC) {
     enqueueTransition(async () => {
       await syncNowUnified(false);
@@ -1044,37 +1041,40 @@ function extractRawHostname(urlStr: string): string | null {
   }
 }
 
-// Popup & Options messaging API
+async function probeHost(settings: ExtensionSettings) {
+  if (settings.connection_mode === "cloud_only") {
+    return { ok: false, message: "Windows 連携を選んで設定を保存してください。" };
+  }
+  const nowMs = Date.now();
+  const { resp, error } = await sendNativeHostMessage({
+    protocol_version: 1,
+    type: "ping",
+    source_id: settings.source_id,
+    browser_family: detectBrowserFamily() ?? "edge",
+    now_ms: nowMs,
+  });
+  if (!resp?.ok) {
+    await markHostUnavailable(settings, resp?.error ?? error);
+    return {
+      ok: false,
+      message: "未接続です。Windows 版の設定でブラウザ連携を有効にしてください。",
+    };
+  }
+  const reconnecting = !settings.native_connected;
+  await applyNativeHostState(settings, resp, nowMs);
+  await saveSettings(settings);
+  await updateBadge(settings);
+  if (reconnecting) scheduleDebouncedLocalFlush();
+  return { ok: true, message: "Windows ローカル連携 OK" };
+}
+
+// Serialize UI operations with tab events so a stale snapshot cannot undo a
+// first successful pairing or send the same queue through two transports.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
+  enqueueTransition(async () => {
     if (msg.type === "GET_POPUP_STATE") {
-      const nowMs = Date.now();
-      let settings = await checkAndAutoResume(nowMs);
-
-      if (settings.connection_mode !== "cloud_only") {
-        const bf = detectBrowserFamily() ?? "edge";
-        const { resp } = await sendNativeHostMessage({
-          protocol_version: 1,
-          type: "ping",
-          source_id: settings.source_id,
-          browser_family: bf,
-          now_ms: nowMs,
-        });
-        if (resp?.ok) {
-          lastNativeMissAt = 0;
-          await applyNativeHostState(settings, resp, nowMs);
-          await saveSettings(settings);
-          await updateBadge(settings);
-        } else {
-          lastNativeMissAt = nowMs;
-          if (settings.native_connected) {
-            settings.native_connected = false;
-            await saveSettings(settings);
-          }
-        }
-      }
-
-      settings = await loadSettings();
+      const settings = await checkAndAutoResume(Date.now());
+      if (settings.connection_mode !== "cloud_only") await probeHost(settings);
       const [pendingCount, quarantineCount] = await Promise.all([
         idbPendingCount(),
         idbQuarantineCount(),
@@ -1089,22 +1089,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           isExcluded = privacyEngine.isDomainExcluded(rawHost);
         }
       }
-      const hasCloudConfig = Boolean(
-        normalizeCloudBaseUrl(settings.ingest_endpoint) &&
-          settings.ingest_token.trim() &&
-          settings.e2ee_master_key.trim(),
-      );
       sendResponse({
         paused: settings.pause_started_at !== null,
         pauseUntil: settings.pause_until,
         pendingCount,
         quarantineCount,
-        lastSyncAt: settings.native_connected ? settings.last_local_sync_at : settings.last_sync_at,
+        lastSyncAt: settings.connection_mode === "local_only" ? settings.last_local_sync_at : settings.last_sync_at,
         lastError: settings.last_error,
         nativeConnected: settings.native_connected && settings.connection_mode !== "cloud_only",
         connectionMode: settings.connection_mode,
-        hasConfig:
-          (settings.native_connected && settings.connection_mode !== "cloud_only") || hasCloudConfig,
+        hasConfig: settings.connection_mode !== "local_only" && hasCloudConfig(settings),
         domain,
         isExcluded,
       });
@@ -1160,33 +1154,34 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       sendResponse({ ok: true });
     } else if (msg.type === "TEST_LOCAL_HOST") {
-      const nowMs = Date.now();
-      const settings = await loadSettings();
-      const bf = detectBrowserFamily() ?? "edge";
-      const { resp, error } = await sendNativeHostMessage({
-        protocol_version: 1,
-        type: "ping",
-        source_id: settings.source_id,
-        browser_family: bf,
-        now_ms: nowMs,
-      });
-      if (resp?.ok) {
-        lastNativeMissAt = 0;
-        await applyNativeHostState(settings, resp, nowMs);
-        await saveSettings(settings);
-        await updateBadge(settings);
-        sendResponse({
-          ok: true,
-          message: `Windows ローカル連携 OK（Host v${resp.host_version ?? "0.1.0"}）`,
-        });
-      } else {
-        settings.native_connected = false;
-        await saveSettings(settings);
-        sendResponse({
-          ok: false,
-          message: `未接続 (${resp?.error ?? error ?? "host not found"}): Windows アプリの「設定」からブラウザ拡張連携を登録してください`,
-        });
+      sendResponse(await probeHost(await loadSettings()));
+    } else if (msg.type === "SAVE_OPTIONS") {
+      const current = await loadSettings();
+      const fields = msg.fields;
+      const mode = connectionMode({ ...current, connection_mode: fields.connection_mode ?? current.connection_mode });
+      const next: ExtensionSettings = {
+        ...current,
+        connection_mode: mode,
+        source_id: fields.source_id?.trim() || current.source_id,
+        ingest_endpoint: fields.ingest_endpoint?.trim() ?? current.ingest_endpoint,
+        ingest_token: fields.ingest_token?.trim() ?? current.ingest_token,
+        e2ee_master_key: fields.e2ee_master_key?.trim() ?? current.e2ee_master_key,
+        synced_history_policy: fields.synced_history_policy ?? current.synced_history_policy,
+        initial_backfill_hours: fields.initial_backfill_hours ?? current.initial_backfill_hours,
+      };
+      if (mode !== current.connection_mode) {
+        next.last_error = null;
+        next.native_connected = false;
+        next.last_sync_at = null;
       }
+      await saveSettings(next);
+      await updateBadge(next);
+      if (mode === "cloud_only") {
+        await chrome.alarms.clear(ALARM_LOCAL_RETRY);
+      } else {
+        await syncPendingToLocalHost(true);
+      }
+      sendResponse({ ok: true });
     } else if (msg.type === "GET_KEY_ID") {
       const raw = String(msg.masterKey ?? "").trim();
       if (!raw) {
@@ -1247,6 +1242,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const res = await syncNowUnified(true);
       sendResponse(res);
     }
-  })();
+  }, (err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    sendResponse({ ok: false, message, error: message });
+  });
   return true;
 });

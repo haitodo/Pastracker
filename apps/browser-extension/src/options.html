@@ -126,64 +126,65 @@
   <body>
     <h2>Pastracker ブラウザ拡張機能</h2>
     <div class="subtitle">
-      Windows ローカル直接連携（Native Messaging）優先 ＋ ゼロ知識 E2EE クラウドフォールバック
+      Windows 版でブラウザ連携を有効にしていれば、追加設定は不要です。
     </div>
 
     <div class="card">
-      <div class="card-title">1. Windows アプリとのローカル直接連携（推奨）</div>
-      <div class="hint">
-        同じ PC に Pastracker Windows アプリが入っている場合、ローカル SQLite (WAL) へ直接書き込み、Windows アプリ側のマスターキーで一括 E2EE クラウド同期されます。拡張機能への URL・トークン・暗号化キー設定は不要です。
-      </div>
-
-      <label>接続モード</label>
+      <label class="card-title" for="connection_mode">接続モード</label>
       <select id="connection_mode">
-        <option value="auto">自動（Windows ローカル連携を優先・未導入 PC では E2EE クラウド送信）</option>
-        <option value="local_only">Windows ローカル連携のみ（拡張からの直接クラウド通信を無効化）</option>
-        <option value="cloud_only">E2EE クラウド直接送信のみ（Windows アプリのない別 PC 用）</option>
+        <option value="local_only">Windows ローカル連携のみ（推奨・自動接続）</option>
+        <option value="cloud_only">拡張機能単体でクラウドに送信（Windows 版のない PC 用）</option>
+        <option value="auto" id="legacy_mode" hidden>旧設定（Windows への初回接続までクラウドに送信）</option>
       </select>
+      <div id="local_settings">
+        <p class="hint">
+          接続後は Windows 版がクラウド同期を管理します。接続できない間はこのブラウザに履歴を保留し、復旧後に自動で再送します。
+        </p>
+        <div class="actions">
+          <button id="test_local">Windows ローカル連携を確認</button>
+          <span id="local_msg" class="msg" role="status"></span>
+        </div>
+      </div>
+    </div>
 
+    <div class="card" id="cloud_settings" hidden>
+      <div class="card-title">拡張機能単体のクラウド同期</div>
+      <div class="hint">トークンとマスターキーはこのブラウザのプロファイルに保存します。</div>
+      <label for="ingest_endpoint">Cloudflare Workers API URL</label>
+      <input id="ingest_endpoint" placeholder="https://pastracker-api.your-domain.workers.dev" />
+      <label for="ingest_token">書込専用トークン</label>
+      <input id="ingest_token" type="password" placeholder="pst_ing_..." />
+      <label for="e2ee_master_key">E2EE マスターキー（他端末と共通）</label>
+      <input id="e2ee_master_key" type="password" placeholder="pst_e2ee_..." />
+      <div id="key_id_hint" class="hint mono" style="margin-top: 4px; margin-bottom: 0"></div>
       <div class="actions">
-        <button id="test_local" class="primary">Windows ローカル連携を確認</button>
-        <span id="local_msg" class="msg"></span>
+        <button id="test_conn">クラウド接続・E2EE キー確認</button>
+        <span id="cloud_msg" class="msg" role="status"></span>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title">2. 収集ポリシー ＆ E2EE クラウドフォールバック設定</div>
-      <div class="hint">
-        ※ クラウド URL・書込トークン・E2EE マスターキーは、Windows アプリを入れていない別 PC で拡張単体運用する場合のみ入力してください。
-      </div>
+      <div class="card-title">閲覧履歴の記録</div>
 
-      <label>Source ID（このブラウザプロファイル固有の UUID）</label>
-      <input id="source_id" />
-
-      <label>他端末からブラウザ同期されたモバイル閲覧履歴の扱い（VisitItem.isLocal === false）</label>
+      <label for="synced_policy">他端末からブラウザに同期された履歴</label>
       <select id="synced_policy">
         <option value="exclude">リモート同期履歴を除外する（既定・PC自身の閲覧のみ記録）</option>
         <option value="record_tagged">同期モバイル履歴としてタグ付き記録する（モバイル URL 再発見を補完）</option>
       </select>
 
-      <label>初回インストール時の履歴遡及期間</label>
+      <label for="backfill_hours">初回インストール時の履歴遡及期間</label>
       <select id="backfill_hours">
         <option value="0">導入時点以降のみ記録（0時間）</option>
-        <option value="24">過去24時間分を回収（既定）</option>
+        <option value="24" selected>過去24時間分を回収（既定）</option>
         <option value="168">過去7日間分を段階回収</option>
       </select>
 
-      <label>Cloudflare Workers API URL（Windows 非連携時のフォールバック用・任意）</label>
-      <input id="ingest_endpoint" placeholder="https://pastracker-api.your-domain.workers.dev" />
-
-      <label>書込専用トークン（pst_ing_* / Windows 非連携時のみ・chrome.storage.local 保管）</label>
-      <input id="ingest_token" type="password" placeholder="Windows ローカル連携時は空欄のままで構いません" />
-
-      <label>E2EE マスターキー（pst_e2ee_* / Windows 非連携時のみ・他端末と共通のキー）</label>
-      <input id="e2ee_master_key" type="password" placeholder="pst_e2ee_...（Windows ローカル連携時は空欄可）" />
-      <div id="key_id_hint" class="hint mono" style="margin-top: 4px; margin-bottom: 0"></div>
+      <label for="source_id">Source ID（このプロファイル固有・自動生成）</label>
+      <input id="source_id" />
 
       <div class="actions">
         <button id="save" class="primary">設定を保存</button>
-        <button id="test_conn">クラウド接続・E2EE キー確認</button>
-        <span id="msg" class="msg"></span>
+        <span id="msg" class="msg" role="status"></span>
       </div>
     </div>
 

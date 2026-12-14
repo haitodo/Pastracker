@@ -21,6 +21,7 @@ if (fs.readdirSync(dist).some((name) => name.endsWith(".crx"))) {
   console.log("CRX を拡張機能の管理画面にドラッグして導入することもできます。");
 }
 
-console.log("\nWindows 版と連携する場合は、設定の「PC ブラウザ拡張とのローカル連携」で");
-console.log("次の拡張機能 ID を入力し、「ローカル連携を登録」を押します。");
+console.log("\nWindows 版のインストーラーまたは設定で「ブラウザ連携を有効にする」を選びます。");
+console.log("同梱版と同じ ID なら追加設定は不要です。別の ID の場合のみ、Windows 版の");
+console.log("「設定」→「ブラウザ連携」→「詳細設定」で次の ID を登録します。");
 console.log(fs.readFileSync(idFile, "utf8").trim());

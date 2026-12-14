@@ -3,19 +3,23 @@
 //! Policy note: This module NEVER force-installs any browser extension (`ExtensionInstallForcelist`
 //! or `External Extensions` are untouched). It ONLY registers the `dev.pastracker.nmhost` stdio
 //! manifest under `HKCU\Software\...\NativeMessagingHosts` when explicitly requested by the user
-//! from the Windows Settings screen, allowing a manually-installed Pastracker browser extension
+//! from the installer or Windows Settings, allowing a manually-installed Pastracker browser extension
 //! (locked via `allowed_origins`) to write directly to local `pastracker.db`.
 
 use std::path::{Path, PathBuf};
 
+use pastracker_core::LocalStore;
 use pastracker_core::models::LocalBrowserSourceInfo;
 use pastracker_core::native_bridge::NATIVE_HOST_NAME;
-use pastracker_core::LocalStore;
 use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_FILENAME: &str = "dev.pastracker.nmhost.json";
 pub const NMHOST_EXE_NAME: &str = "pastracker-nmhost.exe";
 const KV_CUSTOM_EXT_ID: &str = "native_messaging_ext_id";
+const BUNDLED_EXTENSION_ID: Option<&str> = option_env!("PASTRACKER_EXTENSION_ID");
+// NSIS reads this before removing the previous version. Keep the owning
+// executable path so updates can repair even a missing host manifest.
+const REGISTRATION_OWNER: &str = r"Software\pastracker\Pastracker\BrowserIntegration";
 
 pub const CHROMIUM_NM_REGISTRY_TARGETS: &[(&str, &str, &str)] = &[
     (
@@ -49,6 +53,9 @@ pub struct NativeMessagingStatus {
     pub manifest_path: String,
     pub manifest_exists: bool,
     pub extension_id: String,
+    pub bundled_extension_id: Option<String>,
+    pub extension_dir: Option<PathBuf>,
+    pub registration_error: Option<String>,
     pub registered_browsers: Vec<String>,
     pub linked_sources: Vec<LocalBrowserSourceInfo>,
 }
@@ -74,18 +81,7 @@ pub fn normalize_extension_id(raw: &str) -> Result<String, String> {
 pub fn resolve_nmhost_exe_path() -> PathBuf {
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
-            let candidate = dir.join(NMHOST_EXE_NAME);
-            if candidate.exists() {
-                return candidate;
-            }
-            // Fallback when running tests inside target/debug/deps/
-            if let Some(parent_dir) = dir.parent() {
-                let parent_candidate = parent_dir.join(NMHOST_EXE_NAME);
-                if parent_candidate.exists() {
-                    return parent_candidate;
-                }
-            }
-            return candidate;
+            return dir.join(NMHOST_EXE_NAME);
         }
     }
     PathBuf::from(NMHOST_EXE_NAME)
@@ -103,21 +99,60 @@ pub fn build_native_host_manifest_json(host_exe_path: &Path, extension_id: &str)
     .unwrap_or_default()
 }
 
+fn manifest_extension_id(bytes: &[u8], host_exe: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let origins = v["allowed_origins"].as_array()?;
+    if v["name"] != NATIVE_HOST_NAME
+        || v["type"] != "stdio"
+        || !v["path"]
+            .as_str()?
+            .eq_ignore_ascii_case(&host_exe.to_string_lossy())
+        || origins.len() != 1
+    {
+        return None;
+    }
+    let origin = origins[0].as_str()?;
+    let id = normalize_extension_id(origin).ok()?;
+    (origin == format!("chrome-extension://{id}/")).then_some(id)
+}
+
 pub fn get_native_messaging_status(data_dir: &Path, store: &LocalStore) -> NativeMessagingStatus {
     let host_exe = resolve_nmhost_exe_path();
     let manifest = data_dir.join(MANIFEST_FILENAME);
-    let saved_ext_id = store
-        .get_kv(KV_CUSTOM_EXT_ID)
-        .ok()
-        .flatten()
-        .and_then(|s| normalize_extension_id(&s).ok())
-        .unwrap_or_default();
-
     let expected_manifest_str = manifest.to_string_lossy().to_string();
     let registered_browsers = query_registered_browsers(&expected_manifest_str);
     let manifest_exists = manifest.exists();
-    let host_exe_exists = host_exe.exists();
-    let registered = !registered_browsers.is_empty() && manifest_exists;
+    let host_exe_exists = host_exe.is_file();
+    let active_id = std::fs::read(&manifest)
+        .ok()
+        .and_then(|bytes| manifest_extension_id(&bytes, &host_exe));
+    let bundled_extension_id = BUNDLED_EXTENSION_ID.and_then(|s| normalize_extension_id(s).ok());
+    let extension_dir = host_exe
+        .parent()
+        .map(|p| p.join("browser-extension"))
+        .filter(|p| p.join("manifest.json").is_file());
+    let registration_error = if !host_exe_exists {
+        Some("連携用プログラムがありません。Windows 版を再インストールしてください。")
+    } else if !manifest_exists && registered_browsers.is_empty() && !owns_registration(&host_exe) {
+        None
+    } else if active_id.is_none() {
+        Some("登録ファイルが無効か、別のインストール先を参照しています。")
+    } else if registered_browsers.len() != CHROMIUM_NM_REGISTRY_TARGETS.len() {
+        Some("一部のブラウザに連携先が登録されていません。")
+    } else {
+        None
+    };
+    let registered = active_id.is_some() && registration_error.is_none();
+    let extension_id = active_id
+        .or_else(|| bundled_extension_id.clone())
+        .or_else(|| {
+            store
+                .get_kv(KV_CUSTOM_EXT_ID)
+                .ok()
+                .flatten()
+                .and_then(|s| normalize_extension_id(&s).ok())
+        })
+        .unwrap_or_default();
     let linked_sources = store.list_local_browser_sources().unwrap_or_default();
 
     NativeMessagingStatus {
@@ -127,10 +162,33 @@ pub fn get_native_messaging_status(data_dir: &Path, store: &LocalStore) -> Nativ
         host_exe_exists,
         manifest_path: expected_manifest_str,
         manifest_exists,
-        extension_id: saved_ext_id,
+        extension_id,
+        bundled_extension_id,
+        extension_dir,
+        registration_error: registration_error.map(String::from),
         registered_browsers,
         linked_sources,
     }
+}
+
+fn registration_id(
+    store: &LocalStore,
+    extension_id_override: Option<&str>,
+    bundled_id: Option<&str>,
+) -> Result<String, String> {
+    if let Some(id) = extension_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(bundled_id)
+    {
+        return normalize_extension_id(id);
+    }
+    let saved = store.get_kv(KV_CUSTOM_EXT_ID).map_err(|e| e.to_string())?;
+    normalize_extension_id(
+        saved
+            .as_deref()
+            .ok_or("詳細設定で拡張機能 ID を入力してください。")?,
+    )
 }
 
 pub fn register_native_messaging_host(
@@ -138,48 +196,46 @@ pub fn register_native_messaging_host(
     store: &LocalStore,
     extension_id_override: Option<&str>,
 ) -> Result<NativeMessagingStatus, String> {
-    let ext_id = match extension_id_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => normalize_extension_id(custom)?,
-        None => store
-            .get_kv(KV_CUSTOM_EXT_ID)
-            .ok()
-            .flatten()
-            .and_then(|s| normalize_extension_id(&s).ok())
-            .ok_or_else(|| {
-                "拡張機能 ID を入力してください（pnpm build:browser 実行後の dist/extension-id.txt またはブラウザの拡張機能画面で確認できます）。"
-                    .to_string()
-            })?,
-    };
+    let ext_id = registration_id(store, extension_id_override, BUNDLED_EXTENSION_ID)?;
+    register_host(data_dir, &ext_id)?;
+    let _ = store.set_kv(KV_CUSTOM_EXT_ID, &ext_id);
+    Ok(get_native_messaging_status(data_dir, store))
+}
 
+/// NSIS uses the same registration as Settings without opening the user's database
+/// or launching the resident, WebView, or sync process.
+pub fn register_bundled_host(data_dir: &Path) -> Result<(), String> {
+    let id = BUNDLED_EXTENSION_ID.ok_or("ブラウザ拡張機能が同梱されていません。")?;
+    register_host(data_dir, &normalize_extension_id(id)?)
+}
+
+fn register_host(data_dir: &Path, ext_id: &str) -> Result<(), String> {
     let host_exe = resolve_nmhost_exe_path();
-    if !host_exe.exists() {
+    if !host_exe.is_file() {
         return Err(format!(
-            "ネイティブホスト実行ファイルが見つかりません: {}（先に cargo build --workspace で pastracker-nmhost をビルドしてください）",
+            "連携用プログラムが見つかりません: {}",
             host_exe.to_string_lossy()
         ));
     }
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
     let manifest_path = data_dir.join(MANIFEST_FILENAME);
-    let manifest_json = build_native_host_manifest_json(&host_exe, &ext_id);
+    let manifest_json = build_native_host_manifest_json(&host_exe, ext_id);
     std::fs::write(&manifest_path, manifest_json.as_bytes())
         .map_err(|e| format!("write native host manifest: {e}"))?;
 
     let manifest_str = manifest_path.to_string_lossy().to_string();
-    write_hkcu_registry_keys(&manifest_str)?;
-    let _ = store.set_kv(KV_CUSTOM_EXT_ID, &ext_id);
-
-    Ok(get_native_messaging_status(data_dir, store))
+    write_hkcu_registry_keys(&manifest_str, &host_exe)
 }
 
 pub fn unregister_native_messaging_host(
     data_dir: &Path,
     store: &LocalStore,
 ) -> Result<NativeMessagingStatus, String> {
-    delete_hkcu_registry_keys()?;
     let manifest_path = data_dir.join(MANIFEST_FILENAME);
+    delete_hkcu_registry_keys(&manifest_path.to_string_lossy())?;
     if manifest_path.exists() {
-        let _ = std::fs::remove_file(&manifest_path);
+        std::fs::remove_file(&manifest_path).map_err(|e| e.to_string())?;
     }
     Ok(get_native_messaging_status(data_dir, store))
 }
@@ -192,16 +248,20 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn write_hkcu_registry_keys(manifest_path: &str) -> Result<(), String> {
+fn write_hkcu_registry_keys(manifest_path: &str, host_exe: &Path) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
     };
 
-    let val_w = to_wide_null(manifest_path);
-    let val_bytes_len = (val_w.len() * 2) as u32;
-
-    for &(_id, label, subkey) in CHROMIUM_NM_REGISTRY_TARGETS {
+    let host = host_exe.to_string_lossy();
+    let keys = CHROMIUM_NM_REGISTRY_TARGETS
+        .iter()
+        .map(|&(_, label, key)| (label, key, manifest_path))
+        .chain([("Pastracker", REGISTRATION_OWNER, host.as_ref())]);
+    for (label, subkey, value) in keys {
+        let val_w = to_wide_null(value);
+        let val_bytes_len = (val_w.len() * 2) as u32;
         let sub_w = to_wide_null(subkey);
         let mut hkey: HKEY = core::ptr::null_mut();
         let rc = unsafe {
@@ -218,7 +278,9 @@ fn write_hkcu_registry_keys(manifest_path: &str) -> Result<(), String> {
             )
         };
         if rc != 0 {
-            return Err(format!("{label} のレジストリキー作成に失敗しました (error {rc})"));
+            return Err(format!(
+                "{label} のレジストリキー作成に失敗しました (error {rc})"
+            ));
         }
         let set_rc = unsafe {
             RegSetValueExW(
@@ -234,83 +296,88 @@ fn write_hkcu_registry_keys(manifest_path: &str) -> Result<(), String> {
             RegCloseKey(hkey);
         }
         if set_rc != 0 {
-            return Err(format!("{label} のレジストリ値設定に失敗しました (error {set_rc})"));
+            return Err(format!(
+                "{label} のレジストリ値設定に失敗しました (error {set_rc})"
+            ));
         }
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn write_hkcu_registry_keys(_manifest_path: &str) -> Result<(), String> {
+fn write_hkcu_registry_keys(_manifest_path: &str, _host_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
 #[cfg(windows)]
-fn delete_hkcu_registry_keys() -> Result<(), String> {
+fn delete_hkcu_registry_keys(expected_manifest: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
 
-    for &(_id, label, subkey) in CHROMIUM_NM_REGISTRY_TARGETS {
+    let keys = CHROMIUM_NM_REGISTRY_TARGETS
+        .iter()
+        .filter(|(_, _, key)| registry_matches(key, expected_manifest))
+        .map(|&(_, label, key)| (label, key))
+        .chain(
+            owns_registration(&resolve_nmhost_exe_path())
+                .then_some(("Pastracker", REGISTRATION_OWNER)),
+        );
+    for (label, subkey) in keys {
         let sub_w = to_wide_null(subkey);
         let rc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, sub_w.as_ptr()) };
         if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
-            return Err(format!("{label} のレジストリキー削除に失敗しました (error {rc})"));
+            return Err(format!(
+                "{label} のレジストリキー削除に失敗しました (error {rc})"
+            ));
         }
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn delete_hkcu_registry_keys() -> Result<(), String> {
+fn delete_hkcu_registry_keys(_expected_manifest: &str) -> Result<(), String> {
     Ok(())
+}
+
+fn owns_registration(host: &Path) -> bool {
+    registry_matches(REGISTRATION_OWNER, &host.to_string_lossy())
+}
+
+fn query_registered_browsers(expected_manifest: &str) -> Vec<String> {
+    CHROMIUM_NM_REGISTRY_TARGETS
+        .iter()
+        .filter(|(_, _, key)| registry_matches(key, expected_manifest))
+        .map(|&(_, label, _)| label.to_string())
+        .collect()
 }
 
 #[cfg(windows)]
-fn query_registered_browsers(expected_manifest: &str) -> Vec<String> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
-    };
+fn registry_matches(key: &str, expected: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 
-    let mut out = Vec::new();
-    for &(_id, label, subkey) in CHROMIUM_NM_REGISTRY_TARGETS {
-        let sub_w = to_wide_null(subkey);
-        let mut hkey: HKEY = core::ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc != 0 {
-            continue;
-        }
-        let mut vtype: u32 = 0;
-        let mut byte_len: u32 = 2048;
-        let mut buf = vec![0u16; (byte_len as usize) / 2];
-        let qrc = unsafe {
-            RegQueryValueExW(
-                hkey,
-                core::ptr::null(),
-                core::ptr::null(),
-                &mut vtype,
-                buf.as_mut_ptr() as *mut u8,
-                &mut byte_len,
-            )
-        };
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        if qrc == 0 && vtype == REG_SZ && byte_len >= 2 {
-            let u16_len = (byte_len as usize) / 2;
-            let val = String::from_utf16_lossy(&buf[..u16_len])
-                .trim_matches('\0')
-                .to_string();
-            if val.eq_ignore_ascii_case(expected_manifest) {
-                out.push(label.to_string());
-            }
-        }
-    }
-    out
+    let key = to_wide_null(key);
+    let mut buf = vec![0u16; expected.encode_utf16().count() + 1];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            core::ptr::null(),
+            RRF_RT_REG_SZ,
+            core::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    rc == 0
+        && String::from_utf16_lossy(&buf)
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case(expected)
 }
 
 #[cfg(not(windows))]
-fn query_registered_browsers(_expected_manifest: &str) -> Vec<String> {
-    Vec::new()
+fn registry_matches(_key: &str, _expected: &str) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -346,9 +413,46 @@ mod tests {
     }
 
     #[test]
-    fn register_requires_extension_id_when_unset() {
+    fn status_requires_current_host_and_exactly_one_valid_extension_origin() {
+        let exe = Path::new(r"C:\アプリ\Pastracker\pastracker-nmhost.exe");
+        let json = build_native_host_manifest_json(exe, DUMMY_EXTENSION_ID);
+        assert_eq!(
+            manifest_extension_id(json.as_bytes(), exe).as_deref(),
+            Some(DUMMY_EXTENSION_ID)
+        );
+        assert!(manifest_extension_id(json.as_bytes(), Path::new("old.exe")).is_none());
+        assert!(manifest_extension_id(b"{}", exe).is_none());
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for origins in [
+            serde_json::json!([DUMMY_EXTENSION_ID]),
+            serde_json::json!(["chrome-extension://*/"]),
+            serde_json::json!([format!("chrome-extension://{DUMMY_EXTENSION_ID}/"), "*"]),
+        ] {
+            v["allowed_origins"] = origins;
+            assert!(manifest_extension_id(v.to_string().as_bytes(), exe).is_none());
+        }
+    }
+
+    #[test]
+    fn packaged_registration_needs_no_input_and_ignores_stale_development_ids() {
         let store = LocalStore::open_in_memory().unwrap();
-        let err = register_native_messaging_host(Path::new("."), &store, None).unwrap_err();
-        assert!(err.contains("拡張機能 ID"));
+        let bundled = Some(DUMMY_EXTENSION_ID);
+        assert!(registration_id(&store, None, None).is_err());
+        assert_eq!(
+            registration_id(&store, None, bundled).unwrap(),
+            DUMMY_EXTENSION_ID
+        );
+        let other = "a".repeat(32);
+        store.set_kv(KV_CUSTOM_EXT_ID, &other).unwrap();
+        assert_eq!(
+            registration_id(&store, Some(" "), bundled).unwrap(),
+            DUMMY_EXTENSION_ID
+        );
+        assert_eq!(
+            registration_id(&store, Some(&other), bundled).unwrap(),
+            other
+        );
+        assert!(registration_id(&store, Some("invalid"), bundled).is_err());
+        assert_eq!(registration_id(&store, None, None).unwrap(), other);
     }
 }

@@ -86,7 +86,7 @@ async function buildUnpacked() {
     manifest_version: 3,
     name: "Pastracker Web コレクター",
     version: VERSION,
-    description: "超省リソースの個人 Web 行動ログ収集拡張機能（Windowsローカル連携優先＋クラウドフォールバック・手動導入専用）。",
+    description: "この PC の閲覧履歴を Pastracker に記録します。Windows 版でブラウザ連携を有効にすると自動で接続します。",
     key: keyInfo.pubBase64,
     permissions: ["history", "tabs", "storage", "alarms", "idle", "nativeMessaging"],
     incognito: "not_allowed",
