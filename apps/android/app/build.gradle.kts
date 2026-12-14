@@ -5,19 +5,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-val configuredCompileSdk = (project.findProperty("pastracker.compileSdk") as String?)?.toIntOrNull() ?: 37
-val configuredTargetSdk = (project.findProperty("pastracker.targetSdk") as String?)?.toIntOrNull() ?: 37
+val configuredCompileSdk = (project.findProperty("pastracker.compileSdk") as String?)?.toIntOrNull() ?: 35
+val configuredTargetSdk = (project.findProperty("pastracker.targetSdk") as String?)?.toIntOrNull() ?: 35
+val releaseBuildNumber = providers.gradleProperty("releaseBuildNumber").map { value ->
+    val number = value.toIntOrNull()
+    require(number != null && number in 1..2_099_999_999) {
+        "releaseBuildNumber must be an integer from 1 to 2099999999."
+    }
+    number
+}.getOrElse(0)
 
 android {
     namespace = "dev.pastracker.android"
     compileSdk = configuredCompileSdk
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "dev.pastracker.android"
         minSdk = 34
         targetSdk = configuredTargetSdk
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 1 + releaseBuildNumber
+        versionName = "0.1.$releaseBuildNumber"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -32,6 +40,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        debug {
+            isMinifyEnabled = false
         }
     }
 
@@ -51,6 +62,9 @@ android {
         jniLibs {
             // Mandatory for Android 15-17 16KB page-aligned uncompressed .so loading
             useLegacyPackaging = false
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
 }

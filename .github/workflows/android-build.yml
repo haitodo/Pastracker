@@ -1,0 +1,179 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: APK build type
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PASTRACKER_MAVEN_CENTRAL_URL: https://maven-central.storage-download.googleapis.com/maven2/
+    outputs:
+      release_version: ${{ steps.release.outputs.version_name }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+
+      - name: Add the Android Rust target
+        run: rustup target add --toolchain stable aarch64-linux-android
+
+      - name: Build and stage the Rust JNI library
+        run: |
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android34-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$ndk_bin/llvm-ar"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          export AR_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_AR"
+
+          cargo +stable build --locked --release -p pastracker-android-ffi --target aarch64-linux-android
+          install -D target/aarch64-linux-android/release/libpastracker_ffi.so \
+            apps/android/app/src/main/jniLibs/arm64-v8a/libpastracker_ffi.so
+
+      - name: Assemble the debug APK
+        if: inputs.build_type == 'debug'
+        working-directory: apps/android
+        run: bash ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Assemble the release APK
+        id: release
+        if: inputs.build_type == 'release'
+        shell: bash
+        working-directory: apps/android
+        run: |
+          gradle_log="$(mktemp)"
+          trap 'rm -f -- "$gradle_log"' EXIT
+
+          for attempt in 1 2 3; do
+            if bash ./gradlew --no-daemon :app:assembleRelease -PreleaseBuildNumber="$GITHUB_RUN_NUMBER" 2>&1 | tee "$gradle_log"; then
+              break
+            else
+              build_status=$?
+            fi
+
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Could not (GET|HEAD) .*Received status code 429' "$gradle_log"; then
+              exit "$build_status"
+            fi
+
+            retry_delay=$((30 * attempt))
+            echo "::warning::A Gradle dependency repository returned HTTP 429. Retrying the release build in ${retry_delay}s."
+            sleep "$retry_delay"
+          done
+
+          version_name="$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)"
+          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify the release APK
+        if: inputs.build_type == 'release'
+        shell: bash
+        working-directory: apps/android
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$ANDROID_RELEASE_KEYSTORE_BASE64" || -z "$ANDROID_RELEASE_KEYSTORE_PASSWORD" ]]; then
+            echo '::error::Set the Android release signing secrets before running a release build.'
+            exit 1
+          fi
+
+          keystore="$(mktemp "$RUNNER_TEMP/pastracker-release.XXXXXX")"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$keystore"
+
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          apk_dir=app/build/outputs/apk/release
+          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias pastracker-release \
+            --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --key-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD \
+            --out "$apk_dir/app-release.apk" "$apk_dir/app-release-unsigned.apk"
+          "$apksigner" verify --verbose --print-certs "$apk_dir/app-release.apk"
+
+      - name: Upload the debug APK
+        if: inputs.build_type == 'debug'
+        uses: actions/upload-artifact@v6
+        with:
+          name: pastracker-android-debug
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload the release APK
+        if: inputs.build_type == 'release'
+        uses: actions/upload-artifact@v6
+        with:
+          name: pastracker-android-release-${{ steps.release.outputs.version_name }}
+          path: apps/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  publish:
+    if: inputs.build_type == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: pastracker-android-release-${{ needs.build.outputs.release_version }}
+          path: release
+
+      - name: Publish the signed APK to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ needs.build.outputs.release_version }}
+        run: |
+          tag="android-v$VERSION_NAME"
+          asset="pastracker-android-v$VERSION_NAME.apk"
+          mv -- release/app-release.apk "release/$asset"
+
+          tagged_commit=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha 2>/dev/null) || tagged_commit=''
+          if [[ -n "$tagged_commit" && "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag already points to a different commit."
+            exit 1
+          fi
+
+          if existing=$(gh release view "$tag" --json assets,isDraft,targetCommitish,url 2>/dev/null); then
+            release_commit=${tagged_commit:-$(jq -r '.targetCommitish' <<< "$existing")}
+            if [[ "$release_commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release $tag already targets a different commit."
+              exit 1
+            fi
+
+            if jq -e '.isDraft' <<< "$existing" >/dev/null; then
+              if ! jq -e --arg asset "$asset" '.assets | any(.name == $asset and .size > 0)' <<< "$existing" >/dev/null; then
+                gh release upload "$tag" "release/$asset" --clobber
+              fi
+              gh release edit "$tag" --draft=false
+            else
+              jq -e --arg asset "$asset" 'select(.assets | any(.name == $asset and .size > 0)) | .url' <<< "$existing"
+            fi
+          else
+            gh release create "$tag" "release/$asset" \
+              --target "$GITHUB_SHA" \
+              --title "Pastracker Android $VERSION_NAME" \
+              --notes 'Android 14 以降の ARM64 端末向けの署名済み APK です。'
+          fi

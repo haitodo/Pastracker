@@ -5,14 +5,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ndkBin = Join-Path $NdkDir "toolchains\llvm\prebuilt\windows-x86_64\bin"
-$clang = Join-Path $ndkBin "aarch64-linux-android35-clang.cmd"
+$clang = Join-Path $ndkBin "aarch64-linux-android34-clang.cmd"
 $ar = Join-Path $ndkBin "llvm-ar.exe"
 $env:CC_aarch64_linux_android = $clang
 $env:AR_aarch64_linux_android = $ar
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_AR = $ar
 
-cargo build -p pastracker-android-ffi --target aarch64-linux-android --release
+cargo build --locked -p pastracker-android-ffi --target aarch64-linux-android --release
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed with exit code $LASTEXITCODE"
+}
 
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot "..\..\..\target" }
 $soPath = Join-Path $targetRoot "aarch64-linux-android\release\libpastracker_ffi.so"
