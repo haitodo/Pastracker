@@ -468,8 +468,7 @@ sequenceDiagram
 再測定にはリポジトリ直下から PowerShell 7 で次を実行する。`-TestWindow` は実際に画面を開き、再起動時の重複防止、画面を閉じた後のプロセス解放、再表示、常駐側の終了に伴う画面終了を確認する。省略するとバックグラウンド起動だけを測定する。
 
 ```powershell
-pnpm build:ui
-cargo build --locked --release --target-dir target -p pastracker-windows-tauri -p pastracker-nmhost
+pnpm build:windows
 ./apps/windows/scripts/measure-resident.ps1 -TestWindow -Seconds 30
 ./apps/windows/scripts/measure-resident.ps1 -Seconds 315
 ```

@@ -41,11 +41,12 @@ Windows 版との連携に使う拡張機能 ID は `apps/browser-extension/dist
 
 ### Windows アプリ
 
-Rust と Tauri v2 のビルド環境を用意し、UI をビルドしてから Windows アプリとブラウザ連携用のホストをビルドします。
+初回は Rust と Tauri v2 のビルド環境を用意し、リポジトリ直下で `pnpm install --frozen-lockfile` を実行します。
+
+次のコマンドで UI をビルドし、成功したら Windows アプリ本体とブラウザ連携用ホストのリリース版を作成します。
 
 ```powershell
-pnpm build:ui
-cargo build --locked --release --target-dir target -p pastracker-windows-tauri -p pastracker-nmhost
+pnpm build:windows
 ```
 
 実行ファイルは `target/release/pastracker-windows-tauri.exe` と `target/release/pastracker-nmhost.exe` です。
