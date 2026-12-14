@@ -1,17 +1,20 @@
 import { type AuthContext, noteCredentialTouchInCache } from "./auth";
 import {
   type Bloom256,
+  type EncryptedAppIconPayload,
   type EncryptedIngestRecordPayload,
   type Env,
   LAZY_DICT_TOUCH_DAYS,
+  MAX_ENC_ICON_META_BYTES,
   MAX_FUTURE_SKEW_MS,
   MAX_INTERVAL_MS,
+  allocateMetaSequenceBlock,
   base64UrlToBytes,
   blobToBytes,
   bytesEqual,
   bytesToHex,
   chunkArray,
-   encodeIdBlob,
+  encodeIdBlob,
   epochDayUtc,
   extractMaxD1SizeAfter,
   hexToBytes,
@@ -23,6 +26,7 @@ import {
 } from "./types";
 
 const TOUCH_THROTTLE_MS = 3_600_000; // Only rewrite last_seen_at / last_used_at once per hour
+const MAX_APP_ICONS_PER_BATCH = 24;
 
 export interface SingleBatchItem {
   sync_mode?: "normal" | "backfill";
@@ -33,6 +37,7 @@ export interface SingleBatchItem {
   browser_tag?: string | null;
   records: EncryptedIngestRecordPayload[];
   coverage?: Array<{ stream_kind: string; through_at: number; status: string }>;
+  app_icons?: EncryptedAppIconPayload[];
 }
 
 interface EncryptedBatchEnvelope {
@@ -46,6 +51,7 @@ interface EncryptedBatchEnvelope {
   browser_tag?: string | null;
   records?: EncryptedIngestRecordPayload[];
   coverage?: Array<{ stream_kind: string; through_at: number; status: string }>;
+  app_icons?: EncryptedAppIconPayload[];
   // Multi-source coalesced shape (/v2/ingest)
   batches?: SingleBatchItem[];
 }
@@ -100,13 +106,59 @@ interface ValidatedWebVisit {
   origin_visit_id: string | null;
 }
 
+interface ValidatedAppIcon {
+  app_tag_hex: string;
+  app_tag_blob: Uint8Array;
+  enc_icon_blob: Uint8Array;
+  icon_updated_at: number;
+}
+
 interface BatchCommitResult {
   batch_id: string;
   status: "committed" | "already_committed";
   committed_at: number;
   accepted_count: number;
+  icons_accepted_count: number;
   rejected: Array<{ record_id: string; code: string; message: string }>;
   next_sync_after_ms: number;
+}
+
+function validateAppIcons(
+  raw: readonly EncryptedAppIconPayload[] | undefined,
+  sourceType: string,
+): ValidatedAppIcon[] {
+  if (!Array.isArray(raw) || raw.length === 0 || sourceType === "browser_ext") {
+    return [];
+  }
+  const byTag = new Map<string, ValidatedAppIcon>();
+  for (const item of raw.slice(0, MAX_APP_ICONS_PER_BATCH)) {
+    const tagBlob = typeof item.app_tag === "string" ? hexToBytes(item.app_tag, 16) : null;
+    const encBlob =
+      typeof item.enc_icon_meta === "string" ? base64UrlToBytes(item.enc_icon_meta) : null;
+    const updatedAt = item.icon_updated_at;
+    if (
+      !tagBlob ||
+      !encBlob ||
+      encBlob.length < 17 ||
+      encBlob.length > MAX_ENC_ICON_META_BYTES ||
+      typeof updatedAt !== "number" ||
+      !Number.isSafeInteger(updatedAt) ||
+      updatedAt <= 0
+    ) {
+      continue;
+    }
+    const hex = bytesToHex(tagBlob);
+    const prev = byTag.get(hex);
+    if (!prev || updatedAt >= prev.icon_updated_at) {
+      byTag.set(hex, {
+        app_tag_hex: hex,
+        app_tag_blob: tagBlob,
+        enc_icon_blob: encBlob,
+        icon_updated_at: updatedAt,
+      });
+    }
+  }
+  return Array.from(byTag.values());
 }
 
 export async function handleIngest(req: Request, env: Env, auth: AuthContext): Promise<Response> {
@@ -181,6 +233,7 @@ export async function handleIngest(req: Request, env: Env, auth: AuthContext): P
       browser_tag: body.browser_tag,
       records: body.records,
       coverage: body.coverage,
+      app_icons: body.app_icons,
     },
     payloadHash,
     true,
@@ -286,6 +339,8 @@ async function processSingleSourceBatch(
     return jsonResponse({ error: "UNKNOWN_SOURCE" }, 404);
   }
 
+  const validAppIcons = validateAppIcons(body.app_icons, sourceMeta.source_type);
+
   const existingBatch = existingBatchRes.results[0] as
     | { payload_hash: string; committed_at: number; accepted_count: number; rejected_count: number }
     | undefined;
@@ -298,6 +353,7 @@ async function processSingleSourceBatch(
       status: "already_committed",
       committed_at: existingBatch.committed_at,
       accepted_count: existingBatch.accepted_count,
+      icons_accepted_count: validAppIcons.length,
       rejected: [],
       next_sync_after_ms: 0,
     };
@@ -682,9 +738,27 @@ async function processSingleSourceBatch(
   const appIdMap = await resolveAppIds(env.DB, validAppSessions, nowMs);
   const titleIdMap = await resolveAppTitleIds(env.DB, validAppSessions, appIdMap);
   const pageInfoMap = await resolvePageIds(env.DB, validWebSessions, validWebVisits);
+  const iconStartSeq =
+    validAppIcons.length > 0 ? await allocateMetaSequenceBlock(env.DB, validAppIcons.length) : 0;
 
   // Step 3: Single atomic db.batch() commit respecting 100-bind-parameter limit
   const batchStmts: D1PreparedStatement[] = [];
+
+  for (let i = 0; i < validAppIcons.length; i++) {
+    const ic = validAppIcons[i]!;
+    batchStmts.push(
+      env.DB.prepare(
+        `INSERT INTO apps (app_tag, enc_icon_meta, icon_updated_at, updated_at, meta_seq)
+         VALUES (?1, ?2, ?3, 0, ?4)
+         ON CONFLICT(app_tag) DO UPDATE SET
+           enc_icon_meta = excluded.enc_icon_meta,
+           icon_updated_at = excluded.icon_updated_at,
+           meta_seq = excluded.meta_seq
+         WHERE apps.icon_updated_at IS NULL
+            OR excluded.icon_updated_at >= apps.icon_updated_at`,
+      ).bind(ic.app_tag_blob, ic.enc_icon_blob, ic.icon_updated_at, iconStartSeq + i),
+    );
+  }
 
   if (!blobToBytes(sourceMeta.browser_tag) && detectedBrowserTagBlob) {
     batchStmts.push(
@@ -985,6 +1059,7 @@ async function processSingleSourceBatch(
     status: "committed",
     committed_at: nowMs,
     accepted_count: acceptedCount,
+    icons_accepted_count: validAppIcons.length,
     rejected,
     next_sync_after_ms: nextSyncAfterMs,
   };

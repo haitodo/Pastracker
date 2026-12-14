@@ -114,24 +114,40 @@ export function matchBrandIconId(params: {
   if (key.endsWith("cursor.exe") || name === "cursor") return "cursor";
   if (key.endsWith("zed.exe") || name === "zed") return "zed";
   if (key.includes("windowsterminal") || key.endsWith("wt.exe") || key.endsWith("powershell.exe") || key.endsWith("pwsh.exe") || key.endsWith("cmd.exe") || name.includes("terminal") || name.includes("powershell")) return "terminal";
-  if (key.endsWith("figma.exe") || name === "figma") return "figma";
+  if (key.endsWith("figma.exe") || key === "android:com.figma.mirror" || name === "figma") return "figma";
+  if (key === "android:com.github.android" || name === "github") return "github";
   if (key.endsWith("obsidian.exe") || key.includes("md.obsidian") || name === "obsidian") return "obsidian";
   if (key.endsWith("notion.exe") || key.includes("notion.id") || name === "notion") return "notion";
   if (key.endsWith("slack.exe") || key === "android:com.slack" || name === "slack") return "slack";
   if (key.endsWith("discord.exe") || key === "android:com.discord" || name === "discord") return "discord";
   if (key.endsWith("zoom.exe") || key.includes("zoom.videomeetings") || name === "zoom") return "zoom";
   if (key.endsWith("ms-teams.exe") || key.endsWith("teams.exe") || key === "android:com.microsoft.teams" || name.includes("teams")) return "teams";
-  if (key.endsWith("outlook.exe") || name === "outlook") return "outlook";
+  if (key.endsWith("outlook.exe") || key === "android:com.microsoft.office.outlook" || name === "outlook") return "outlook";
   if (key === "android:com.google.android.gm" || name === "gmail") return "gmail";
+  if (key === "android:com.google.android.apps.meetings" || key === "android:com.google.android.apps.tachyon" || name === "google meet") return "meet";
   if (key.endsWith("line.exe") || key === "android:jp.naver.line.android" || name === "line") return "line";
-  if (key.endsWith("excel.exe") || name.includes("excel")) return "excel";
-  if (key.endsWith("winword.exe") || name.includes("microsoft word")) return "word";
-  if (key.endsWith("powerpnt.exe") || name.includes("powerpoint")) return "powerpoint";
+  if (key.endsWith("excel.exe") || key === "android:com.microsoft.office.excel" || name.includes("excel")) return "excel";
+  if (key.endsWith("winword.exe") || key === "android:com.microsoft.office.word" || name.includes("microsoft word")) return "word";
+  if (key.endsWith("powerpnt.exe") || key === "android:com.microsoft.office.powerpoint" || name.includes("powerpoint")) return "powerpoint";
   if (key.endsWith("spotify.exe") || key === "android:com.spotify.music" || name === "spotify") return "spotify";
   if (key === "android:com.google.android.youtube" || name === "youtube") return "youtube";
+  if (key === "android:com.netflix.mediaclient" || name === "netflix") return "netflix";
+  if (key === "android:tv.twitch.android.app" || name === "twitch") return "twitch";
+  if (key === "android:com.reddit.frontpage" || name === "reddit") return "reddit";
+  if (key === "android:com.openai.chatgpt" || name === "chatgpt") return "chatgpt";
+  if (key === "android:com.anthropic.claude" || name === "claude") return "claude";
+  if (key === "android:com.google.android.apps.bard" || name === "gemini") return "gemini";
+  if (key === "android:com.google.android.googlequicksearchbox" || name === "google") return "google";
   if (key === "android:com.twitter.android" || name === "x") return "x";
   if (key === "android:com.instagram.android" || name === "instagram") return "instagram";
-  if (key === "android:com.google.android.apps.docs" || name === "google ドキュメント") return "gdocs";
+  if (key === "android:xyz.blueskyweb.app" || name === "bluesky") return "bluesky";
+  if (key === "android:mu.note.android" || name === "note") return "note";
+  if (
+    key === "android:com.google.android.apps.docs" ||
+    key.startsWith("android:com.google.android.apps.docs.editors.") ||
+    key === "android:com.google.android.apps.googledrive" ||
+    name === "google ドキュメント"
+  ) return "gdocs";
   if (key === "android:com.google.android.calendar" || name === "google カレンダー") return "gcalendar";
   if (key.includes("amazon")) return "amazon";
   if (key.endsWith("explorer.exe") || name === "エクスプローラー" || name === "file explorer") return "explorer";
@@ -141,8 +157,8 @@ export function matchBrandIconId(params: {
   if (key === "browser:chrome" || key.endsWith("chrome.exe") || key === "android:com.android.chrome" || name.includes("chrome")) return "chrome";
   if (key === "browser:firefox" || key.endsWith("firefox.exe") || key === "android:org.mozilla.firefox" || name.includes("firefox")) return "firefox";
   if (key === "browser:brave" || key.endsWith("brave.exe") || key === "android:com.brave.browser" || name.includes("brave")) return "brave";
-  if (key === "browser:vivaldi" || key.endsWith("vivaldi.exe") || name.includes("vivaldi")) return "vivaldi";
-  if (key === "browser:opera" || key.endsWith("opera.exe") || name.includes("opera")) return "opera";
+  if (key === "browser:vivaldi" || key.endsWith("vivaldi.exe") || key === "android:com.vivaldi.browser" || name.includes("vivaldi")) return "vivaldi";
+  if (key === "browser:opera" || key.endsWith("opera.exe") || key === "android:com.opera.browser" || name.includes("opera")) return "opera";
   if (key === "browser:arc" || key.endsWith("arc.exe") || name === "arc") return "arc";
   if (key === "browser:zen" || key.endsWith("zen.exe") || name.includes("zen browser")) return "zen";
   if (name.includes("safari")) return "safari";

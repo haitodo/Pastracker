@@ -17,6 +17,12 @@ export interface Env {
 
 export type Bloom256 = [number, number, number, number, number, number, number, number];
 
+export interface EncryptedAppIconPayload {
+  app_tag: string;
+  enc_icon_meta: string;
+  icon_updated_at: number;
+}
+
 export interface EncryptedIngestRecordPayload {
   record_id: string;
   kind: "app_session" | "web_session" | "web_visit" | "device_state" | "collection_gap";
@@ -65,6 +71,7 @@ export const PARTITION_BF_BYTES = 4096; // 32,768 bits (4 KB)
 export const PARTITION_BF_MASK = 0x7fff;
 export const MIN_PARTITION_BF_BITS = 6554; // 20% minimum density applied once per daily partition
 export const LAZY_DICT_TOUCH_DAYS = 7;
+export const MAX_ENC_ICON_META_BYTES = 24 * 1024;
 
 const UTF8_ENC = new TextEncoder();
 const UTF8_DEC = new TextDecoder();

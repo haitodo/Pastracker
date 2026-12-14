@@ -5,13 +5,19 @@ import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.Drawable
 import android.os.Process
 import android.os.UserManager
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.core.NativeBridge
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.json.JSONArray
@@ -46,6 +52,8 @@ class UsageCollectWorker(
         private const val PREF_CURSOR = "pastracker_usage_cursor"
         private const val MAX_INITIAL_BACKFILL_MS = 10L * 86_400_000L
         private const val DIRECT_BUF_CAPACITY = 65_536
+        private const val MAX_ICON_PNG_BYTES = 16_384
+        private const val MAX_ICONS_PER_HARVEST = 40
 
         fun hasUsageStatsPermission(context: Context): Boolean {
             val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
@@ -91,11 +99,15 @@ class UsageCollectWorker(
             val nowMs = System.currentTimeMillis()
             val lastCursor = prefs.getLong("cursor_ms", 0L)
             var windowStart = if (lastCursor > 0L) lastCursor else (nowMs - MAX_INITIAL_BACKFILL_MS)
-            if (windowStart >= nowMs) return 0
-
-            val sliceMs = computeSafeSliceWindowMs(context)
             val dbPath = PastrackerApplication.dbPath(context)
             val sourceId = PastrackerApplication.sourceId(context)
+            if (windowStart >= nowMs) {
+                NativeBridge.nativeInitDb(dbPath, false, nowMs)
+                harvestAppIconsIfDue(context, dbPath, sourceId, prefs, nowMs)
+                return 0
+            }
+
+            val sliceMs = computeSafeSliceWindowMs(context)
             NativeBridge.nativeInitDb(dbPath, false, nowMs)
 
             // Single 64KB Direct ByteBuffer + single reusable UsageEvents.Event instance (0 GC churn)
@@ -167,7 +179,117 @@ class UsageCollectWorker(
                 if (labels.length() > 0) NativeBridge.nativeRememberAppNames(dbPath, labels.toString(), nowMs)
                 prefs.edit().putLong("name_check_ms", nowMs).apply()
             }
+            harvestAppIconsIfDue(context, dbPath, sourceId, prefs, nowMs)
             return totalEmitted
+        }
+
+        /**
+         * Extract bounded full-bleed PNG icons (<= 16 KB) for recorded Android apps visible
+         * under `<queries>` without loading any Jetpack Compose classes.
+         */
+        private fun harvestAppIconsIfDue(
+            context: Context,
+            dbPath: String,
+            sourceId: String,
+            prefs: SharedPreferences,
+            nowMs: Long,
+        ) {
+            val lastIcons = prefs.getLong("icon_check_ms", 0L)
+            if (lastIcons != 0L && nowMs - lastIcons < 3_600_000L) return
+
+            val keys = runCatching {
+                JSONArray(NativeBridge.nativeAppIconsDue(dbPath, sourceId, nowMs))
+            }.getOrNull() ?: return
+            val pm = context.packageManager
+            val limit = minOf(keys.length(), MAX_ICONS_PER_HARVEST)
+            for (i in 0 until limit) {
+                val key = keys.optString(i)
+                if (!key.startsWith("android:")) continue
+                val pkg = key.removePrefix("android:")
+                val png = extractAppIconPng(pm, pkg) ?: continue
+                NativeBridge.nativeRememberAppIcon(dbPath, key, png, nowMs)
+            }
+            // Only advance the hourly throttle once every due app has been inspected.
+            if (keys.length() <= MAX_ICONS_PER_HARVEST) {
+                prefs.edit().putLong("icon_check_ms", nowMs).apply()
+            }
+        }
+
+        internal fun extractAppIconPng(pm: PackageManager, packageName: String): ByteArray? {
+            if (packageName.isBlank()) return null
+            val drawable = runCatching {
+                val launchComponent = pm.getLaunchIntentForPackage(packageName)?.component
+                if (launchComponent != null) {
+                    pm.getActivityIcon(launchComponent)
+                } else {
+                    val info = pm.getApplicationInfo(
+                        packageName,
+                        PackageManager.ApplicationInfoFlags.of(0L),
+                    )
+                    if (info.icon != 0) pm.getApplicationIcon(info) else null
+                }
+            }.getOrNull() ?: return null
+            return renderDrawableToPng(drawable)
+        }
+
+        private fun renderDrawableToPng(drawable: Drawable): ByteArray? {
+            for (dim in intArrayOf(64, 48, 32)) {
+                val bitmap = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
+                try {
+                    val canvas = Canvas(bitmap)
+                    drawIconToCanvas(drawable, canvas, dim)
+                    if (!hasVisiblePixels(bitmap, dim)) continue
+                    val baos = ByteArrayOutputStream(4096)
+                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) {
+                        val bytes = baos.toByteArray()
+                        if (bytes.size in 32..MAX_ICON_PNG_BYTES) {
+                            return bytes
+                        }
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            return null
+        }
+
+        private fun drawIconToCanvas(drawable: Drawable, canvas: Canvas, dim: Int) {
+            if (drawable is AdaptiveIconDrawable) {
+                val bg = drawable.background?.let { it.constantState?.newDrawable()?.mutate() ?: it }
+                val fg = drawable.foreground?.let { it.constantState?.newDrawable()?.mutate() ?: it }
+                if (bg != null || fg != null) {
+                    // Map the 72dp safe viewport inside the 108dp adaptive layers cleanly to [0, dim].
+                    val inset = dim / 4
+                    bg?.setBounds(-inset, -inset, dim + inset, dim + inset)
+                    bg?.draw(canvas)
+                    fg?.setBounds(-inset, -inset, dim + inset, dim + inset)
+                    fg?.draw(canvas)
+                    return
+                }
+            }
+            val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable
+            val iw = copy.intrinsicWidth
+            val ih = copy.intrinsicHeight
+            if (iw > 0 && ih > 0 && iw != ih) {
+                val scale = minOf(dim.toFloat() / iw, dim.toFloat() / ih)
+                val w = maxOf(1, (iw * scale).toInt())
+                val h = maxOf(1, (ih * scale).toInt())
+                val left = (dim - w) / 2
+                val top = (dim - h) / 2
+                copy.setBounds(left, top, left + w, top + h)
+            } else {
+                copy.setBounds(0, 0, dim, dim)
+            }
+            copy.draw(canvas)
+        }
+
+        private fun hasVisiblePixels(bitmap: Bitmap, dim: Int): Boolean {
+            val pixels = IntArray(dim * dim)
+            bitmap.getPixels(pixels, 0, dim, 0, 0, dim, dim)
+            for (px in pixels) {
+                if ((px ushr 24) >= 16) return true
+            }
+            return false
         }
     }
 }

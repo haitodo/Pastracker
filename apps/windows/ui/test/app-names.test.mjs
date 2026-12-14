@@ -51,25 +51,36 @@ test("app keys appear only inside closed technical details", async (t) => {
   }
 });
 
-test("native icons batch packaged and desktop apps, retry misses and never leak between rows", async (t) => {
+test("native icons batch Windows and synced Android apps, retry misses and never leak between rows", async (t) => {
   const vite = await createServer({
     server: { middlewareMode: true, hmr: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   });
   t.after(() => vite.close());
-  const { subscribeNativeAppIcon } = await vite.ssrLoadModule("/src/iconCache.ts");
+  const { refreshSyncedAppIcons, subscribeNativeAppIcon } = await vite.ssrLoadModule("/src/iconCache.ts");
   const { EntityIcon } = await vite.ssrLoadModule("/src/components/EntityIcon.tsx");
   const packaged = "windows:aumid:Vendor.Editor_123!App";
   const desktop = "windows:exe:<pf>/suite/jre/bin/javaw.exe";
+  const android = "android:jp.ne.paypay.android.app";
   const timers = [];
   const batches = [];
   const url = "data:image/png;base64,AQID";
+  const androidUrl = "data:image/png;base64,BwgJ";
   globalThis.window = {
-    setTimeout: (fn, delay) => timers.push({ fn, delay }),
+    setTimeout: (fn, delay) => {
+      const handle = { fn, delay, cleared: false };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      if (handle && typeof handle === "object") handle.cleared = true;
+    },
     __TAURI_INTERNALS__: { invoke: async (cmd, args) => {
       assert.equal(cmd, "cmd_get_app_icons");
       batches.push(args.appKeys);
-      return batches.length === 1 ? { [desktop]: url } : { [packaged]: url + "BA==" };
+      if (batches.length === 1) return { [desktop]: url };
+      if (batches.length === 2) return { [packaged]: url + "BA==" };
+      return { [android]: androidUrl };
     } },
   };
   t.after(() => { delete globalThis.window; });
@@ -77,19 +88,35 @@ test("native icons batch packaged and desktop apps, retry misses and never leak 
     entityKey, displayName: "App", entityType: "app",
   }));
   let notifications = 0;
-  const cleanups = [packaged, desktop, desktop, "android:example", "example.org", "windows:system:protected"]
+  const cleanups = [packaged, desktop, desktop, android, "example.org", "windows:system:protected"]
     .map((key) => subscribeNativeAppIcon(key, () => { notifications++; }));
   assert.equal(timers.length, 1);
   await timers.shift().fn();
-  assert.deepEqual(batches, [[packaged, desktop]]);
+  assert.deepEqual(batches, [[packaged, desktop, android]]);
   assert.equal(notifications, 2);
   assert.ok(render(desktop).includes(url));
   assert.ok(!render(packaged).includes(url));
-  timers.find(({ delay }) => delay === 60_000).fn();
-  await timers.pop().fn();
+  assert.ok(!render(android).includes(androidUrl));
+
+  // Retry scheduled miss for packaged Windows app
+  const retryTimer = timers.find((entry) => !entry.cleared && entry.delay === 60_000);
+  retryTimer.cleared = true;
+  retryTimer.fn();
+  const retryFlush = timers.findLast((entry) => !entry.cleared && entry.delay === 12);
+  retryFlush.cleared = true;
+  await retryFlush.fn();
   assert.deepEqual(batches[1], [packaged]);
   assert.ok(render(packaged).includes(url + "BA=="));
   assert.equal(notifications, 3);
+
+  // Cloud sync completion immediately refreshes subscribed Android icons without waiting for the 60s timer
+  refreshSyncedAppIcons();
+  const syncFlush = timers.findLast((entry) => !entry.cleared && entry.delay === 12);
+  syncFlush.cleared = true;
+  await syncFlush.fn();
+  assert.deepEqual(batches[2], [android]);
+  assert.ok(render(android).includes(androidUrl));
+  assert.equal(notifications, 4);
   for (const cleanup of cleanups) cleanup();
 });
 

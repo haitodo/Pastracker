@@ -9,6 +9,7 @@ import {
 import {
   type Bloom256,
   type Env,
+  MAX_ENC_ICON_META_BYTES,
   PARTITION_BF_MASK,
   allocateMetaSequenceBlock,
   base64UrlToBytes,
@@ -267,7 +268,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     await env.DB.batch([
       env.DB.prepare(
         `SELECT app_tag, browser_tag, enc_ingest_meta, enc_user_meta, name_priority, enc_name_meta, name_updated_at,
-                category_source, updated_at, meta_seq
+                enc_icon_meta, icon_updated_at, category_source, updated_at, meta_seq
          FROM apps WHERE meta_seq > ?1 ORDER BY meta_seq ASC`,
       ).bind(sinceMetaSeq),
       env.DB.prepare(
@@ -296,6 +297,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     const encIng = blobToBytes(r.enc_ingest_meta);
     const encUsr = blobToBytes(r.enc_user_meta);
     const encName = blobToBytes(r.enc_name_meta);
+    const encIcon = blobToBytes(r.enc_icon_meta);
     return [
       {
         app_tag: bytesToHex(atag),
@@ -303,6 +305,8 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         enc_ingest_meta: encIng ? bytesToBase64Url(encIng) : undefined,
         enc_name_meta: encName ? bytesToBase64Url(encName) : undefined,
         name_updated_at: encName ? Number(r.name_updated_at) : undefined,
+        enc_icon_meta: encIcon ? bytesToBase64Url(encIcon) : undefined,
+        icon_updated_at: encIcon && r.icon_updated_at != null ? Number(r.icon_updated_at) : undefined,
         enc_user_meta: encUsr ? bytesToBase64Url(encUsr) : undefined,
         name_priority: Number(r.name_priority ?? 0),
         category_source: Number(r.category_source ?? 0),
@@ -376,6 +380,8 @@ interface EncryptedMetaPushBody {
     enc_user_meta?: string;
     enc_name_meta?: string;
     name_updated_at?: number;
+    enc_icon_meta?: string;
+    icon_updated_at?: number;
     name_priority?: number;
     category_source?: number;
     updated_at: number;
@@ -395,7 +401,9 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
   }
 
   const cats = (body.categories ?? []).filter((c) => Boolean(c.category_id && c.enc_meta));
-  const apps = (body.apps_meta ?? []).filter((a) => Boolean(a.app_tag && (a.enc_user_meta || a.enc_name_meta)));
+  const apps = (body.apps_meta ?? []).filter((a) =>
+    Boolean(a.app_tag && (a.enc_user_meta || a.enc_name_meta || a.enc_icon_meta)),
+  );
   const domains = (body.domains_meta ?? []).filter((d) => Boolean(d.domain_tag && d.enc_user_meta));
 
   const totalSeqNeeded = cats.length + apps.length + domains.length;
@@ -406,6 +414,7 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
     return jsonResponse({
       ok: true,
       applied_count: 0,
+      icons_applied_count: 0,
       latest_meta_seq: cur?.seq_val ?? 0,
     });
   }
@@ -413,6 +422,7 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
   let nextSeq = await allocateMetaSequenceBlock(env.DB, totalSeqNeeded);
   const stmts: D1PreparedStatement[] = [];
   let appliedCount = 0;
+  let iconsAppliedCount = 0;
 
   for (const c of cats) {
     const encBlob = base64UrlToBytes(c.enc_meta);
@@ -438,44 +448,73 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
     const appTagBlob = hexToBytes(a.app_tag, 16);
     if (!appTagBlob) continue;
     const seq = nextSeq++;
+    let rowApplied = false;
     if (a.enc_name_meta && a.name_updated_at != null && Number.isSafeInteger(a.name_updated_at)) {
       const enc = base64UrlToBytes(a.enc_name_meta);
-      if (!enc || enc.length < 17) continue;
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO apps (app_tag, enc_name_meta, name_updated_at, updated_at, meta_seq)
-           VALUES (?1, ?2, ?3, 0, ?4)
-           ON CONFLICT(app_tag) DO UPDATE SET
-             enc_name_meta = excluded.enc_name_meta,
-             name_updated_at = excluded.name_updated_at,
-             meta_seq = excluded.meta_seq
-           WHERE apps.name_updated_at IS NULL
-              OR excluded.name_updated_at >= apps.name_updated_at`,
-        ).bind(appTagBlob, enc, a.name_updated_at, seq),
-      );
-      if (!a.enc_user_meta) appliedCount++;
+      if (enc && enc.length >= 17) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO apps (app_tag, enc_name_meta, name_updated_at, updated_at, meta_seq)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(app_tag) DO UPDATE SET
+               enc_name_meta = excluded.enc_name_meta,
+               name_updated_at = excluded.name_updated_at,
+               meta_seq = excluded.meta_seq
+             WHERE apps.name_updated_at IS NULL
+                OR excluded.name_updated_at >= apps.name_updated_at`,
+          ).bind(appTagBlob, enc, a.name_updated_at, seq),
+        );
+        rowApplied = true;
+      }
     }
-    if (!a.enc_user_meta) continue;
-    const encBlob = base64UrlToBytes(a.enc_user_meta);
-    if (!encBlob || encBlob.length < 17) continue;
-    const btagBlob = typeof a.browser_tag === "string" ? hexToBytes(a.browser_tag, 8) : null;
-    const catSrc = a.category_source ?? 1;
-    appliedCount++;
-    stmts.push(
-      env.DB.prepare(
-        `INSERT INTO apps
-           (app_tag, browser_tag, enc_user_meta, category_source, updated_at, meta_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(app_tag) DO UPDATE SET
-           browser_tag = COALESCE(excluded.browser_tag, apps.browser_tag),
-           enc_user_meta = excluded.enc_user_meta,
-           category_source = MAX(apps.category_source, excluded.category_source),
-           updated_at = excluded.updated_at,
-           meta_seq = excluded.meta_seq
-         WHERE excluded.category_source > apps.category_source
-            OR (excluded.category_source = apps.category_source AND excluded.updated_at >= apps.updated_at)`,
-      ).bind(appTagBlob, btagBlob, encBlob, catSrc, a.updated_at, seq),
-    );
+    if (
+      a.enc_icon_meta &&
+      a.icon_updated_at != null &&
+      Number.isSafeInteger(a.icon_updated_at) &&
+      a.icon_updated_at > 0
+    ) {
+      const encIcon = base64UrlToBytes(a.enc_icon_meta);
+      if (encIcon && encIcon.length >= 17 && encIcon.length <= MAX_ENC_ICON_META_BYTES) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO apps (app_tag, enc_icon_meta, icon_updated_at, updated_at, meta_seq)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(app_tag) DO UPDATE SET
+               enc_icon_meta = excluded.enc_icon_meta,
+               icon_updated_at = excluded.icon_updated_at,
+               meta_seq = excluded.meta_seq
+             WHERE apps.icon_updated_at IS NULL
+                OR excluded.icon_updated_at >= apps.icon_updated_at`,
+          ).bind(appTagBlob, encIcon, a.icon_updated_at, seq),
+        );
+        iconsAppliedCount++;
+        rowApplied = true;
+      }
+    }
+    if (a.enc_user_meta) {
+      const encBlob = base64UrlToBytes(a.enc_user_meta);
+      if (encBlob && encBlob.length >= 17) {
+        const btagBlob = typeof a.browser_tag === "string" ? hexToBytes(a.browser_tag, 8) : null;
+        const catSrc = a.category_source ?? 1;
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO apps
+               (app_tag, browser_tag, enc_user_meta, category_source, updated_at, meta_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(app_tag) DO UPDATE SET
+               browser_tag = COALESCE(excluded.browser_tag, apps.browser_tag),
+               enc_user_meta = excluded.enc_user_meta,
+               category_source = MAX(apps.category_source, excluded.category_source),
+               updated_at = excluded.updated_at,
+               meta_seq = excluded.meta_seq
+             WHERE excluded.category_source > apps.category_source
+                OR (excluded.category_source = apps.category_source AND excluded.updated_at >= apps.updated_at)`,
+          ).bind(appTagBlob, btagBlob, encBlob, catSrc, a.updated_at, seq),
+        );
+        rowApplied = true;
+      }
+    }
+    if (rowApplied) appliedCount++;
   }
 
   for (const d of domains) {
@@ -507,6 +546,7 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
   return jsonResponse({
     ok: true,
     applied_count: appliedCount,
+    icons_applied_count: iconsAppliedCount,
     latest_meta_seq: nextSeq - 1,
   });
 }

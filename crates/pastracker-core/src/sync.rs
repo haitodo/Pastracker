@@ -8,14 +8,14 @@ use crate::app_names::{observed_name, valid_name};
 use crate::cf_analytics::{save_cached_cloud_storage, CloudStorageSummary};
 use crate::crypto::E2eeKeyring;
 use crate::db::{url_text_matches_query, LocalStore};
-use crate::id::{new_batch_id, sha256_hex};
+use crate::id::{deterministic_record_id, new_batch_id, sha256_hex};
 use crate::models::{
     AppCustomNamePlain, AppIngestMetaPlain, AppUserMetaPlain, Category, CategoryMetaPlain,
-    ColdManifestDescriptor, CoverageUpdate, DomainUserMetaPlain, EncryptedBatchRequest,
-    EncryptedIngestRecord, EncryptedMultiBatchRequest, IngestBatchResponse, IngestRecord,
-    MultiIngestBatchResponse, MultiSourceBatchItem, RemoteAppMetaDelta, RemoteCategoryDelta,
-    RemoteDomainMetaDelta, RemoteHealthAlert, UnifiedHistorySearchResponse, WebVisitRecord,
-    INGEST_SCHEMA_VERSION,
+    ColdManifestDescriptor, CoverageUpdate, DomainUserMetaPlain, EncryptedAppIconItem,
+    EncryptedBatchRequest, EncryptedIngestRecord, EncryptedMultiBatchRequest, IngestBatchResponse,
+    IngestRecord, MultiIngestBatchResponse, MultiSourceBatchItem, RemoteAppMetaDelta,
+    RemoteCategoryDelta, RemoteDomainMetaDelta, RemoteHealthAlert, UnifiedHistorySearchResponse,
+    WebVisitRecord, INGEST_SCHEMA_VERSION,
 };
 use crate::presets::detect_browser_family;
 use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_v1_decrypted};
@@ -23,6 +23,8 @@ use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_v1_decrypted
 pub const MAX_BATCH_RECORDS_NORMAL: usize = 500;
 pub const MAX_BATCH_RECORDS_BACKFILL: usize = 250;
 pub const MAX_BATCH_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_ICON_BATCH_COUNT: usize = 12;
+pub const MAX_ICON_BATCH_JSON_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedHttpRequest {
@@ -55,8 +57,17 @@ pub struct PendingMetaMutationRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedIconIngestBatch {
+    pub batch_id: String,
+    pub synced_icons: Vec<(String, String)>,
+    pub body_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedMetaPush {
     pub mutation_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_icons: Vec<(String, String)>,
     pub body_json: String,
 }
 
@@ -110,6 +121,7 @@ pub struct DecryptedAppMetaDelta {
     pub app_key: String,
     pub observed_name: Option<String>,
     pub name_edit: Option<(i64, Option<String>)>,
+    pub icon_png: Option<(i64, Vec<u8>)>,
     pub settings: Option<AppUserMetaPlain>,
     pub category_source: u8,
     pub updated_at: i64,
@@ -714,6 +726,7 @@ impl SansIoSync {
             browser_tag,
             records: enc_records,
             coverage: eff_coverage,
+            app_icons: Vec::new(),
         };
         let body_json =
             serde_json::to_string(&req).map_err(|e| format!("serialize ingest batch: {e}"))?;
@@ -758,6 +771,113 @@ impl SansIoSync {
             .map_err(|e| format!("finalize_committed_batch: {e}"))?;
 
         Ok(resp)
+    }
+
+    /// Build a deterministic, idempotent `POST /v1/ingest` batch carrying only
+    /// encrypted app icons so write-only `pst_ing_*` sources can sync icons
+    /// without interfering with inflight activity record batch hashes.
+    pub fn prepare_icon_ingest_batch(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        source_id: &str,
+        host_os: &str,
+    ) -> Result<Option<PreparedIconIngestBatch>, String> {
+        let unsynced = store
+            .list_unsynced_app_icons(Some(host_os), MAX_ICON_BATCH_COUNT)
+            .map_err(|e| format!("list_unsynced_app_icons: {e}"))?;
+        if unsynced.is_empty() {
+            return Ok(None);
+        }
+
+        let mut app_icons = Vec::with_capacity(unsynced.len());
+        let mut synced_icons = Vec::with_capacity(unsynced.len());
+        let mut approx_bytes = 512usize;
+        let mut sig_parts = Vec::with_capacity(unsynced.len());
+
+        for row in unsynced {
+            let eff_os = if row.app_key.starts_with("android:") {
+                "android"
+            } else {
+                row.os.as_str()
+            };
+            let app_tag = keyring.app_tag_hex(eff_os, &row.app_key);
+            let enc_icon_meta = keyring.encrypt_app_icon_b64(
+                &app_tag,
+                row.updated_at,
+                &row.app_key,
+                &row.png_bytes,
+            )?;
+            let item = EncryptedAppIconItem {
+                app_tag,
+                enc_icon_meta,
+                icon_updated_at: row.updated_at,
+            };
+            let item_len = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(4096);
+            if !app_icons.is_empty() && approx_bytes + item_len > MAX_ICON_BATCH_JSON_BYTES {
+                break;
+            }
+            approx_bytes += item_len + 2;
+            sig_parts.push(format!("{}:{}:{}", row.app_key, row.icon_hash, row.updated_at));
+            synced_icons.push((row.app_key, row.icon_hash));
+            app_icons.push(item);
+        }
+
+        if app_icons.is_empty() {
+            return Ok(None);
+        }
+
+        let batch_id = deterministic_record_id(
+            source_id,
+            &format!("app_icons_batch:{}", sig_parts.join("|")),
+        );
+        let req = EncryptedBatchRequest {
+            schema_version: INGEST_SCHEMA_VERSION,
+            sync_mode: "normal".to_string(),
+            batch_id: batch_id.clone(),
+            source_id: source_id.to_string(),
+            source_type: None,
+            source_name: None,
+            browser_tag: None,
+            records: Vec::new(),
+            coverage: Vec::new(),
+            app_icons,
+        };
+        let body_json = serde_json::to_string(&req)
+            .map_err(|e| format!("serialize icon ingest batch: {e}"))?;
+        Ok(Some(PreparedIconIngestBatch {
+            batch_id,
+            synced_icons,
+            body_json,
+        }))
+    }
+
+    /// Acknowledge an icon-only ingest batch. Only marks icons as synced when the
+    /// server explicitly reports `icons_accepted_count >= sent_icons.len()`, so an
+    /// older Worker deployment never causes icons to be silently skipped later.
+    pub fn apply_icon_ingest_ack(
+        store: &LocalStore,
+        expected_batch_id: &str,
+        sent_icons: &[(String, String)],
+        response_json: &str,
+    ) -> Result<usize, String> {
+        let resp: IngestBatchResponse =
+            serde_json::from_str(response_json).map_err(|e| format!("parse icon ack: {e}"))?;
+        if resp.batch_id != expected_batch_id {
+            return Err(format!(
+                "icon batch_id mismatch: expected {}, got {}",
+                expected_batch_id, resp.batch_id
+            ));
+        }
+        if resp.status != "committed" && resp.status != "already_committed" {
+            return Err(format!("unexpected icon batch status: {}", resp.status));
+        }
+        if !sent_icons.is_empty() && resp.icons_accepted_count >= sent_icons.len() {
+            store
+                .mark_app_icons_synced(sent_icons)
+                .map_err(|e| format!("mark_app_icons_synced: {e}"))?;
+            return Ok(sent_icons.len());
+        }
+        Ok(0)
     }
 
     /// Coalesce up to 4 sources (`windows_os` + local `browser_ext` profiles) into a single
@@ -972,6 +1092,7 @@ impl SansIoSync {
                 browser_tag,
                 records: enc_records,
                 coverage: eff_coverage,
+                app_icons: Vec::new(),
             });
         }
 
@@ -1040,14 +1161,18 @@ impl SansIoSync {
         let rows = store
             .list_pending_meta_mutations()
             .map_err(|e| format!("list_pending_meta_mutations: {e}"))?;
-        if rows.is_empty() {
+        let unsynced_icons = store
+            .list_unsynced_app_icons(None, MAX_ICON_BATCH_COUNT)
+            .map_err(|e| format!("list_unsynced_app_icons: {e}"))?;
+        if rows.is_empty() && unsynced_icons.is_empty() {
             return Ok(None);
         }
 
         let mut categories = Vec::new();
-        let mut apps_meta = Vec::new();
+        let mut apps_meta: Vec<RemoteAppMetaDelta> = Vec::new();
         let mut domains_meta = Vec::new();
         let mut mutation_keys = Vec::with_capacity(rows.len());
+        let mut synced_icons: Vec<(String, String)> = Vec::new();
 
         for r in rows {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&r.payload_json) {
@@ -1230,6 +1355,39 @@ impl SansIoSync {
             mutation_keys.push(r.mutation_key);
         }
 
+        let mut icon_bytes = 0usize;
+        for icon in unsynced_icons {
+            let eff_os = if icon.app_key.starts_with("android:") {
+                "android"
+            } else {
+                icon.os.as_str()
+            };
+            let app_tag = keyring.app_tag_hex(eff_os, &icon.app_key);
+            let enc_icon = keyring.encrypt_app_icon_b64(
+                &app_tag,
+                icon.updated_at,
+                &icon.app_key,
+                &icon.png_bytes,
+            )?;
+            if !synced_icons.is_empty() && icon_bytes + enc_icon.len() > MAX_ICON_BATCH_JSON_BYTES {
+                break;
+            }
+            icon_bytes += enc_icon.len();
+            if let Some(existing) = apps_meta.iter_mut().find(|a| a.app_tag == app_tag) {
+                existing.enc_icon_meta = Some(enc_icon);
+                existing.icon_updated_at = Some(icon.updated_at);
+            } else {
+                apps_meta.push(RemoteAppMetaDelta {
+                    app_tag,
+                    enc_icon_meta: Some(enc_icon),
+                    icon_updated_at: Some(icon.updated_at),
+                    updated_at: icon.updated_at,
+                    ..Default::default()
+                });
+            }
+            synced_icons.push((icon.app_key, icon.icon_hash));
+        }
+
         let body_json = serde_json::to_string(&serde_json::json!({
             "categories": categories,
             "apps_meta": apps_meta,
@@ -1239,6 +1397,7 @@ impl SansIoSync {
 
         Ok(Some(PreparedMetaPush {
             mutation_keys,
+            synced_icons,
             body_json,
         }))
     }
@@ -1248,11 +1407,24 @@ impl SansIoSync {
         mutation_keys: &[String],
         response_json: &str,
     ) -> Result<i64, String> {
+        let (seq, _) =
+            Self::apply_meta_push_ack_with_icons(store, mutation_keys, &[], response_json)?;
+        Ok(seq)
+    }
+
+    pub fn apply_meta_push_ack_with_icons(
+        store: &LocalStore,
+        mutation_keys: &[String],
+        synced_icons: &[(String, String)],
+        response_json: &str,
+    ) -> Result<(i64, usize), String> {
         #[derive(Deserialize)]
         struct Ack {
             ok: bool,
             #[serde(default)]
             latest_meta_seq: i64,
+            #[serde(default)]
+            icons_applied_count: usize,
         }
         let ack: Ack =
             serde_json::from_str(response_json).map_err(|e| format!("parse meta ack: {e}"))?;
@@ -1262,7 +1434,16 @@ impl SansIoSync {
         store
             .clear_pending_mutations(mutation_keys)
             .map_err(|e| format!("clear_pending_mutations: {e}"))?;
-        Ok(ack.latest_meta_seq)
+        let icons_marked =
+            if !synced_icons.is_empty() && ack.icons_applied_count >= synced_icons.len() {
+                store
+                    .mark_app_icons_synced(synced_icons)
+                    .map_err(|e| format!("mark_app_icons_synced: {e}"))?;
+                synced_icons.len()
+            } else {
+                0
+            };
+        Ok((ack.latest_meta_seq, icons_marked))
     }
 
     pub fn build_pull_url(
@@ -1404,11 +1585,18 @@ impl SansIoSync {
                     )
                 })
                 .transpose()?;
+            let icon_at = app.icon_updated_at.unwrap_or(app.updated_at);
+            let icon = app
+                .enc_icon_meta
+                .as_ref()
+                .map(|blob| keyring.decrypt_app_icon_b64(&app.app_tag, icon_at, blob))
+                .transpose()?;
             let Some(key) = settings
                 .as_ref()
                 .map(|v| &v.app_key)
                 .or_else(|| ingested.as_ref().map(|v| &v.app_key))
                 .or_else(|| edit.as_ref().map(|v| &v.app_key))
+                .or_else(|| icon.as_ref().map(|(k, _)| k))
             else {
                 continue;
             };
@@ -1431,11 +1619,14 @@ impl SansIoSync {
                 .as_ref()
                 .map(|v| v.name.as_str())
                 .and_then(|s| observed_name(key, s));
+            let key_owned = key.clone();
+            let icon_png = icon.map(|(_, png)| (icon_at, png));
             apps_meta.push(DecryptedAppMetaDelta {
                 os: os.to_owned(),
-                app_key: key.clone(),
+                app_key: key_owned,
                 observed_name: observed.map(str::to_owned),
                 name_edit,
+                icon_png,
                 settings,
                 category_source: app.category_source,
                 updated_at: app.updated_at,

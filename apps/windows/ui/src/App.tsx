@@ -22,6 +22,7 @@ import {
   setWindowTheme,
   triggerSyncNow,
 } from "./api";
+import { refreshSyncedAppIcons } from "./iconCache";
 import { refreshWhileVisible } from "./liveRefresh";
 import { ActivityTimelinePanel } from "./components/ActivityTimelinePanel";
 import { DetailPanel, type DetailSelection } from "./components/DetailPanel";
@@ -429,6 +430,7 @@ export function App() {
     setQuickSyncing(true);
     try {
       await triggerSyncNow();
+      refreshSyncedAppIcons();
       const st = await getSystemStatus();
       setHealthAlerts(st.health_alerts ?? []);
       await refreshAfterChange();
@@ -719,6 +721,7 @@ export function App() {
               onChangeSidebarDefault={handleChangeSidebarDefault}
               onResetSidebarDefaults={handleResetSidebarDefaults}
               onSynced={(alerts) => {
+                refreshSyncedAppIcons();
                 setHealthAlerts(alerts);
                 void refreshAfterChange();
               }}

@@ -31,6 +31,17 @@ pub const MASTER_KEY_PREFIX: &str = "pst_e2ee_";
 pub const MIN_BF256_BITS: u32 = 40;
 pub const PARTITION_BF_BYTES: usize = 4096; // 32,768 bits (4 KB)
 pub const PARTITION_BF_MASK: u16 = 0x7fff;
+pub const MAX_APP_ICON_PNG_BYTES: usize = 16 * 1024;
+const APP_ICON_ENVELOPE_MAGIC: &[u8; 4] = b"PSI\x01";
+const APP_ICON_BUCKET_STEP: usize = 256;
+
+/// Verify that raw bytes are a bounded, complete PNG image.
+pub fn is_valid_png_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 32
+        && bytes.len() <= MAX_APP_ICON_PNG_BYTES
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes.ends_with(b"IEND\xaeB\x60\x82")
+}
 
 #[derive(Clone)]
 pub struct E2eeKeyring {
@@ -224,6 +235,83 @@ impl E2eeKeyring {
     ) -> Result<T, String> {
         let json = self.decrypt_str_b64(context, ciphertext_b64)?;
         serde_json::from_str(&json).map_err(|e| format!("deserialize decrypted meta: {e}"))
+    }
+
+    /// Encrypt a bounded PNG app icon together with its canonical `app_key` using
+    /// 256-byte bucket padding and context-bound AES-256-GCM-SIV.
+    pub fn encrypt_app_icon_b64(
+        &self,
+        app_tag: &str,
+        icon_updated_at: i64,
+        app_key: &str,
+        png_bytes: &[u8],
+    ) -> Result<String, String> {
+        let trimmed_key = app_key.trim();
+        if trimmed_key.is_empty() || trimmed_key.len() > 512 {
+            return Err("invalid app_key length for icon".to_string());
+        }
+        if !is_valid_png_bytes(png_bytes) {
+            return Err("invalid or oversized PNG app icon".to_string());
+        }
+        let key_bytes = trimmed_key.as_bytes();
+        let raw_len = 4 + 2 + 4 + key_bytes.len() + png_bytes.len();
+        let padded_len = raw_len.div_ceil(APP_ICON_BUCKET_STEP) * APP_ICON_BUCKET_STEP;
+        let mut plain = vec![0u8; padded_len];
+        plain[0..4].copy_from_slice(APP_ICON_ENVELOPE_MAGIC);
+        plain[4..6].copy_from_slice(&(key_bytes.len() as u16).to_be_bytes());
+        plain[6..10].copy_from_slice(&(png_bytes.len() as u32).to_be_bytes());
+        plain[10..10 + key_bytes.len()].copy_from_slice(key_bytes);
+        plain[10 + key_bytes.len()..raw_len].copy_from_slice(png_bytes);
+        let ctx = format!("v1:app_icon:{app_tag}:{icon_updated_at}");
+        self.encrypt_b64(&ctx, &plain)
+    }
+
+    /// Decrypt and authenticate a synced PNG app icon, verifying that its embedded
+    /// `app_key` matches `app_tag` and that the payload is a valid bounded PNG.
+    pub fn decrypt_app_icon_b64(
+        &self,
+        app_tag: &str,
+        icon_updated_at: i64,
+        ciphertext_b64: &str,
+    ) -> Result<(String, Vec<u8>), String> {
+        let ctx = format!("v1:app_icon:{app_tag}:{icon_updated_at}");
+        let plain = self.decrypt_b64(&ctx, ciphertext_b64)?;
+        if plain.len() < 10
+            || plain.len() % APP_ICON_BUCKET_STEP != 0
+            || &plain[0..4] != APP_ICON_ENVELOPE_MAGIC
+        {
+            return Err("invalid encrypted app icon envelope".to_string());
+        }
+        let key_len = u16::from_be_bytes([plain[4], plain[5]]) as usize;
+        let png_len = u32::from_be_bytes([plain[6], plain[7], plain[8], plain[9]]) as usize;
+        if key_len == 0 || key_len > 512 || png_len > MAX_APP_ICON_PNG_BYTES {
+            return Err("invalid app icon header bounds".to_string());
+        }
+        let raw_end = 10usize
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(png_len))
+            .ok_or_else(|| "app icon envelope overflow".to_string())?;
+        if raw_end > plain.len() {
+            return Err("truncated app icon envelope".to_string());
+        }
+        if plain[raw_end..].iter().any(|&b| b != 0) {
+            return Err("non-zero app icon envelope padding".to_string());
+        }
+        let app_key = String::from_utf8(plain[10..10 + key_len].to_vec())
+            .map_err(|e| format!("invalid utf8 app_key in icon: {e}"))?;
+        let eff_os = if app_key.starts_with("android:") {
+            "android"
+        } else {
+            "windows"
+        };
+        if self.app_tag_hex(eff_os, &app_key) != app_tag {
+            return Err("app icon app_tag mismatch".to_string());
+        }
+        let png_bytes = plain[10 + key_len..raw_end].to_vec();
+        if !is_valid_png_bytes(&png_bytes) {
+            return Err("decrypted app icon is not a valid PNG".to_string());
+        }
+        Ok((app_key, png_bytes))
     }
 
     // ---------- Two-Tier Keyed Bloom Filter ----------
@@ -679,5 +767,46 @@ mod tests {
             pbits_b64,
             "cAPFA1sFGAc-B30MEg5gEX0UBhXKFjUbxBxjHbkdIB5WHtwe8R98IGchQCSTJCMl3yXkJ28p-CqLLwUw2TDkMoE0wzTINcA3ATnkOV06kDtbPPU8yz0XPtg-rz-WQOBAzUGHRu9G80gbT6VPc1IxU0lTz1PPVG9XQFzAXJpg52LBZNpkJGZXZzlqS2qia-NrEWyvbNBsE22abYtu2W7dbuBzInQzd3Z4sHjIeH96TnzGfaR-"
         );
+    }
+
+    #[test]
+    fn encrypted_app_icon_roundtrips_pads_and_rejects_tampering() {
+        let ring = E2eeKeyring::from_secret(
+            "pst_e2ee_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let app_key = "android:jp.ne.paypay.android.app";
+        let app_tag = ring.app_tag_hex("android", app_key);
+        let updated_at = 1_765_400_000_000i64;
+        // Minimal structurally valid PNG envelope for unit testing
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&[0u8; 40]);
+        png.extend_from_slice(b"IEND\xaeB\x60\x82");
+
+        let enc = ring
+            .encrypt_app_icon_b64(&app_tag, updated_at, app_key, &png)
+            .unwrap();
+        let raw_ct = URL_SAFE_NO_PAD.decode(&enc).unwrap();
+        assert_eq!(raw_ct.len(), APP_ICON_BUCKET_STEP + 16);
+
+        let (dec_key, dec_png) = ring
+            .decrypt_app_icon_b64(&app_tag, updated_at, &enc)
+            .unwrap();
+        assert_eq!(dec_key, app_key);
+        assert_eq!(dec_png, png);
+
+        // Wrong timestamp or swapped tag must fail authentication
+        assert!(ring.decrypt_app_icon_b64(&app_tag, updated_at + 1, &enc).is_err());
+        let other_tag = ring.app_tag_hex("android", "android:com.example.other");
+        assert!(ring.decrypt_app_icon_b64(&other_tag, updated_at, &enc).is_err());
+
+        // Non-PNG or oversized bytes must be rejected
+        assert!(ring.encrypt_app_icon_b64(&app_tag, updated_at, app_key, b"not-a-png").is_err());
+        let mut oversized = vec![0u8; MAX_APP_ICON_PNG_BYTES + 64];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let tail = oversized.len() - 8;
+        oversized[tail..].copy_from_slice(b"IEND\xaeB\x60\x82");
+        assert!(ring.encrypt_app_icon_b64(&app_tag, updated_at, app_key, &oversized).is_err());
     }
 }

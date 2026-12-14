@@ -11,6 +11,9 @@ object NativeBridge {
 
     external fun nativeAppNamesDue(dbPath: String, sourceId: String, nowMs: Long): String
     external fun nativeRememberAppNames(dbPath: String, labels: String, nowMs: Long)
+    external fun nativeAppIconsDue(dbPath: String, sourceId: String, nowMs: Long): String
+    external fun nativeRememberAppIcon(dbPath: String, appKey: String, pngBytes: ByteArray, nowMs: Long): Boolean
+    external fun nativeGetAppIconPng(dbPath: String, appKey: String): ByteArray?
 
     external fun nativeIngestUsageChunk(
         dbPath: String,
@@ -130,6 +133,19 @@ object NativeBridge {
         nowMs: Long,
     ): Boolean
 
+    external fun nativePrepareIconIngestBatchJson(
+        dbPath: String,
+        sourceId: String,
+        masterKey: String,
+    ): String
+
+    external fun nativeApplyIconIngestAck(
+        dbPath: String,
+        batchId: String,
+        syncedIconsJson: String,
+        responseJson: String,
+    ): Int
+
     external fun nativePrepareMetaPushJson(dbPath: String, masterKey: String): String
 
     external fun nativeApplyMetaPushAck(
@@ -137,6 +153,13 @@ object NativeBridge {
         mutationKeysJson: String,
         responseJson: String,
     ): Boolean
+
+    external fun nativeApplyMetaPushAckWithIcons(
+        dbPath: String,
+        mutationKeysJson: String,
+        syncedIconsJson: String,
+        responseJson: String,
+    ): Int
 
     external fun nativeBuildPullUrl(
         dbPath: String,

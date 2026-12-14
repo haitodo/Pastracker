@@ -18,6 +18,7 @@ pub(crate) fn url_text_matches_query(url: &str, q_lower: &str) -> bool {
 }
 
 mod app_catalog;
+pub use app_catalog::LocalAppIconRow;
 use app_catalog::NameSource;
 use crate::app_names::{observed_name, AppNameResolver};
 use crate::id::{deterministic_record_id, deterministic_session_id};
@@ -28,7 +29,7 @@ use crate::presets::{
 use crate::privacy::PrivacyEngine;
 use crate::sync::{DecryptedPullDelta, PendingMetaMutationRow};
 
-const LOCAL_DB_SCHEMA_VERSION: i32 = 10;
+const LOCAL_DB_SCHEMA_VERSION: i32 = 11;
 pub const LOCAL_CACHE_RETENTION_MS: i64 = 30 * 86_400_000;
 pub const LIVE_WEB_SESSION_STALE_MS: i64 = 390_000; // 6.5m cap (5m MV3 checkpoint + 90s grace)
 pub const MAX_CACHED_PSTA_BYTES: i64 = 32 * 1024 * 1024; // 32 MB local LRU cache for cold PSTA v1 blobs
@@ -206,6 +207,15 @@ impl LocalStore {
                     app_key           TEXT PRIMARY KEY,
                     custom_name       TEXT NULL,
                     name_updated_at   INTEGER NOT NULL
+                ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS app_icons (
+                    app_key     TEXT PRIMARY KEY,
+                    os          TEXT NOT NULL,
+                    png_bytes   BLOB NOT NULL,
+                    icon_hash   TEXT NOT NULL,
+                    updated_at  INTEGER NOT NULL,
+                    synced_hash TEXT NULL
                 ) WITHOUT ROWID;
 
                 CREATE TABLE IF NOT EXISTS domains_meta (
@@ -1827,6 +1837,10 @@ impl LocalStore {
             if let Some((at, name)) = &app.name_edit {
                 max_remote_hlc = max_remote_hlc.max(*at);
                 Self::write_custom_name(&tx, &app.app_key, name.as_deref(), *at, false)?;
+            }
+            if let Some((icon_at, png)) = &app.icon_png {
+                max_remote_hlc = max_remote_hlc.max(*icon_at);
+                Self::upsert_synced_app_icon_tx(&tx, &app.app_key, &app.os, png, *icon_at)?;
             }
             let Some(settings) = &app.settings else {
                 continue;

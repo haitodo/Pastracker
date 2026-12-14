@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
+import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.CompactPanel
@@ -83,6 +84,7 @@ private data class ActivityRow(
     val start: Instant,
     val end: Instant,
     val device: String,
+    val entityKey: String?,
     val name: String,
     val detail: String?,
     val url: String?,
@@ -107,6 +109,7 @@ private data class ActivityDay(val activeSeconds: Int, val isPaused: Boolean, va
                         "android" -> "Android"
                         else -> ""
                     },
+                    entityKey = row.optionalString("entity_key"),
                     name = row.getString("display_name"),
                     detail = row.optionalString("detail_title"),
                     url = row.optionalString("url"),
@@ -125,6 +128,7 @@ private data class MobileCategoryChip(
 )
 
 private data class MobileBlockEntity(
+    val entityKey: String,
     val name: String,
     val durationSec: Int,
     val brandColor: String,
@@ -175,6 +179,7 @@ private data class MobileTimelineDay(
                 val items = List(itemsArr.length()) { j ->
                     val it = itemsArr.getJSONObject(j)
                     MobileBlockEntity(
+                        entityKey = it.optString("entity_key"),
                         name = it.optString("display_name"),
                         durationSec = it.optInt("duration_sec"),
                         brandColor = it.optString("brand_color", "#4154B3"),
@@ -561,10 +566,11 @@ private fun TimelineBlockCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .background(parseHexColor(item.brandColor, colors.stamp), CircleShape),
+                        AppEntityBadge(
+                            entityKey = item.entityKey,
+                            brandColor = parseHexColor(item.brandColor, colors.stamp),
+                            size = 18.dp,
+                            fallbackDotSize = 8.dp,
                         )
                         Text(
                             item.name,
@@ -641,15 +647,28 @@ private fun ActivityTimelineRow(row: ActivityRow, expanded: Boolean, onClick: ()
                 Modifier.weight(1f).padding(vertical = 7.dp, horizontal = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(
-                    title,
-                    fontFamily = SansFont,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                    maxLines = if (expanded) Int.MAX_VALUE else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (row.kind == "app" && row.entityKey?.startsWith("android:") == true) {
+                        AppEntityBadge(
+                            entityKey = row.entityKey,
+                            brandColor = dot,
+                            size = 16.dp,
+                            fallbackDotSize = 7.dp,
+                        )
+                    }
+                    Text(
+                        title,
+                        fontFamily = SansFont,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = if (expanded) Int.MAX_VALUE else 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     subtitle,
                     fontFamily = SansFont,

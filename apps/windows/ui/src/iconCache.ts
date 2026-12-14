@@ -13,8 +13,14 @@ const icons = new Map<string, IconEntry>();
 const queued = new Set<string>();
 let flushTimer: number | null = null;
 
+/** Local Windows apps support on-demand Shell icon refresh from the inspector. */
 export function supportsNativeAppIcon(key: string | null | undefined): key is string {
   return isTauriRuntime() && !!key && /^windows:(?:exe|aumid):.+/.test(key);
+}
+
+/** Both local Windows apps and cloud-synced Android apps resolve PNG icons via IPC. */
+export function supportsAppIconLookup(key: string | null | undefined): key is string {
+  return isTauriRuntime() && !!key && /^(?:windows:(?:exe|aumid):|android:).+/.test(key);
 }
 
 function enqueue(key: string) {
@@ -80,8 +86,22 @@ export function refreshNativeAppIcon(key: string): Promise<boolean> {
   return entry.refreshing ??= refresh(key, entry);
 }
 
+/** Re-read synced Android app icons immediately after cloud sync completes. */
+export function refreshSyncedAppIcons(): void {
+  if (!isTauriRuntime()) return;
+  for (const [key, entry] of icons.entries()) {
+    if (!key.startsWith("android:")) continue;
+    window.clearTimeout(entry.timer);
+    if (entry.listeners.size > 0) {
+      enqueue(key);
+    } else {
+      icons.delete(key);
+    }
+  }
+}
+
 export function subscribeNativeAppIcon(key: string | null | undefined, notify: () => void) {
-  if (!supportsNativeAppIcon(key)) return () => {};
+  if (!supportsAppIconLookup(key)) return () => {};
   let entry = icons.get(key);
   if (!entry) {
     entry = { url: null, listeners: new Set() };

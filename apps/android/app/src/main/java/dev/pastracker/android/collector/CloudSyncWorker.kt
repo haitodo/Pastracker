@@ -129,15 +129,49 @@ class CloudSyncWorker(
                         }
                         if (!ackOk) return SyncSummary(ok = false, message = "バッチ ACK 検証失敗")
                     }
+
+                    // 1b. Push any unsynced encrypted Android app icons via the same write-only endpoint
+                    for (iconPage in 0 until 10) {
+                        val iconPrepRaw = NativeBridge.nativePrepareIconIngestBatchJson(dbPath, sourceId, masterKey)
+                        if (iconPrepRaw.isEmpty()) break
+                        val iconPrep = JSONObject(iconPrepRaw)
+                        val iconBatchId = iconPrep.getString("batch_id")
+                        val syncedIconsJson = iconPrep.getJSONArray("synced_icons").toString()
+                        val iconBodyJson = iconPrep.getString("body_json")
+
+                        val iconReq = Request.Builder()
+                            .url("$baseUrl/v1/ingest")
+                            .header("Authorization", "Bearer $ingestToken")
+                            .post(iconBodyJson.toRequestBody(JSON_MEDIA))
+                            .build()
+
+                        val marked = runCatching {
+                            httpClient.newCall(iconReq).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use 0
+                                val respText = resp.body?.string().orEmpty()
+                                NativeBridge.nativeApplyIconIngestAck(
+                                    dbPath,
+                                    iconBatchId,
+                                    syncedIconsJson,
+                                    respText,
+                                )
+                            }
+                        }.getOrDefault(0)
+                        if (marked <= 0) break
+                    }
                 }
 
                 // 2. Zero-knowledge metadata push & multi-device pull (`pst_app_*`)
                 if (appSyncToken != null) {
-                    val metaPrepRaw = NativeBridge.nativePrepareMetaPushJson(dbPath, masterKey)
-                    if (metaPrepRaw.isNotEmpty()) {
+                    for (metaPage in 0 until 10) {
+                        val metaPrepRaw = NativeBridge.nativePrepareMetaPushJson(dbPath, masterKey)
+                        if (metaPrepRaw.isEmpty()) break
                         val metaPrep = JSONObject(metaPrepRaw)
-                        val keysJson = metaPrep.getJSONArray("mutation_keys").toString()
-                        val count = metaPrep.getJSONArray("mutation_keys").length()
+                        val keysArr = metaPrep.getJSONArray("mutation_keys")
+                        val iconsArr = metaPrep.optJSONArray("synced_icons") ?: org.json.JSONArray()
+                        val keysJson = keysArr.toString()
+                        val iconsJson = iconsArr.toString()
+                        val count = keysArr.length()
                         val bodyJson = metaPrep.getString("body_json")
 
                         val metaReq = Request.Builder()
@@ -146,13 +180,14 @@ class CloudSyncWorker(
                             .post(bodyJson.toRequestBody(JSON_MEDIA))
                             .build()
 
-                        httpClient.newCall(metaReq).execute().use { resp ->
+                        val applied = httpClient.newCall(metaReq).execute().use { resp ->
                             if (!resp.isSuccessful) return SyncSummary(ok = false, message = "設定同期 HTTP ${resp.code}")
                             val respText = resp.body?.string().orEmpty()
-                            if (NativeBridge.nativeApplyMetaPushAck(dbPath, keysJson, respText)) {
-                                pushedMeta += count
-                            }
+                            NativeBridge.nativeApplyMetaPushAckWithIcons(dbPath, keysJson, iconsJson, respText)
                         }
+                        if (applied <= 0) break
+                        pushedMeta += count
+                        if (iconsArr.length() == 0) break
                     }
 
                     for (page in 0 until 10) {

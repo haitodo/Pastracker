@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { E2eeKeyring } from "@pastracker/privacy-engine";
@@ -177,10 +177,12 @@ function createMemoryR2Bucket(): {
 
 async function setupEnv(withR2 = true) {
   clearAuthCache();
-  const migrationSql = readFileSync(
-    resolve(import.meta.dirname, "../migrations/0001_init.sql"),
-    "utf8",
-  );
+  const migrationsDir = resolve(import.meta.dirname, "../migrations");
+  const migrationSql = readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()
+    .map((f) => readFileSync(resolve(migrationsDir, f), "utf8"))
+    .join("\n");
   const { db, raw } = createSqliteD1(migrationSql);
   const r2 = createMemoryR2Bucket();
   const env: Env = {
@@ -1459,5 +1461,170 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       }
       expect(planText, `Expected index/PK SEARCH in ${q.name}: ${planText}`).toContain("SEARCH");
     }
+  });
+
+  it("syncs encrypted Android app icons via /v1/ingest and /v1/sync/push-meta without touching app_sessions", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const now = Date.now();
+    const appHeaders = {
+      authorization: `Bearer ${appToken}`,
+      "content-type": "application/json",
+    };
+
+    // Provision an Android usage source with write-only ingest token
+    const androidSourceId = "src-android-icon-1";
+    const srcResp = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: appHeaders,
+        body: JSON.stringify({
+          device_id: "dev-android-01",
+          device_name: "Pixel 10",
+          os: "android",
+          device_type: "mobile",
+          source_id: androidSourceId,
+          source_type: "android_usage",
+          name: "Android UsageStats",
+        }),
+      }),
+      env,
+    );
+    expect(srcResp.status).toBe(201);
+    const { token_once: ingestToken } = (await srcResp.json()) as { token_once: string };
+    const ingHeaders = {
+      authorization: `Bearer ${ingestToken}`,
+      "content-type": "application/json",
+    };
+
+    const appKey = "android:jp.ne.paypay.android.app";
+    const appTag = keyring.appTagHex("android", appKey);
+    const encIconV1 = keyring.encryptStrB64(`v1:app_icon:${appTag}:${now}`, "fake-png-v1");
+    const encIconV2 = keyring.encryptStrB64(`v1:app_icon:${appTag}:${now + 5000}`, "fake-png-v2");
+    const encIconStale = keyring.encryptStrB64(`v1:app_icon:${appTag}:${now - 1000}`, "fake-png-old");
+    const oversizedIcon = "A".repeat(40_000);
+
+    // 1. Upload icon via write-only /v1/ingest (records: []), rejecting oversized payload
+    const iconBatchBody = JSON.stringify({
+      schema_version: 3,
+      sync_mode: "normal",
+      batch_id: "0193a000-1111-7000-8000-000000000901",
+      source_id: androidSourceId,
+      records: [],
+      coverage: [],
+      app_icons: [
+        { app_tag: appTag, enc_icon_meta: encIconV1, icon_updated_at: now },
+        { app_tag: keyring.appTagHex("android", "android:com.too.big"), enc_icon_meta: oversizedIcon, icon_updated_at: now },
+      ],
+    });
+    const ingRes = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: ingHeaders,
+        body: iconBatchBody,
+      }),
+      env,
+    );
+    expect(ingRes.status).toBe(200);
+    const ingAck = (await ingRes.json()) as {
+      status: string;
+      accepted_count: number;
+      icons_accepted_count: number;
+    };
+    expect(ingAck.status).toBe("committed");
+    expect(ingAck.accepted_count).toBe(0);
+    expect(ingAck.icons_accepted_count).toBe(1);
+
+    // Idempotent retry preserves icons_accepted_count
+    const retryRes = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: ingHeaders,
+        body: iconBatchBody,
+      }),
+      env,
+    );
+    expect(retryRes.status).toBe(200);
+    const retryAck = (await retryRes.json()) as { status: string; icons_accepted_count: number };
+    expect(retryAck.status).toBe("already_committed");
+    expect(retryAck.icons_accepted_count).toBe(1);
+
+    // 2. Windows pulls the icon via /v1/sync/pull meta_seq delta
+    const pull1Res = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0&since_meta_seq=0", {
+        headers: appHeaders,
+      }),
+      env,
+    );
+    expect(pull1Res.status).toBe(200);
+    const pull1 = (await pull1Res.json()) as {
+      latest_meta_seq: number;
+      apps_meta: Array<{
+        app_tag: string;
+        enc_icon_meta?: string;
+        icon_updated_at?: number;
+      }>;
+    };
+    expect(pull1.apps_meta.length).toBe(1);
+    expect(pull1.apps_meta[0]?.app_tag).toBe(appTag);
+    expect(pull1.apps_meta[0]?.enc_icon_meta).toBe(encIconV1);
+    expect(pull1.apps_meta[0]?.icon_updated_at).toBe(now);
+
+    // 3. Push newer icon via /v1/sync/push-meta, then attempt stale overwrite (LWW must keep v2)
+    const pushV2 = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/push-meta", {
+        method: "POST",
+        headers: appHeaders,
+        body: JSON.stringify({
+          apps_meta: [
+            {
+              app_tag: appTag,
+              enc_icon_meta: encIconV2,
+              icon_updated_at: now + 5000,
+              updated_at: now + 5000,
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(pushV2.status).toBe(200);
+    const pushV2Ack = (await pushV2.json()) as { ok: boolean; icons_applied_count: number };
+    expect(pushV2Ack.ok).toBe(true);
+    expect(pushV2Ack.icons_applied_count).toBe(1);
+
+    const pushStale = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/push-meta", {
+        method: "POST",
+        headers: appHeaders,
+        body: JSON.stringify({
+          apps_meta: [
+            {
+              app_tag: appTag,
+              enc_icon_meta: encIconStale,
+              icon_updated_at: now - 1000,
+              updated_at: now - 1000,
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(pushStale.status).toBe(200);
+
+    const pull2Res = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/sync/pull?since_batch_seq=0&since_meta_seq=${pull1.latest_meta_seq}`,
+        { headers: appHeaders },
+      ),
+      env,
+    );
+    const pull2 = (await pull2Res.json()) as {
+      apps_meta: Array<{ enc_icon_meta?: string; icon_updated_at?: number }>;
+    };
+    expect(pull2.apps_meta[0]?.enc_icon_meta).toBe(encIconV2);
+    expect(pull2.apps_meta[0]?.icon_updated_at).toBe(now + 5000);
+
+    // Zero-knowledge guarantee: plaintext app key never appears anywhere in D1
+    expect(dumpAllD1ContentAsString(raw)).not.toContain("paypay");
   });
 });

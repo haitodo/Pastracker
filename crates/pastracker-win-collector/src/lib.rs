@@ -268,7 +268,12 @@ fn execute_cloud_sync(
                 return Err(format!("Meta push HTTP {}: {}", resp.status, resp.body));
             }
             let count = meta_push.mutation_keys.len();
-            SansIoSync::apply_meta_push_ack(store, &meta_push.mutation_keys, &resp.body)?;
+            SansIoSync::apply_meta_push_ack_with_icons(
+                store,
+                &meta_push.mutation_keys,
+                &meta_push.synced_icons,
+                &resp.body,
+            )?;
             result.pushed_meta += count;
         }
 

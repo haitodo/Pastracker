@@ -3,7 +3,7 @@
 
 use chrono::{NaiveDate, Utc};
 use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use pastracker_core::analytics::{
@@ -115,6 +115,67 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRemem
     if let (Ok(store), Ok(names)) = (LocalStore::open(path), serde_json::from_str(&labels)) {
         let _ = store.remember_android_names(&names, now_ms);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeAppIconsDue(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let source = read_jstr(&mut env, &source_id);
+    let keys = LocalStore::open(path)
+        .and_then(|store| store.app_icons_due(&source, "android", now_ms))
+        .unwrap_or_default();
+    to_jstring(&mut env, &serde_json::json!(keys).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRememberAppIcon(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    app_key: JString,
+    png_bytes: JByteArray,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &app_key);
+    let Ok(bytes) = env.convert_byte_array(&png_bytes) else {
+        return 0;
+    };
+    let Ok(store) = LocalStore::open(path) else {
+        return 0;
+    };
+    let mut map = std::collections::HashMap::with_capacity(1);
+    map.insert(key, bytes);
+    match store.remember_android_icons(&map, now_ms) {
+        Ok(n) if n > 0 => 1,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetAppIconPng(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    app_key: JString,
+) -> jbyteArray {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &app_key);
+    let Ok(store) = LocalStore::open(path) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(Some((_, png))) = store.load_app_icon(&key) else {
+        return core::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&png)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(core::ptr::null_mut())
 }
 
 /// Zero-GC hot path: reads packed UsageEvents directly from Kotlin's Direct ByteBuffer,
@@ -710,6 +771,56 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApply
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareIconIngestBatchJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    master_key: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let sid = read_jstr(&mut env, &source_id);
+    let mk = read_jstr(&mut env, &master_key);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let out = SansIoSync::prepare_icon_ingest_batch(&store, &keyring, &sid, "android")
+        .ok()
+        .flatten()
+        .and_then(|req| serde_json::to_string(&req).ok())
+        .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyIconIngestAck(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    batch_id: JString,
+    synced_icons_json: JString,
+    response_json: JString,
+) -> jint {
+    let path = read_jstr(&mut env, &db_path);
+    let bid = read_jstr(&mut env, &batch_id);
+    let icons_raw = read_jstr(&mut env, &synced_icons_json);
+    let resp = read_jstr(&mut env, &response_json);
+    let Ok(store) = LocalStore::open(&path) else {
+        return -1;
+    };
+    let Ok(sent_icons) = serde_json::from_str::<Vec<(String, String)>>(&icons_raw) else {
+        return -1;
+    };
+    match SansIoSync::apply_icon_ingest_ack(&store, &bid, &sent_icons, &resp) {
+        Ok(n) => n as jint,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareMetaPushJson(
     mut env: JNIEnv,
     _class: JClass,
@@ -753,6 +864,32 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApply
         1
     } else {
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyMetaPushAckWithIcons(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    mutation_keys_json: JString,
+    synced_icons_json: JString,
+    response_json: JString,
+) -> jint {
+    let path = read_jstr(&mut env, &db_path);
+    let keys_raw = read_jstr(&mut env, &mutation_keys_json);
+    let icons_raw = read_jstr(&mut env, &synced_icons_json);
+    let resp_raw = read_jstr(&mut env, &response_json);
+    let Ok(store) = LocalStore::open(&path) else {
+        return -1;
+    };
+    let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_raw) else {
+        return -1;
+    };
+    let icons = serde_json::from_str::<Vec<(String, String)>>(&icons_raw).unwrap_or_default();
+    match SansIoSync::apply_meta_push_ack_with_icons(&store, &keys, &icons, &resp_raw) {
+        Ok((_, icons_marked)) => (keys.len() + icons_marked) as jint,
+        Err(_) => -1,
     }
 }
 

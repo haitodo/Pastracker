@@ -224,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         db_path: db_path.clone(),
         source_id: source_id.clone(),
     });
-    let icons = Arc::new(IconCache::new(&data_dir));
+    let icons = Arc::new(IconCache::new(&data_dir, Some(db_path.clone())));
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             cmd_wait_for_app_names,

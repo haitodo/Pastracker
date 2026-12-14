@@ -378,6 +378,13 @@ pub struct CoverageUpdate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedAppIconItem {
+    pub app_tag: String,
+    pub enc_icon_meta: String,
+    pub icon_updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedBatchRequest {
     pub schema_version: u32,
     pub sync_mode: String,
@@ -391,6 +398,8 @@ pub struct EncryptedBatchRequest {
     pub browser_tag: Option<String>,
     pub records: Vec<EncryptedIngestRecord>,
     pub coverage: Vec<CoverageUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_icons: Vec<EncryptedAppIconItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +417,8 @@ pub struct MultiSourceBatchItem {
     pub records: Vec<EncryptedIngestRecord>,
     #[serde(default)]
     pub coverage: Vec<CoverageUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_icons: Vec<EncryptedAppIconItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +452,8 @@ pub struct IngestBatchResponse {
     pub status: String,
     pub committed_at: i64,
     pub accepted_count: usize,
+    #[serde(default)]
+    pub icons_accepted_count: usize,
     pub rejected: Vec<RejectedRecordInfo>,
     #[serde(default)]
     pub next_sync_after_ms: i64,
@@ -931,6 +944,10 @@ pub struct RemoteAppMetaDelta {
     pub enc_name_meta: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_icon_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc_user_meta: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

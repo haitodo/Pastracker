@@ -428,3 +428,205 @@ fn unified_history_search_coalesces_app_titles_matches_percent_encoded_x_queries
     assert_eq!(app_hits[0].active_sec, 1_800);
     assert_eq!(app_hits[0].title, "山田商事_見積書.xlsx - Excel");
 }
+
+#[test]
+fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
+    use pastracker_core::models::{EncryptedBatchRequest, RemoteAppMetaDelta};
+    use std::collections::HashMap;
+
+    let android_store = LocalStore::open_in_memory().unwrap();
+    let windows_store = LocalStore::open_in_memory().unwrap();
+    let ring = E2eeKeyring::from_secret(
+        "pst_e2ee_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    let android_sid = "0193a000-1111-7000-8000-000000000077";
+    let now_ms = 1_765_500_000_000i64;
+    let app_key = "android:jp.ne.paypay.android.app";
+
+    // Record an Android app session so the icon becomes due for extraction
+    android_store
+        .enqueue_and_cache(
+            android_sid,
+            "android",
+            None,
+            &IngestRecord::AppSession {
+                record_id: deterministic_session_id(android_sid, "app_session", app_key, now_ms),
+                app_key: app_key.to_string(),
+                app_name: Some("PayPay".to_string()),
+                browser_family: None,
+                window_title: None,
+                start_at: now_ms,
+                end_at: now_ms + 60_000,
+                quality: 0,
+                is_continued: 0,
+            },
+        )
+        .unwrap();
+
+    let due = android_store
+        .app_icons_due(android_sid, "android", now_ms)
+        .unwrap();
+    assert_eq!(due, vec![app_key.to_string()]);
+
+    let make_png = |fill: u8| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&[fill; 48]);
+        out.extend_from_slice(b"IEND\xaeB\x60\x82");
+        out
+    };
+    let png_v1 = make_png(0x2a);
+    let png_v2 = make_png(0x7f);
+
+    let mut batch_map = HashMap::new();
+    batch_map.insert(app_key.to_string(), png_v1.clone());
+    assert_eq!(
+        android_store.remember_android_icons(&batch_map, now_ms).unwrap(),
+        1
+    );
+    assert!(android_store
+        .app_icons_due(android_sid, "android", now_ms + 1_000)
+        .unwrap()
+        .is_empty());
+
+    // Prepare deterministic icon-only ingest batch
+    let prepared = SansIoSync::prepare_icon_ingest_batch(&android_store, &ring, android_sid, "android")
+        .unwrap()
+        .expect("icon ingest batch");
+    let parsed: EncryptedBatchRequest = serde_json::from_str(&prepared.body_json).unwrap();
+    assert!(parsed.records.is_empty());
+    assert_eq!(parsed.app_icons.len(), 1);
+
+    // An older server omitting `icons_accepted_count` must NOT mark icons synced
+    let legacy_ack = serde_json::json!({
+        "batch_id": prepared.batch_id,
+        "status": "committed",
+        "committed_at": now_ms,
+        "accepted_count": 0,
+        "rejected": []
+    })
+    .to_string();
+    assert_eq!(
+        SansIoSync::apply_icon_ingest_ack(&android_store, &prepared.batch_id, &prepared.synced_icons, &legacy_ack)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        android_store.list_unsynced_app_icons(Some("android"), 10).unwrap().len(),
+        1
+    );
+
+    // Upgraded server acknowledges `icons_accepted_count: 1`
+    let modern_ack = serde_json::json!({
+        "batch_id": prepared.batch_id,
+        "status": "committed",
+        "committed_at": now_ms,
+        "accepted_count": 0,
+        "icons_accepted_count": 1,
+        "rejected": []
+    })
+    .to_string();
+    assert_eq!(
+        SansIoSync::apply_icon_ingest_ack(&android_store, &prepared.batch_id, &prepared.synced_icons, &modern_ack)
+            .unwrap(),
+        1
+    );
+    assert!(android_store
+        .list_unsynced_app_icons(Some("android"), 10)
+        .unwrap()
+        .is_empty());
+
+    // Re-checking after 7 days with the exact same PNG keeps it synced (0 re-upload)
+    let after_8d = now_ms + 8 * 86_400_000;
+    assert_eq!(
+        android_store.app_icons_due(android_sid, "android", after_8d).unwrap(),
+        vec![app_key.to_string()]
+    );
+    android_store.remember_android_icons(&batch_map, after_8d).unwrap();
+    assert!(android_store
+        .list_unsynced_app_icons(Some("android"), 10)
+        .unwrap()
+        .is_empty());
+
+    // Windows pulls the encrypted icon delta (icon-only app row without user/ingest meta)
+    let icon_item = &parsed.app_icons[0];
+    let pull_delta = SyncPullDelta {
+        latest_batch_seq: 1,
+        has_more_batches: false,
+        latest_meta_seq: 1,
+        records: Vec::new(),
+        apps_meta: vec![RemoteAppMetaDelta {
+            app_tag: icon_item.app_tag.clone(),
+            enc_icon_meta: Some(icon_item.enc_icon_meta.clone()),
+            icon_updated_at: Some(icon_item.icon_updated_at),
+            updated_at: icon_item.icon_updated_at,
+            meta_seq: 1,
+            ..Default::default()
+        }],
+        domains_meta: Vec::new(),
+        categories: Vec::new(),
+        health_alerts: Vec::new(),
+        cloud_storage: None,
+    };
+    SansIoSync::apply_pull_delta(
+        &windows_store,
+        &ring,
+        &serde_json::to_string(&pull_delta).unwrap(),
+        now_ms + 5_000,
+    )
+    .unwrap();
+    let (_, loaded_v1) = windows_store
+        .load_app_icon(app_key)
+        .unwrap()
+        .expect("synced icon on Windows");
+    assert_eq!(loaded_v1, png_v1);
+    // Pulled icon on Windows must already be marked synced (never re-pushed)
+    assert!(windows_store
+        .list_unsynced_app_icons(None, 10)
+        .unwrap()
+        .is_empty());
+
+    // Updated icon on Android re-queues and replaces Windows copy via LWW
+    let mut updated_map = HashMap::new();
+    updated_map.insert(app_key.to_string(), png_v2.clone());
+    android_store
+        .remember_android_icons(&updated_map, after_8d + 10_000)
+        .unwrap();
+    let meta_push = SansIoSync::prepare_meta_push(&android_store, &ring)
+        .unwrap()
+        .expect("meta push with updated icon");
+    assert_eq!(meta_push.synced_icons.len(), 1);
+    let push_body: serde_json::Value = serde_json::from_str(&meta_push.body_json).unwrap();
+    let pushed_app = &push_body["apps_meta"][0];
+    let pull_v2 = SyncPullDelta {
+        latest_batch_seq: 1,
+        has_more_batches: false,
+        latest_meta_seq: 2,
+        records: Vec::new(),
+        apps_meta: vec![RemoteAppMetaDelta {
+            app_tag: pushed_app["app_tag"].as_str().unwrap().to_string(),
+            enc_icon_meta: Some(pushed_app["enc_icon_meta"].as_str().unwrap().to_string()),
+            icon_updated_at: Some(pushed_app["icon_updated_at"].as_i64().unwrap()),
+            updated_at: pushed_app["updated_at"].as_i64().unwrap(),
+            meta_seq: 2,
+            ..Default::default()
+        }],
+        domains_meta: Vec::new(),
+        categories: Vec::new(),
+        health_alerts: Vec::new(),
+        cloud_storage: None,
+    };
+    SansIoSync::apply_pull_delta(
+        &windows_store,
+        &ring,
+        &serde_json::to_string(&pull_v2).unwrap(),
+        after_8d + 20_000,
+    )
+    .unwrap();
+    let (_, loaded_v2) = windows_store
+        .load_app_icon(app_key)
+        .unwrap()
+        .expect("updated icon on Windows");
+    assert_eq!(loaded_v2, png_v2);
+}

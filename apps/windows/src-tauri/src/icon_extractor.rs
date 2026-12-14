@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use pastracker_core::LocalStore;
 use pastracker_win_collector::installed_apps::{self, InstalledApps, RegisteredApp};
 use sha2::{Digest, Sha256};
 
@@ -17,40 +18,95 @@ enum IconRequest {
     Refresh,
 }
 
-/// Local registration and executable icons cached by the actual image source.
+/// Local registration, executable, and synced remote icons cached by actual image source.
 /// A previous executable-only cache entry must never mask a better source.
 pub struct IconCache {
     cache_dir: PathBuf,
+    db_path: Option<PathBuf>,
     mem: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 impl IconCache {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, db_path: Option<PathBuf>) -> Self {
         let cache_dir = data_dir.join("icon-cache");
         let _ = fs::create_dir_all(&cache_dir);
         Self {
             cache_dir,
+            db_path,
             mem: Mutex::new(HashMap::with_capacity(64)),
         }
     }
 
     pub fn resolve_batch(&self, keys: &[String]) -> HashMap<String, String> {
-        let apps = installed_apps::load();
+        let bounded: Vec<&String> = keys.iter().take(120).collect();
+        let has_windows_keys = bounded.iter().any(|k| k.starts_with("windows:"));
+        let apps = has_windows_keys.then(installed_apps::load);
         let mut out = HashMap::new();
-        for key in keys.iter().take(120) {
-            if !out.contains_key(key)
-                && let Some(url) = self.resolve_one(key, &apps, IconRequest::UseCache)
+        let mut synced_candidates = Vec::new();
+
+        for key in bounded {
+            if out.contains_key(key) {
+                continue;
+            }
+            if let Some(ref installed) = apps
+                && let Some(url) = self.resolve_one(key, installed, IconRequest::UseCache)
             {
                 out.insert(key.clone(), url);
+                continue;
             }
+            if key.starts_with("android:") {
+                synced_candidates.push(key.clone());
+            }
+        }
+
+        if !synced_candidates.is_empty() {
+            self.resolve_synced_batch(&synced_candidates, &mut out);
         }
         out
     }
 
     pub fn refresh(&self, key: &str) -> Option<String> {
+        if key.starts_with("android:") {
+            let mut out = HashMap::new();
+            self.resolve_synced_batch(&[key.to_owned()], &mut out);
+            return out.remove(key);
+        }
         // Reuse the current registration. Only the image needs to be fetched again.
         let apps = installed_apps::cached().unwrap_or_else(installed_apps::load);
         self.resolve_one(key, &apps, IconRequest::Refresh)
+    }
+
+    fn resolve_synced_batch(&self, keys: &[String], out: &mut HashMap<String, String>) {
+        let Some(ref db_path) = self.db_path else {
+            return;
+        };
+        let Ok(store) = LocalStore::open(db_path) else {
+            return;
+        };
+        let Ok(rows) = store.load_app_icons(keys) else {
+            return;
+        };
+        for (key, (icon_hash, png_bytes)) in rows {
+            let cache_key = short_key_hash(&format!("synced:v1:{key}:{icon_hash}"));
+            if let Ok(guard) = self.mem.lock()
+                && let Some((added, url)) = guard.get(&cache_key)
+                && added.elapsed() < ICON_TTL
+            {
+                out.insert(key, url.clone());
+                continue;
+            }
+            let url = encode_png_data_url(&png_bytes);
+            if let Ok(mut guard) = self.mem.lock() {
+                if guard.len() >= 512
+                    && !guard.contains_key(&cache_key)
+                    && let Some(victim) = guard.keys().next().cloned()
+                {
+                    guard.remove(&victim);
+                }
+                guard.insert(cache_key, (Instant::now(), url.clone()));
+            }
+            out.insert(key, url);
+        }
     }
 
     fn resolve_one(&self, key: &str, apps: &InstalledApps, request: IconRequest) -> Option<String> {
@@ -499,7 +555,7 @@ mod tests {
         use pastracker_win_collector::app_resolver::query_file_description;
         let apps = installed_apps::load();
         let dir = PathBuf::from(std::env::var_os("PASTRACKER_TEST_ICON_DIR").unwrap());
-        let cache = IconCache::new(&dir);
+        let cache = IconCache::new(&dir, None);
         let store = LocalStore::open_in_memory().unwrap();
         for (i, key) in std::env::var("PASTRACKER_TEST_ICON_KEYS")
             .unwrap()
@@ -561,7 +617,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let dir = std::env::temp_dir().join(pastracker_core::id::new_uuid_v4());
-        let cache = IconCache::new(&dir);
+        let cache = IconCache::new(&dir, None);
         let apps = InstalledApps::default();
         let key = "windows:exe:<windir>/explorer.exe";
         let missing = "windows:exe:<windir>/pastracker-missing-icon-test.exe";
@@ -602,6 +658,7 @@ mod tests {
     fn invalid_aumids_never_reach_shell_or_enter_the_cache() {
         let cache = IconCache {
             cache_dir: PathBuf::new(),
+            db_path: None,
             mem: Mutex::default(),
         };
         let empty = InstalledApps::default();
@@ -639,6 +696,48 @@ mod tests {
         assert!(expand_normalized_exe_path("android:com.slack").is_none());
         assert!(expand_normalized_exe_path("windows:exe://server/share/a.exe").is_none());
         assert!(expand_normalized_exe_path("windows:exe:<pf86>/file.dll").is_none());
+    }
+
+    #[test]
+    fn synced_android_icons_resolve_from_db_and_reflect_updates() {
+        let dir = std::env::temp_dir().join(pastracker_core::id::new_uuid_v4());
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("pastracker.db");
+        let store = LocalStore::open(&db_path).unwrap();
+        let cache = IconCache::new(&dir, Some(db_path.clone()));
+        let key = "android:jp.ne.paypay.android.app";
+
+        assert!(cache.resolve_batch(&[key.to_string()]).is_empty());
+
+        let make_png = |fill: u8| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            buf.extend_from_slice(&[fill; 48]);
+            buf.extend_from_slice(b"IEND\xaeB\x60\x82");
+            buf
+        };
+        let png_v1 = make_png(0x11);
+        let png_v2 = make_png(0x99);
+        let mut map = HashMap::new();
+        map.insert(key.to_string(), png_v1.clone());
+        store.remember_android_icons(&map, 1_765_500_000_000).unwrap();
+
+        let batch1 = cache.resolve_batch(&[key.to_string()]);
+        assert_eq!(
+            batch1.get(key).map(String::as_str),
+            Some(encode_png_data_url(&png_v1).as_str())
+        );
+
+        map.insert(key.to_string(), png_v2.clone());
+        store.remember_android_icons(&map, 1_765_500_100_000).unwrap();
+        let batch2 = cache.resolve_batch(&[key.to_string()]);
+        assert_eq!(
+            batch2.get(key).map(String::as_str),
+            Some(encode_png_data_url(&png_v2).as_str())
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]

@@ -17,9 +17,9 @@ interface Props {
  * Unified App / Website icon component for Windows Pastracker.
  * Resolution order:
  * 1. Websites: crisp built-in brand SVG -> clean domain badge fallback
- * 2. Windows apps: local AppsFolder or executable PNG (via Tauri IPC + cache)
- *    -> built-in brand SVG -> clean rounded monogram fallback
- * 3. Other apps (Android, browser groups, etc.): built-in brand SVG -> monogram fallback
+ * 2. Windows & synced Android apps: local AppsFolder / exe PNG or cloud-synced
+ *    Android PNG (via Tauri IPC + cache) -> built-in brand SVG -> clean rounded monogram fallback
+ * 3. Other apps (browser groups, etc.): built-in brand SVG -> monogram fallback
  */
 export function EntityIcon({
   entityKey,
@@ -47,7 +47,7 @@ export function EntityIcon({
     borderRadius: radius,
   };
 
-  // 1. Local Windows app icon
+  // 1. Local Windows app icon or cloud-synced Android app icon
   if (!isWebsite && nativeUrl) {
     return (
       <span className={`entity-icon entity-icon-native ${className}`} style={boxStyle} aria-hidden="true">

@@ -72,6 +72,7 @@ import dev.pastracker.android.collector.CloudSyncWorker
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.KeystoreVault
 import dev.pastracker.android.core.NativeBridge
+import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.CompactListRow
@@ -331,13 +332,14 @@ private fun JSONArray?.toObjectList(): List<JSONObject> =
 private fun EntityListRow(entity: JSONObject) {
     val colors = LocalPastrackerColors.current
     val catLabel = entity.optString("category_name").ifBlank { formatCategoryLabel(entity.optString("category")) }
+    val entityKey = entity.optString("key")
     CompactListRow(
         title = entity.optString("display_name"),
         subtitle = "$catLabel · ${entity.optInt("visits")}回",
         value = formatDurationShort(entity.optInt("duration_sec")),
         leading = {
             val swatch = parseHexColor(entity.optString("brand_color"), colors.stamp)
-            Box(Modifier.size(8.dp).background(swatch, CircleShape))
+            AppEntityBadge(entityKey = entityKey, brandColor = swatch, size = 24.dp)
         },
     )
 }
