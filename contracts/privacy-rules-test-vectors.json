@@ -1,0 +1,223 @@
+{
+  "description": "Shared deterministic test vectors for Rust (pastracker-core) and TypeScript (@pastracker/privacy-engine)",
+  "web_cases": [
+    {
+      "name": "drop_file_scheme",
+      "url": "file:///C:/Users/alice/secret-client/contract.pdf",
+      "title": "contract.pdf",
+      "expected_dropped": true,
+      "expected_url": null,
+      "expected_domain": null,
+      "expected_title": null
+    },
+    {
+      "name": "drop_chrome_internal",
+      "url": "chrome://settings/passwords",
+      "title": "Settings",
+      "expected_dropped": true,
+      "expected_url": null,
+      "expected_domain": null,
+      "expected_title": null
+    },
+    {
+      "name": "drop_password_manager_subdomain",
+      "url": "https://vault.bitwarden.com/#/vault",
+      "title": "Bitwarden Web Vault",
+      "expected_dropped": true,
+      "expected_url": null,
+      "expected_domain": null,
+      "expected_title": null
+    },
+    {
+      "name": "webmail_keeps_url_and_masks_email_for_e2ee",
+      "url": "https://mail.google.com/mail/u/0/#inbox/FMfcgzQXK",
+      "title": "Re: Confidential Salary Offer - alice@example.com",
+      "expected_dropped": false,
+      "expected_url": "https://mail.google.com/mail/u/0/",
+      "expected_domain": "mail.google.com",
+      "expected_title": "Re: Confidential Salary Offer - [EMAIL]"
+    },
+    {
+      "name": "slack_keeps_channel_url_and_title_for_e2ee",
+      "url": "https://myteam.slack.com/archives/C0123456",
+      "title": "general - MyTeam Slack",
+      "expected_dropped": false,
+      "expected_url": "https://myteam.slack.com/archives/C0123456",
+      "expected_domain": "myteam.slack.com",
+      "expected_title": "general - MyTeam Slack"
+    },
+    {
+      "name": "localhost_strips_secret_param_and_keeps_path_for_e2ee",
+      "url": "http://localhost:5173/admin/users?secret=123&page=2",
+      "title": "Local Admin",
+      "expected_dropped": false,
+      "expected_url": "http://localhost:5173/admin/users?page=2",
+      "expected_domain": "localhost",
+      "expected_title": "Local Admin"
+    },
+    {
+      "name": "strip_userinfo_and_fragment_and_tracking",
+      "url": "https://user:superpass@www.youtube.com/watch?v=dQw4w9WgXcQ&si=abcdef12345&utm_source=twitter&t=42#top",
+      "title": "Example Video - YouTube",
+      "expected_dropped": false,
+      "expected_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+      "expected_domain": "www.youtube.com",
+      "expected_title": "Example Video - YouTube"
+    },
+    {
+      "name": "preserve_japanese_search_query",
+      "url": "https://www.google.com/search?q=Rust+Windows+%E3%82%A4%E3%83%99%E3%83%B3%E3%83%88%E5%BE%85%E6%A9%9F&gclid=Cj0KCQiA",
+      "title": "Rust Windows イベント待機 - Google 検索",
+      "expected_dropped": false,
+      "expected_url": "https://www.google.com/search?q=Rust+Windows+%E3%82%A4%E3%83%99%E3%83%B3%E3%83%88%E5%BE%85%E6%A9%9F",
+      "expected_domain": "www.google.com",
+      "expected_title": "Rust Windows イベント待機 - Google 検索"
+    },
+    {
+      "name": "strip_aws_presigned_entire_query",
+      "url": "https://s3.ap-northeast-1.amazonaws.com/my-bucket/report.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef1234&foo=bar",
+      "title": "report.pdf",
+      "expected_dropped": false,
+      "expected_url": "https://s3.ap-northeast-1.amazonaws.com/my-bucket/report.pdf",
+      "expected_domain": "s3.ap-northeast-1.amazonaws.com",
+      "expected_title": "report.pdf"
+    },
+    {
+      "name": "redact_oauth_callback_path_and_query",
+      "url": "https://app.example.com/oauth/callback/github?code=abc123&state=xyz789",
+      "title": "Signing in",
+      "expected_dropped": false,
+      "expected_url": "https://app.example.com/oauth/callback/[REDACTED]",
+      "expected_domain": "app.example.com",
+      "expected_title": "Signing in"
+    },
+    {
+      "name": "remove_sensitive_query_keys_keep_safe_keys",
+      "url": "https://docs.example.com/page?id=42&access_token=mysecret&custom_token=123&tab=overview",
+      "title": "API Docs",
+      "expected_dropped": false,
+      "expected_url": "https://docs.example.com/page?id=42&tab=overview",
+      "expected_domain": "docs.example.com",
+      "expected_title": "API Docs"
+    },
+    {
+      "name": "redact_hex_secret_and_keep_standard_uuid",
+      "url": "https://www.notion.so/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "title": "Architecture Spec",
+      "expected_dropped": false,
+      "expected_url": "https://www.notion.so/550e8400-e29b-41d4-a716-446655440000/[REDACTED]",
+      "expected_domain": "www.notion.so",
+      "expected_title": "Architecture Spec"
+    },
+    {
+      "name": "keep_hyphenated_article_slug",
+      "url": "https://blog.example.com/posts/personal-activity-logger-design-architecture",
+      "title": "Personal Activity Logger Design",
+      "expected_dropped": false,
+      "expected_url": "https://blog.example.com/posts/personal-activity-logger-design-architecture",
+      "expected_domain": "blog.example.com",
+      "expected_title": "Personal Activity Logger Design"
+    },
+    {
+      "name": "redact_known_jwt_and_github_pat_in_query_and_title",
+      "url": "https://example.com/debug?payload=ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      "title": "Contact dev.user@example.org with token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      "expected_dropped": false,
+      "expected_url": "https://example.com/debug",
+      "expected_domain": "example.com",
+      "expected_title": "Contact [EMAIL] with token [REDACTED]"
+    },
+    {
+      "name": "redact_high_entropy_random_token_in_path",
+      "url": "https://share.example.com/dl/K8xM2pQ9vL4nR7wZ3yB6cF1hJ5sT/file",
+      "title": "Shared File",
+      "expected_dropped": false,
+      "expected_url": "https://share.example.com/dl/[REDACTED]/file",
+      "expected_domain": "share.example.com",
+      "expected_title": "Shared File"
+    },
+    {
+      "name": "preserve_x_search_query_strip_referer_and_share_token",
+      "url": "https://x.com/search?q=Rust+Cloudflare+D1&src=typed_query&ref=home&referrer=https%3A%2F%2Fgoogle.com&t=K8xM2pQ9vL4nR7wZ3yB6cF1hJ5sT",
+      "title": "Rust Cloudflare D1 - Search / X",
+      "expected_dropped": false,
+      "expected_url": "https://x.com/search?q=Rust+Cloudflare+D1&src=typed_query",
+      "expected_domain": "x.com",
+      "expected_title": "Rust Cloudflare D1 - Search / X"
+    },
+    {
+      "name": "strip_auth_session_hints_and_srsltid_keep_item_id",
+      "url": "https://shop.example.com/items?id=987&srsltid=AfmBOop123&authuser=0&login_hint=taro&oobCode=secretcode123",
+      "title": "Item 987",
+      "expected_dropped": false,
+      "expected_url": "https://shop.example.com/items?id=987",
+      "expected_domain": "shop.example.com",
+      "expected_title": "Item 987"
+    }
+  ],
+  "app_cases": [
+    {
+      "name": "windows_masks_pastracker_secret_in_title",
+      "os": "windows",
+      "app_key": "windows:exe:<sys>/notepad.exe",
+      "window_title": "backup pst_e2ee_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef - Notepad",
+      "is_browser": false,
+      "expected_dropped": false,
+      "expected_title": "backup [REDACTED] - Notepad"
+    },
+    {
+      "name": "windows_drop_keepassxc",
+      "os": "windows",
+      "app_key": "windows:exe:<pf>/keepassxc/keepassxc.exe",
+      "window_title": "Passwords.kdbx - KeePassXC",
+      "is_browser": false,
+      "expected_dropped": true,
+      "expected_title": null
+    },
+    {
+      "name": "windows_slack_keeps_title_for_e2ee",
+      "os": "windows",
+      "app_key": "windows:exe:<localappdata>/slack/app/slack.exe",
+      "window_title": "DM with CEO - Slack",
+      "is_browser": false,
+      "expected_dropped": false,
+      "expected_title": "DM with CEO - Slack"
+    },
+    {
+      "name": "windows_browser_omits_os_title",
+      "os": "windows",
+      "app_key": "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+      "window_title": "Secret Page - InPrivate - Microsoft Edge",
+      "is_browser": true,
+      "expected_dropped": false,
+      "expected_title": null
+    },
+    {
+      "name": "windows_vscode_masks_email_in_title",
+      "os": "windows",
+      "app_key": "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+      "window_title": "notes.md (alice@corp.example.com) - Visual Studio Code",
+      "is_browser": false,
+      "expected_dropped": false,
+      "expected_title": "notes.md ([EMAIL]) - Visual Studio Code"
+    },
+    {
+      "name": "android_drop_authenticator",
+      "os": "android",
+      "app_key": "android:com.google.android.apps.authenticator2",
+      "window_title": null,
+      "is_browser": false,
+      "expected_dropped": true,
+      "expected_title": null
+    },
+    {
+      "name": "android_youtube_kept",
+      "os": "android",
+      "app_key": "android:com.google.android.youtube",
+      "window_title": null,
+      "is_browser": false,
+      "expected_dropped": false,
+      "expected_title": null
+    }
+  ]
+}

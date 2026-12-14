@@ -1,0 +1,162 @@
+package dev.pastracker.android.core
+
+import java.nio.ByteBuffer
+
+object NativeBridge {
+    init {
+        System.loadLibrary("pastracker_ffi")
+    }
+
+    external fun nativeInitDb(dbPath: String, seedDemo: Boolean, nowMs: Long): Boolean
+
+    external fun nativeAppNamesDue(dbPath: String, sourceId: String, nowMs: Long): String
+    external fun nativeRememberAppNames(dbPath: String, labels: String, nowMs: Long)
+
+    external fun nativeIngestUsageChunk(
+        dbPath: String,
+        sourceId: String,
+        directBuf: ByteBuffer,
+        byteLen: Int,
+        untilMs: Long,
+    ): Int
+
+    external fun nativeRecordSharedUrl(
+        dbPath: String,
+        sourceId: String,
+        rawUrl: String,
+        rawTitle: String?,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetActivityTimelineJson(
+        dbPath: String,
+        logicalDate: String?,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetTimelineDayViewJson(
+        dbPath: String,
+        logicalDate: String?,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetWeekTimelineViewJson(
+        dbPath: String,
+        anchorDate: String?,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeListCategoriesJson(dbPath: String): String
+
+    external fun nativeGetAppsSitesViewJson(
+        dbPath: String,
+        anchorDate: String?,
+        period: String,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetEntityDetailJson(
+        dbPath: String,
+        entityKey: String,
+        anchorDate: String?,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeSearchUnifiedHistoryLocalJson(
+        dbPath: String,
+        query: String,
+        kind: String,
+        days: Int,
+        dayCutoffHour: Int,
+        nowMs: Long,
+    ): String
+
+    external fun nativeBuildCloudHistorySearchUrl(
+        masterKey: String,
+        baseUrl: String,
+        fromMs: Long,
+        toMs: Long,
+        kind: String,
+        query: String,
+        limit: Int,
+    ): String
+
+    external fun nativeMergeCloudHistorySearchJson(
+        dbPath: String,
+        masterKey: String,
+        respJson: String,
+        fromMs: Long,
+        toMs: Long,
+        kind: String,
+        query: String,
+        dayCutoffHour: Int,
+        limit: Int,
+    ): String
+
+    external fun nativeSetPause(dbPath: String, nowMs: Long, durationMinutes: Int): String
+
+    external fun nativeResume(dbPath: String, sourceId: String, nowMs: Long): String
+
+    external fun nativeDryRunSanitizeWeb(dbPath: String, url: String, title: String?): String
+
+    external fun nativeNormalizeCloudBaseUrl(rawUrl: String): String
+
+    external fun nativeGenerateMasterKey(): String
+
+    external fun nativeGetMasterKeyId(masterKey: String): String
+
+    external fun nativePrepareSyncBatchJson(
+        dbPath: String,
+        sourceId: String,
+        masterKey: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeApplySyncAck(
+        dbPath: String,
+        batchId: String,
+        sentCount: Int,
+        responseJson: String,
+        nowMs: Long,
+    ): Boolean
+
+    external fun nativePrepareMetaPushJson(dbPath: String, masterKey: String): String
+
+    external fun nativeApplyMetaPushAck(
+        dbPath: String,
+        mutationKeysJson: String,
+        responseJson: String,
+    ): Boolean
+
+    external fun nativeBuildPullUrl(
+        dbPath: String,
+        baseUrl: String,
+        excludeSourceId: String?,
+    ): String
+
+    external fun nativeApplyPullDelta(
+        dbPath: String,
+        masterKey: String,
+        deltaJson: String,
+        nowMs: Long,
+    ): Int
+
+    external fun nativeApplyPullDeltaJson(
+        dbPath: String,
+        masterKey: String,
+        deltaJson: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetSyncStatusJson(dbPath: String): String
+}

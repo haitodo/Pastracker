@@ -1,0 +1,1 @@
+-keep class dev.pastracker.android.core.NativeBridge { *; }

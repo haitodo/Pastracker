@@ -1,0 +1,1177 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { E2eeKeyring } from "@pastracker/privacy-engine";
+import { describe, expect, it } from "vitest";
+import { runHealthCheckCron } from "../src/cron";
+import worker from "../src/index";
+import { type Env, gzipDecompressToUtf8, hmacSha256Hex } from "../src/types";
+
+const TEST_MASTER_KEY =
+  "pst_e2ee_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/**
+ * Lightweight D1Database adapter backed by Node's built-in node:sqlite (real SQLite 3.x)
+ * so every WITHOUT ROWID table, BLOB key, bitwise `&`/`|` query, CHECK constraint, and db.batch() transaction is tested natively.
+ */
+function createSqliteD1(sqlInit: string): { db: D1Database; raw: DatabaseSync } {
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(sqlInit);
+
+  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
+    const stmt: D1PreparedStatement = {
+      bind(...values: unknown[]) {
+        return makeStmt(
+          sql,
+          values.map((v) => (v === undefined ? null : v)),
+        );
+      },
+      async first<T = unknown>(col?: string): Promise<T | null> {
+        const s = raw.prepare(sql);
+        const row = s.get(...(bound as never[])) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return (col ? row[col] : row) as T;
+      },
+      async all<T = unknown>(): Promise<D1Result<T>> {
+        const s = raw.prepare(sql);
+        const trimmed = sql.trimStart().toUpperCase();
+        if (trimmed.startsWith("SELECT") || trimmed.startsWith("PRAGMA")) {
+          const rows = s.all(...(bound as never[])) as T[];
+          return { results: rows, success: true, meta: {} as D1Meta };
+        }
+        const info = s.run(...(bound as never[]));
+        return {
+          results: [],
+          success: true,
+          meta: { changes: Number(info.changes ?? 0) } as unknown as D1Meta,
+        };
+      },
+      async run(): Promise<D1Result> {
+        return stmt.all();
+      },
+      async raw<T = unknown[]>(): Promise<T[]> {
+        return (await stmt.all()).results as unknown as T[];
+      },
+    };
+    return stmt;
+  };
+
+  const db = {
+    prepare(query: string) {
+      return makeStmt(query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      raw.exec("BEGIN");
+      try {
+        const out: D1Result<T>[] = [];
+        for (const s of statements) {
+          out.push(await s.all<T>());
+        }
+        raw.exec("COMMIT");
+        return out;
+      } catch (err) {
+        raw.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async exec(query: string) {
+      raw.exec(query);
+      return { count: 1, duration: 0 };
+    },
+    async dump() {
+      return new ArrayBuffer(0);
+    },
+    withSession() {
+      return db;
+    },
+  } as unknown as D1Database;
+
+  return { db, raw };
+}
+
+/**
+ * In-memory Cloudflare R2Bucket mock supporting real binary `.ndjson.gz` storage.
+ */
+function createMemoryR2Bucket(): {
+  bucket: R2Bucket;
+  objects: Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>;
+} {
+  const objects = new Map<
+    string,
+    { bytes: Uint8Array; customMetadata?: Record<string, string> }
+  >();
+
+  const toUint8 = async (
+    val: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob | null,
+  ): Promise<Uint8Array> => {
+    if (val === null) return new Uint8Array(0);
+    if (typeof val === "string") return new TextEncoder().encode(val);
+    if (val instanceof ArrayBuffer) return new Uint8Array(val.slice(0));
+    if (ArrayBuffer.isView(val)) {
+      return new Uint8Array(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+    }
+    if (val instanceof Blob) return new Uint8Array(await val.arrayBuffer());
+    const buf = await new Response(val).arrayBuffer();
+    return new Uint8Array(buf);
+  };
+
+  const bucket = {
+    async put(
+      key: string,
+      value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob | null,
+      options?: R2PutOptions,
+    ) {
+      const bytes = await toUint8(value);
+      objects.set(key, {
+        bytes,
+        customMetadata: options?.customMetadata,
+      });
+      return {
+        key,
+        size: bytes.byteLength,
+        etag: `etag-${bytes.byteLength}`,
+        customMetadata: options?.customMetadata ?? {},
+      } as unknown as R2Object;
+    },
+    async head(key: string) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        size: entry.bytes.byteLength,
+        etag: `etag-${entry.bytes.byteLength}`,
+        customMetadata: entry.customMetadata ?? {},
+      } as unknown as R2Object;
+    },
+    async get(key: string) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      const copy = entry.bytes.slice();
+      return {
+        key,
+        size: copy.byteLength,
+        customMetadata: entry.customMetadata ?? {},
+        async arrayBuffer() {
+          return copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength);
+        },
+        async text() {
+          return new TextDecoder().decode(copy);
+        },
+      } as unknown as R2ObjectBody;
+    },
+    async delete(keys: string | string[]) {
+      const arr = Array.isArray(keys) ? keys : [keys];
+      for (const k of arr) objects.delete(k);
+    },
+  } as unknown as R2Bucket;
+
+  return { bucket, objects };
+}
+
+async function setupEnv(withR2 = true) {
+  const migrationSql = readFileSync(
+    resolve(import.meta.dirname, "../../migrations/0001_init.sql"),
+    "utf8",
+  );
+  const { db, raw } = createSqliteD1(migrationSql);
+  const r2 = createMemoryR2Bucket();
+  const env: Env = {
+    DB: db,
+    ARCHIVE_BUCKET: withR2 ? r2.bucket : undefined,
+    TOKEN_PEPPER: "test-pepper-secret",
+    HOT_RETENTION_DAYS: "90",
+  };
+
+  const appSecret = "0123456789abcdef0123456789abcdef";
+  const appHash = await hmacSha256Hex(env.TOKEN_PEPPER, appSecret);
+  raw
+    .prepare(
+      `INSERT INTO api_credentials (token_id, scope, source_no, secret_hash, created_at)
+       VALUES ('app001', 'app_sync', NULL, ?, ?)`,
+    )
+    .run(appHash, Date.now());
+
+  const keyring = E2eeKeyring.fromSecret(TEST_MASTER_KEY);
+  return { env, raw, r2Objects: r2.objects, appToken: `pst_app_app001.${appSecret}`, keyring };
+}
+
+/**
+ * Dump every value stored across D1 SQLite tables as UTF-8 / Latin1 text so tests can assert
+ * ZERO plaintext URLs, domains, page titles, window titles, app keys, or category names exist in D1.
+ */
+function dumpAllD1ContentAsString(raw: DatabaseSync): string {
+  const tables = [
+    "web_pages",
+    "web_sessions",
+    "web_visits",
+    "apps",
+    "app_titles",
+    "app_sessions",
+    "domains",
+    "categories",
+  ];
+  const chunks: string[] = [];
+  const dec = new TextDecoder("utf-8", { fatal: false });
+  for (const tbl of tables) {
+    const rows = raw.prepare(`SELECT * FROM ${tbl}`).all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      for (const val of Object.values(row)) {
+        if (val instanceof Uint8Array) {
+          chunks.push(dec.decode(val));
+        } else if (val !== null && val !== undefined) {
+          chunks.push(String(val));
+        }
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+
+describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tier", () => {
+  it("keeps encrypted names and categories on independent clocks", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const key = "windows:exe:<windir>/system32/mstsc.exe";
+    const tag = keyring.appTagHex("windows", key);
+    const headers = { authorization: `Bearer ${appToken}`, "content-type": "application/json" };
+    const edit = (at: number, name: string) => ({
+      app_tag: tag, updated_at: at, name_updated_at: at,
+      enc_name_meta: keyring.encryptJsonB64(`v1:app_meta:${tag}:${at}`, {
+        app_key: key, display_name: name, reset: false,
+      }),
+    });
+    const category = (at: number) => ({
+      app_tag: tag, updated_at: at, category_source: 1, name_priority: 0,
+      enc_user_meta: keyring.encryptJsonB64(`v1:app_meta:${tag}:${at}`, {
+        os: "windows", app_key: key, category_id: "work", category: 1, display_name: "",
+      }),
+    });
+    for (const entry of [edit(100, "会社PC"), category(300), edit(200, "自宅PC"), edit(101, "古い名前")]) {
+      const res = await worker.fetch(new Request("https://app.example.com/v1/sync/push-meta", {
+        method: "POST", headers, body: JSON.stringify({ apps_meta: [entry] }),
+      }), env);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ ok: true });
+    }
+    const pull = await worker.fetch(new Request("https://app.example.com/v1/sync/pull", { headers }), env);
+    const body = await pull.json() as { apps_meta: unknown[] };
+    expect(body.apps_meta).toHaveLength(1);
+    expect(body.apps_meta[0]).toMatchObject({
+      ...category(300), name_updated_at: 200, enc_name_meta: edit(200, "自宅PC").enc_name_meta,
+    });
+    const dump = dumpAllD1ContentAsString(raw);
+    expect(dump).not.toContain(key);
+    expect(dump).not.toContain("自宅PC");
+  });
+
+  it("enforces write/read auth separation, zero-plaintext D1 storage, idempotent E2EE ingest, delta pull decryption, and browser_tag Cron check", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const now = Date.now();
+    const edgeBrowserTag = keyring.browserTagHex("edge");
+
+    // 1. Provision Windows OS + Edge Extension sources via Admin API
+    const createWin = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-win-1",
+          device_name: "Workstation",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-win-1",
+          source_type: "windows_os",
+          name: "Windows Agent",
+        }),
+      }),
+      env,
+    );
+    expect(createWin.status).toBe(201);
+    const { token_once: winToken } = (await createWin.json()) as { token_once: string };
+
+    const createEdge = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-win-1",
+          device_name: "Workstation",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-edge-1",
+          source_type: "browser_ext",
+          name: "Edge Default",
+          browser_tag: edgeBrowserTag,
+        }),
+      }),
+      env,
+    );
+    const { token_once: edgeToken } = (await createEdge.json()) as { token_once: string };
+
+    // Legacy privacy-rules endpoint MUST be completely removed (404 / 401)
+    const removedPrivacyRules = await worker.fetch(
+      new Request("https://app.example.com/v1/config/privacy-rules", {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    expect(removedPrivacyRules.status).toBe(404);
+
+    // Write-only token MUST be rejected from read/sync plane
+    const forbiddenPull = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
+        headers: { authorization: `Bearer ${winToken}` },
+      }),
+      env,
+    );
+    expect(forbiddenPull.status).toBe(401);
+
+    // 2. Encrypted Ingest batch (schema_version: 3) with 2 valid records + 1 invalid interval record
+    const recWs = keyring.encryptWebSessionRecord({
+      record_id: "ws-0001",
+      browser_family: "edge",
+      url: "https://secret-shop.example.com/cart?id=99",
+      domain: "secret-shop.example.com",
+      title: "山田太郎の購入カート",
+      start_at: now - 3600_000,
+      end_at: now - 3000_000,
+      quality: 0,
+    });
+    const recWv = keyring.encryptWebVisitRecord({
+      record_id: "wv-0001",
+      url: "https://github.com/cloudflare/workers-sdk",
+      domain: "github.com",
+      title: "workers-sdk repository",
+      visited_at: now - 2500_000,
+      origin_kind: 0,
+    });
+    const badRec = {
+      ...keyring.encryptWebSessionRecord({
+        record_id: "bad-0001",
+        url: "https://example.com/",
+        domain: "example.com",
+        start_at: now - 2000,
+        end_at: now - 1000,
+      }),
+      start_at: now - 1000,
+      end_at: now - 2000, // invalid negative duration!
+    };
+
+    const batchPayload = JSON.stringify({
+      schema_version: 3,
+      sync_mode: "normal",
+      batch_id: "batch-0001",
+      source_id: "src-edge-1",
+      browser_tag: edgeBrowserTag,
+      records: [recWs, recWv, badRec],
+      coverage: [{ stream_kind: "web_session", through_at: now - 2000_000, status: "ok" }],
+    });
+
+    const ingestRes = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${edgeToken}`, "content-type": "application/json" },
+        body: batchPayload,
+      }),
+      env,
+    );
+    expect(ingestRes.status).toBe(200);
+    const ack = (await ingestRes.json()) as {
+      status: string;
+      accepted_count: number;
+      rejected: Array<{ record_id: string }>;
+    };
+    expect(ack.status).toBe("committed");
+    expect(ack.accepted_count).toBe(2);
+    expect(ack.rejected.map((r) => r.record_id)).toEqual(["bad-0001"]);
+
+    // ZERO-PLAINTEXT ASSERTION ON RAW D1 SQLITE DATABASE!
+    const rawD1Dump = dumpAllD1ContentAsString(raw);
+    for (const secret of [
+      "secret-shop.example.com",
+      "山田太郎",
+      "購入カート",
+      "github.com",
+      "workers-sdk",
+    ]) {
+      expect(rawD1Dump).not.toContain(secret);
+    }
+
+    // Identical retry -> already_committed
+    const retryRes = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${edgeToken}`, "content-type": "application/json" },
+        body: batchPayload,
+      }),
+      env,
+    );
+    expect(((await retryRes.json()) as { status: string }).status).toBe("already_committed");
+
+    // Mutated retry with same batch_id -> 409 Conflict
+    const tamperRes = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${edgeToken}`, "content-type": "application/json" },
+        body: batchPayload.replace('"quality":0', '"quality":1'),
+      }),
+      env,
+    );
+    expect(tamperRes.status).toBe(409);
+
+    // 3. Delta Pull via batch_seq & client-side AES-256-GCM-SIV decryption
+    const pullRes = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    const delta = (await pullRes.json()) as {
+      latest_batch_seq: number;
+      records: Array<{
+        source_id: string;
+        record: {
+          kind: string;
+          record_id: string;
+          url_tag: string;
+          enc_url: string;
+          enc_title?: string;
+        };
+      }>;
+    };
+    expect(delta.latest_batch_seq).toBe(1);
+    expect(delta.records.length).toBe(2);
+
+    const pulledCart = delta.records.find((r) => r.record.record_id === "ws-0001")!;
+    expect(
+      keyring.decryptStrB64(`v1:page_url:${pulledCart.record.url_tag}`, pulledCart.record.enc_url),
+    ).toBe("https://secret-shop.example.com/cart?id=99");
+    expect(
+      keyring.decryptStrB64(
+        `v1:page_title:${pulledCart.record.url_tag}`,
+        pulledCart.record.enc_title!,
+      ),
+    ).toBe("山田太郎の購入カート");
+
+    // 4. A request to the retired route cannot remove saved or delayed activity.
+    const delRes = await worker.fetch(
+      new Request("https://app.example.com/v1/delete", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ scope_start_at: 0, scope_end_at: now }),
+      }),
+      env,
+    );
+    expect(delRes.status).toBe(404);
+
+    const delayedRes = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${edgeToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-delayed-0002",
+          source_id: "src-edge-1",
+          records: [
+            keyring.encryptWebSessionRecord({
+              record_id: "ws-delayed-99",
+              url: "https://secret-shop.example.com/old-order",
+              domain: "secret-shop.example.com",
+              title: "Old Order",
+              start_at: now - 5000_000,
+              end_at: now - 4900_000,
+              quality: 0,
+            }),
+          ],
+          coverage: [],
+        }),
+      }),
+      env,
+    );
+    expect(delayedRes.status).toBe(200);
+    const afterDelayedPages = raw.prepare("SELECT COUNT(*) AS c FROM web_pages").get() as {
+      c: number;
+    };
+    expect(afterDelayedPages.c).toBe(3);
+
+    // 5. Zero-knowledge Cross-source contradiction Cron check via 64-bit `browser_tag`:
+    await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-win-0001",
+          source_id: "src-win-1",
+          records: [
+            keyring.encryptAppSessionRecord({
+              record_id: "as-edge-1",
+              os: "windows",
+              app_key: "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+              app_name: "Microsoft Edge",
+              browser_family: "edge",
+              start_at: now - 1800_000,
+              end_at: now,
+              quality: 0,
+            }),
+          ],
+          coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+        }),
+      }),
+      env,
+    );
+    raw
+      .prepare("UPDATE sources SET last_covered_at = ? WHERE source_id = 'src-edge-1'")
+      .run(now - 30 * 3_600_000);
+
+    const alerts = await runHealthCheckCron(env, now);
+    expect(alerts.some((a) => a.alert_key.startsWith("browser_cross_mismatch:"))).toBe(true);
+  });
+
+  it("supports Upsert-Supersede title deduplication, Priority Lattice encrypted meta sync, and 2-tier Keyed Bloom Filter R2 pruning", async () => {
+    const { env, raw, r2Objects, appToken, keyring } = await setupEnv(true);
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0); // 2026-12-10T12:00:00Z
+    const julyTs = Date.UTC(2026, 6, 15, 9, 0, 0); // 2026-07-15 (>90d -> 2026-07 partition)
+    const augTs = Date.UTC(2026, 7, 20, 9, 0, 0); // 2026-08-20 (>90d -> 2026-08 partition)
+    const edgeBrowserTag = keyring.browserTagHex("edge");
+
+    const srcResp = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-pc-1",
+          device_name: "Main PC",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-browser-1",
+          source_type: "browser_ext",
+          name: "Edge Profile 1",
+          browser_tag: edgeBrowserTag,
+        }),
+      }),
+      env,
+    );
+    const { token_once: browserToken } = (await srcResp.json()) as { token_once: string };
+
+    // 1. Upsert-Supersede: 5m checkpoint followed by 16m close with SAME record_id & start_at
+    const sessionStart = now - 1200_000;
+    await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${browserToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "cp-batch-1",
+          source_id: "src-browser-1",
+          records: [
+            keyring.encryptWebSessionRecord({
+              record_id: "sess-upsert-1",
+              url: "https://docs.rs/tokio/latest/tokio/",
+              domain: "docs.rs",
+              title: "tokio - Rust",
+              start_at: sessionStart,
+              end_at: sessionStart + 300_000,
+              quality: 1,
+            }),
+          ],
+          coverage: [],
+        }),
+      }),
+      env,
+    );
+
+    await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${browserToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "cp-batch-2",
+          source_id: "src-browser-1",
+          records: [
+            keyring.encryptWebSessionRecord({
+              record_id: "sess-upsert-1",
+              url: "https://docs.rs/tokio/latest/tokio/",
+              domain: "docs.rs",
+              title: "tokio - Rust",
+              start_at: sessionStart,
+              end_at: sessionStart + 960_000,
+              quality: 0,
+            }),
+          ],
+          coverage: [],
+        }),
+      }),
+      env,
+    );
+
+    const wsRows = raw
+      .prepare(
+        "SELECT start_at, end_at, quality, enc_title FROM web_sessions WHERE record_id = 'sess-upsert-1'",
+      )
+      .all() as Array<{ start_at: number; end_at: number; quality: number; enc_title: unknown }>;
+    expect(wsRows).toHaveLength(1);
+    expect(wsRows[0]!.end_at).toBe(sessionStart + 960_000);
+    expect(wsRows[0]!.quality).toBe(0);
+    // Identical title ciphertext is deduplicated to NULL on web_sessions (stored once on web_pages!)
+    expect(wsRows[0]!.enc_title).toBeNull();
+
+    // 2. Priority Lattice + HLC LWW on encrypted `/v1/sync/push-meta`
+    const docsTag = keyring.domainTagHex("docs.rs");
+    const encCatRust = keyring.encryptJsonB64("v1:category:cat_rust:1000", {
+      name: "Rust開発",
+      subtitle: "コアエンジン実装",
+      color_hex: "#29B6F6",
+      role: "focus",
+      sort_order: 10,
+      is_system: 0,
+    });
+    const encDocsUser = keyring.encryptJsonB64(`v1:domain_meta:${docsTag}:1000`, {
+      domain: "docs.rs",
+      display_name: "Docs.rs",
+      category: 1,
+      category_id: "cat_rust",
+      brand_color: "#F97316",
+    });
+
+    const metaPush1 = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/push-meta", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          categories: [
+            { category_id: "cat_rust", enc_meta: encCatRust, is_deleted: 0, updated_at: 1_000 },
+          ],
+          domains_meta: [
+            {
+              domain_tag: docsTag,
+              enc_user_meta: encDocsUser,
+              category_source: 1,
+              updated_at: 1_000,
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(metaPush1.status).toBe(200);
+    expect(await metaPush1.json()).toMatchObject({ applied_count: 2, latest_meta_seq: 2 });
+
+    // Lower-priority auto preset push with skewed higher clock (t = 5000, category_source = 0) -> rejected by Priority Lattice!
+    const encDocsAuto = keyring.encryptJsonB64(`v1:domain_meta:${docsTag}:5000`, {
+      domain: "docs.rs",
+      display_name: "Auto Preset",
+      category: 0,
+      category_id: "other",
+      brand_color: null,
+    });
+    await worker.fetch(
+      new Request("https://app.example.com/v1/sync/push-meta", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          domains_meta: [
+            {
+              domain_tag: docsTag,
+              enc_user_meta: encDocsAuto,
+              category_source: 0,
+              updated_at: 5_000,
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+
+    const pullMetaRes = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_meta_seq=0", {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    const pulledMeta = (await pullMetaRes.json()) as {
+      domains_meta: Array<{ domain_tag: string; enc_user_meta: string; updated_at: number }>;
+    };
+    expect(Object.keys(pulledMeta).sort()).toEqual([
+      "apps_meta", "categories", "domains_meta", "has_more_batches",
+      "health_alerts", "latest_batch_seq", "latest_meta_seq", "records",
+    ]);
+    expect(pulledMeta.domains_meta[0]!.updated_at).toBe(1_000);
+    const decDocs = keyring.decryptJsonB64<{ category_id: string }>(
+      `v1:domain_meta:${docsTag}:1000`,
+      pulledMeta.domains_meta[0]!.enc_user_meta,
+    );
+    expect(decDocs.category_id).toBe("cat_rust");
+
+    // 3. Ingest TWO cold calendar months (July 2026 + August 2026) + ONE hot December 2026 visit, archive cold months to R2
+    await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${browserToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "cold-and-hot-visits",
+          source_id: "src-browser-1",
+          records: [
+            keyring.encryptWebVisitRecord({
+              record_id: "wv-july-keep",
+              url: "https://blog.cloudflare.com/r2-ga/",
+              domain: "blog.cloudflare.com",
+              title: "山田太郎の確定申告メモとCloudflare R2設計",
+              visited_at: julyTs,
+              origin_kind: 0,
+            }),
+            keyring.encryptWebVisitRecord({
+              record_id: "wv-july-private",
+              url: "https://private-vault.example.jp/account",
+              domain: "private-vault.example.jp",
+              title: "極秘医療費控除レコード",
+              visited_at: julyTs + 60_000,
+              origin_kind: 0,
+            }),
+            keyring.encryptWebVisitRecord({
+              record_id: "wv-aug-rust",
+              url: "https://zenn.dev/topics/rust",
+              domain: "zenn.dev",
+              title: "Rust非同期ランタイム入門",
+              visited_at: augTs,
+              origin_kind: 0,
+            }),
+            keyring.encryptWebVisitRecord({
+              record_id: "wv-dec-hot",
+              url: "https://workers.cloudflare.com/",
+              domain: "workers.cloudflare.com",
+              title: "Cloudflare Workers E2EE ドキュメント",
+              visited_at: now - 60_000,
+              origin_kind: 0,
+            }),
+          ],
+          coverage: [],
+        }),
+      }),
+      env,
+    );
+
+    // Trigger D1 -> R2 archival (tiers 2026-07 and 2026-08, keeps 2026-12 in D1 hot table)
+    const archRunRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/archive/run", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: now, hot_retention_days: 90 }),
+      }),
+      env,
+    );
+    expect(archRunRes.status).toBe(200);
+    const archSummary = (await archRunRes.json()) as {
+      r2_enabled: boolean;
+      archived_partitions: number;
+      archived_records: number;
+    };
+    expect(archSummary.r2_enabled).toBe(true);
+    expect(archSummary.archived_partitions).toBe(2); // 2026-07 + 2026-08
+    expect(archSummary.archived_records).toBe(3);
+    expect(r2Objects.size).toBe(2);
+
+    // Zero plaintext inside raw R2 `.ndjson.gz` objects!
+    for (const obj of r2Objects.values()) {
+      const decompressed = await gzipDecompressToUtf8(obj.bytes);
+      expect(decompressed).not.toContain("blog.cloudflare.com");
+      expect(decompressed).not.toContain("確定申告");
+      expect(decompressed).not.toContain("private-vault.example.jp");
+      expect(decompressed).not.toContain("zenn.dev");
+    }
+
+    // Legacy /v1/visits endpoint MUST be removed (404)
+    const removedVisits = await worker.fetch(
+      new Request("https://app.example.com/v1/visits?from=0", {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    expect(removedVisits.status).toBe(404);
+
+    // Search for Japanese substring "確定申告" (present ONLY in 2026-07):
+    // 2 KB partition_bf MUST skip 2026-08 without touching R2 (`r2_partitions_scanned === 1` out of 2!)
+    const qTax = keyring.computeQueryBloom("確定申告");
+    const searchTaxRes = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/history/search?from=0&kind=web&bf=${qTax.bf.join(",")}&pbits=${qTax.pbits.join(",")}`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    const searchTaxJson = (await searchTaxRes.json()) as {
+      web_items: Array<{ record_id: string; url_tag: string; enc_url: string; enc_title: string }>;
+      r2_partitions_scanned: number;
+    };
+    expect(searchTaxJson.r2_partitions_scanned).toBe(1);
+    expect(searchTaxJson.web_items.map((i) => i.record_id)).toEqual(["wv-july-keep"]);
+    expect(
+      keyring.decryptStrB64(
+        `v1:page_title:${searchTaxJson.web_items[0]!.url_tag}`,
+        searchTaxJson.web_items[0]!.enc_title,
+      ),
+    ).toContain("確定申告");
+
+    // Search for "Cloudflare" (present in hot D1 2026-12 AND cold R2 2026-07, absent in 2026-08):
+    const qCf = keyring.computeQueryBloom("Cloudflare");
+    const searchCfRes = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/history/search?from=0&kind=web&bf=${qCf.bf.join(",")}&pbits=${qCf.pbits.join(",")}`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    const searchCfJson = (await searchCfRes.json()) as {
+      web_items: Array<{ record_id: string }>;
+      r2_partitions_scanned: number;
+    };
+    expect(searchCfJson.r2_partitions_scanned).toBe(1);
+    expect(searchCfJson.web_items.map((i) => i.record_id)).toEqual(["wv-dec-hot", "wv-july-keep"]);
+
+    // Search for non-existent term "KubernetesCluster" -> skips BOTH R2 partitions (ZERO R2 GETs!)
+    const qK8s = keyring.computeQueryBloom("KubernetesCluster");
+    const searchK8sRes = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/history/search?from=0&kind=web&bf=${qK8s.bf.join(",")}&pbits=${qK8s.pbits.join(",")}`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    const searchK8sJson = (await searchK8sRes.json()) as {
+      web_items: unknown[];
+      r2_partitions_scanned: number;
+    };
+    expect(searchK8sJson.r2_partitions_scanned).toBe(0);
+    expect(searchK8sJson.web_items).toHaveLength(0);
+
+    // 4. Hybrid export includes encrypted records from both D1 and R2.
+    const expRes = await worker.fetch(
+      new Request("https://app.example.com/v1/export", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ from: 0, to: now + 60_000 }),
+      }),
+      env,
+    );
+    expect(expRes.status).toBe(200);
+    const expJson = (await expRes.json()) as {
+      manifest: { record_count: number; r2_record_count: number };
+      ndjson: string;
+    };
+    expect(expJson.manifest.r2_record_count).toBe(3);
+    expect(expJson.manifest.record_count).toBe(5);
+    expect(expJson.ndjson).toContain("sess-upsert-1");
+    expect(expJson.ndjson).toContain("wv-july-keep");
+    expect(expJson.ndjson).toContain("wv-july-private");
+    expect(expJson.ndjson).not.toContain("blog.cloudflare.com");
+  });
+
+  it("supports same-device windows_os delegated browser_ext encrypted ingest, blocks cross-device spoofing, and eliminates U-turn pulls", async () => {
+    const { env, appToken, keyring } = await setupEnv();
+    const now = Date.now();
+    const chromeTag = keyring.browserTagHex("chrome");
+
+    const winRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-pc-main",
+          device_name: "Main Windows PC",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-win-main",
+          source_type: "windows_os",
+          name: "Windows Agent",
+        }),
+      }),
+      env,
+    );
+    const { token_once: winToken } = (await winRes.json()) as { token_once: string };
+
+    const andRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-pixel-17",
+          device_name: "Pixel Android 17",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-android-17",
+          source_type: "android_usage",
+          name: "Android 17",
+        }),
+      }),
+      env,
+    );
+    expect(andRes.status).toBe(201);
+
+    // 1. Windows Agent ingests its own encrypted OS app_session
+    const osIngest = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-win-os-1",
+          source_id: "src-win-main",
+          records: [
+            keyring.encryptAppSessionRecord({
+              record_id: "rec-os-chrome-1",
+              os: "windows",
+              app_key: "windows:exe:<pf>/google/chrome/application/chrome.exe",
+              app_name: "Google Chrome",
+              browser_family: "chrome",
+              start_at: now - 120_000,
+              end_at: now - 20_000,
+              quality: 0,
+            }),
+          ],
+          coverage: [{ stream_kind: "app", through_at: now - 10_000, status: "ok" }],
+        }),
+      }),
+      env,
+    );
+    expect(osIngest.status).toBe(200);
+
+    // 2. Windows Agent delegates encrypted ingest for locally-bridged Chrome extension via `browser_tag`
+    const delegatedIngest = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-local-chrome-1",
+          source_id: "src-local-chrome-prof1",
+          source_type: "browser_ext",
+          source_name: "browser_ext",
+          browser_tag: chromeTag,
+          records: [
+            keyring.encryptWebSessionRecord({
+              record_id: "rec-ws-gh-1",
+              browser_family: "chrome",
+              url: "https://github.com/rust-lang/rust",
+              domain: "github.com",
+              title: "rust-lang/rust",
+              start_at: now - 110_000,
+              end_at: now - 30_000,
+              quality: 0,
+            }),
+          ],
+          coverage: [{ stream_kind: "web_session", through_at: now - 10_000, status: "ok" }],
+        }),
+      }),
+      env,
+    );
+    expect(delegatedIngest.status).toBe(200);
+
+    // 3. Cross-device spoofing attempt MUST fail with 403
+    const spoofAttempt = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-spoof-1",
+          source_id: "src-android-17",
+          records: [],
+          coverage: [],
+        }),
+      }),
+      env,
+    );
+    expect(spoofAttempt.status).toBe(403);
+
+    // 4. Same-PC pull excluding both src-win-main and src-local-chrome-prof1 transfers ZERO U-turn records
+    const winPull = await worker.fetch(
+      new Request(
+        "https://app.example.com/v1/sync/pull?since_batch_seq=0&exclude_source_ids=src-win-main,src-local-chrome-prof1",
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    expect(winPull.status).toBe(200);
+    const winDelta = (await winPull.json()) as { latest_batch_seq: number; records: unknown[] };
+    expect(winDelta.latest_batch_seq).toBe(2);
+    expect(winDelta.records.length).toBe(0);
+
+    // 5. Android 17 pull receives BOTH encrypted Windows OS app_session and Chrome web_session with matching `browser_tag`
+    const andPull = await worker.fetch(
+      new Request(
+        "https://app.example.com/v1/sync/pull?since_batch_seq=0&exclude_source_id=src-android-17",
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    expect(andPull.status).toBe(200);
+    const andDelta = (await andPull.json()) as {
+      records: Array<{ source_id: string; browser_tag: string | null }>;
+    };
+    expect(andDelta.records.length).toBe(2);
+    const chromeRec = andDelta.records.find((r) => r.source_id === "src-local-chrome-prof1");
+    expect(chromeRec?.browser_tag).toBe(chromeTag);
+  });
+
+  it("supports intra-batch ciphertext dedup, v4 R2 dictionary-deduplicated cold app title pruning, and unified /v1/history/search", async () => {
+    const { env, raw, r2Objects, appToken, keyring } = await setupEnv(true);
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const julyTs = Date.UTC(2026, 6, 10, 14, 0, 0);
+    const augTs = Date.UTC(2026, 7, 15, 10, 0, 0);
+
+    const srcResp = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-win-title-search",
+          device_name: "WinPC",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-win-title-search",
+          source_type: "windows_os",
+          name: "Windows Collector",
+        }),
+      }),
+      env,
+    );
+    const { token_once: winToken } = (await srcResp.json()) as { token_once: string };
+
+    // Cold July app sessions (2 nearby segments of the same document, 2nd omits repeated ciphertexts!)
+    const firstJulySeg = keyring.encryptAppSessionRecord({
+      record_id: "app-july-1",
+      os: "windows",
+      app_key: "windows:exe:<pf>/microsoft office/root/office16/excel.exe",
+      app_name: "Excel",
+      window_title: "山田商事_2026見積書_最終版.xlsx - Excel",
+      start_at: julyTs,
+      end_at: julyTs + 15 * 60_000,
+    });
+    const secondJulySegDedup = {
+      record_id: "app-july-2",
+      kind: "app_session" as const,
+      app_tag: firstJulySeg.app_tag,
+      title_tag: firstJulySeg.title_tag,
+      // Omit enc_app_meta, enc_window_title, title_bf, title_pbits_b64 to test intra-batch wire deduplication!
+      start_at: julyTs + 18 * 60_000,
+      end_at: julyTs + 43 * 60_000,
+      quality: 0,
+      is_continued: 0,
+    };
+
+    // Cold August unrelated app session (should be pruned by Tier-1 R2 partition_bf!)
+    const augSeg = keyring.encryptAppSessionRecord({
+      record_id: "app-aug-unrelated",
+      os: "windows",
+      app_key: "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+      app_name: "Visual Studio Code",
+      window_title: "kubernetes-cluster.yaml - Visual Studio Code",
+      start_at: augTs,
+      end_at: augTs + 30 * 60_000,
+    });
+
+    // Hot December app session
+    const hotSeg = keyring.encryptAppSessionRecord({
+      record_id: "app-dec-hot",
+      os: "windows",
+      app_key: "windows:exe:<pf>/adobe/acrobat/acrobat.exe",
+      app_name: "Adobe Acrobat",
+      window_title: "2026年_確定申告の手引き_山田.pdf - Adobe Acrobat",
+      start_at: now - 40 * 60_000,
+      end_at: now - 10 * 60_000,
+    });
+
+    const ingRes = await worker.fetch(
+      new Request("https://app.example.com/v1/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "batch-app-titles-1",
+          source_id: "src-win-title-search",
+          records: [firstJulySeg, secondJulySegDedup, augSeg, hotSeg],
+          coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+        }),
+      }),
+      env,
+    );
+    expect(ingRes.status).toBe(200);
+    const ingJson = (await ingRes.json()) as { accepted_count: number; rejected: unknown[] };
+    expect(ingJson.accepted_count).toBe(4);
+    expect(ingJson.rejected).toHaveLength(0);
+
+    // Archive cold July & August partitions to R2 v4 dictionary-deduplicated NDJSON
+    const archRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/archive/run", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: now, hot_retention_days: 90 }),
+      }),
+      env,
+    );
+    expect(archRes.status).toBe(200);
+    expect(r2Objects.size).toBe(2); // 2026-07 + 2026-08
+
+    // Verify v4 R2 object omits pbits_b64 and contains zero plaintext
+    const dumpedD1 = dumpAllD1ContentAsString(raw);
+    expect(dumpedD1).not.toContain("山田商事");
+    expect(dumpedD1).not.toContain("確定申告");
+    for (const obj of r2Objects.values()) {
+      const text = await gzipDecompressToUtf8(obj.bytes);
+      expect(text.startsWith('{"_v":4')).toBe(true);
+      expect(text).not.toContain("title_pbits_b64");
+      expect(text).not.toContain("山田商事");
+      expect(text).not.toContain("kubernetes");
+    }
+
+    // Search "見積書" via /v1/history/search: must prune 2026-08 R2 partition (1 scanned, not 2!)
+    // and coalesce the two July Excel segments (15m + 25m = 40m active_ms, 43m span)!
+    const q1 = keyring.computeQueryBloom("見積書");
+    const searchUrl1 = `https://app.example.com/v1/history/search?from=0&to=${now + 60_000}&kind=all&bf=${q1.bf.join(",")}&pbits=${q1.pbits.join(",")}`;
+    const sRes1 = await worker.fetch(
+      new Request(searchUrl1, { headers: { authorization: `Bearer ${appToken}` } }),
+      env,
+    );
+    expect(sRes1.status).toBe(200);
+    const sJson1 = (await sRes1.json()) as {
+      web_items: unknown[];
+      app_items: Array<{
+        title_tag: string;
+        enc_window_title: string;
+        start_at: number;
+        end_at: number;
+        active_ms: number;
+      }>;
+      r2_partitions_scanned: number;
+    };
+    expect(sJson1.r2_partitions_scanned).toBe(1);
+    expect(sJson1.app_items).toHaveLength(1);
+    const hit = sJson1.app_items[0]!;
+    expect(keyring.decryptStrB64(`v1:app_title:${hit.title_tag}`, hit.enc_window_title)).toBe(
+      "山田商事_2026見積書_最終版.xlsx - Excel",
+    );
+    expect(hit.start_at).toBe(julyTs);
+    expect(hit.end_at).toBe(julyTs + 43 * 60_000);
+    expect(hit.active_ms).toBe(40 * 60_000);
+
+    // Search "山田" across both hot D1 (December PDF) and cold R2 (July Excel)
+    const q2 = keyring.computeQueryBloom("山田");
+    const searchUrl2 = `https://app.example.com/v1/history/search?from=0&to=${now + 60_000}&kind=app&bf=${q2.bf.join(",")}&pbits=${q2.pbits.join(",")}`;
+    const sRes2 = await worker.fetch(
+      new Request(searchUrl2, { headers: { authorization: `Bearer ${appToken}` } }),
+      env,
+    );
+    const sJson2 = (await sRes2.json()) as {
+      app_items: Array<{ title_tag: string; enc_window_title: string }>;
+      r2_partitions_scanned: number;
+    };
+    expect(sJson2.r2_partitions_scanned).toBe(1);
+    expect(sJson2.app_items).toHaveLength(2);
+    const titles = sJson2.app_items.map((a) =>
+      keyring.decryptStrB64(`v1:app_title:${a.title_tag}`, a.enc_window_title),
+    );
+    expect(titles[0]).toContain("確定申告の手引き_山田.pdf");
+    expect(titles[1]).toContain("山田商事_2026見積書");
+  });
+});

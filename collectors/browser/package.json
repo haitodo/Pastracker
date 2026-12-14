@@ -1,0 +1,24 @@
+{
+  "name": "@pastracker/browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "keygen": "node scripts/build.mjs keygen",
+    "build:unpacked": "node scripts/build.mjs unpacked",
+    "build:zip": "node scripts/build.mjs zip",
+    "build:crx": "node scripts/build.mjs crx",
+    "build:all": "node scripts/build.mjs all",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@pastracker/privacy-engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.313",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

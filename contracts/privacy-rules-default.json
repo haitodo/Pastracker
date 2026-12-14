@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "defaults": {
+    "omit_browser_os_window_title": true,
+    "strip_all_fragments": true,
+    "max_title_length": 256,
+    "max_url_length": 2048
+  },
+  "excluded_domains": [
+    { "match": "exact_or_subdomain", "domain": "bitwarden.com" },
+    { "match": "exact_or_subdomain", "domain": "1password.com" }
+  ],
+  "excluded_apps": [
+    { "os": "windows", "match": "exe_basename", "app_pattern": "keepassxc.exe" },
+    { "os": "windows", "match": "exe_basename", "app_pattern": "1password.exe" },
+    { "os": "windows", "match": "exe_basename", "app_pattern": "bitwarden.exe" },
+    { "os": "android", "match": "exact", "app_pattern": "android:com.google.android.apps.authenticator2" },
+    { "os": "android", "match": "exact", "app_pattern": "android:com.x8bit.bitwarden" },
+    { "os": "android", "match": "exact", "app_pattern": "android:com.onepassword.android" }
+  ],
+  "tracking_params": {
+    "exact": [
+      "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "twclid",
+      "ttclid", "yclid", "igshid", "igsh", "si", "spm", "ref", "referer",
+      "referrer", "ref_src", "ref_url", "_bhlid", "gad_source", "gclsrc",
+      "srsltid", "sr_share", "utm_id", "mkt_tok", "oly_enc_id", "oly_anon_id",
+      "vero_id", "_hsenc", "_hsmi", "rb_clickid", "s_kwcid", "mc_eid"
+    ],
+    "prefixes": ["utm_", "hsa_", "mtm_", "pk_", "mc_", "_ga", "_gl"]
+  },
+  "sensitive_params": {
+    "strip_entire_query_on_keys": [
+      "x-amz-signature",
+      "x-amz-credential",
+      "x-amz-security-token",
+      "awsaccesskeyid",
+      "x-goog-signature",
+      "x-goog-credential",
+      "x-goog-algorithm",
+      "googleaccessid",
+      "x-ms-signature",
+      "key-pair-id",
+      "signature",
+      "sig"
+    ],
+    "redact_keys_exact": [
+      "code", "oobcode", "state", "session_state", "token", "access_token",
+      "refresh_token", "id_token", "id_token_hint", "auth_token", "sso_token",
+      "magic_token", "reset_token", "verify_token", "invite_token", "jwt",
+      "bearer", "authorization", "api_key", "apikey", "secret", "client_secret",
+      "password", "passwd", "pwd", "session", "session_id", "sessionid",
+      "sid", "jsessionid", "phpsessid", "aspsessionid", "connect.sid",
+      "csrf", "csrf_token", "xsrf_token", "nonce", "otp", "ticket",
+      "samlrequest", "samlresponse", "saml_request", "saml_response",
+      "relaystate", "login_hint", "authuser", "email", "mail", "phone", "tel"
+    ],
+    "redact_keys_suffixes": [
+      "_token", "_secret", "_api_key", "_apikey", "_password", "_passwd",
+      "_session", "_session_id", "_sid", "_jwt", "_otp", "_signature"
+    ]
+  },
+  "sensitive_path_prefixes": [
+    "/oauth/callback",
+    "/auth/callback",
+    "/login/callback",
+    "/reset-password",
+    "/password-reset",
+    "/verify-email",
+    "/magic-link",
+    "/unsubscribe"
+  ],
+  "entropy_guard": {
+    "hex_token_min_length": 32,
+    "random_token_min_length": 24,
+    "random_token_min_char_classes": 3,
+    "random_token_min_shannon_entropy": 4.0,
+    "allow_standard_uuid": true
+  }
+}

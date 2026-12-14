@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pastracker.local/contracts/privacy-rules.schema.json",
+  "title": "Pastracker Sanitizer Ruleset v2",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "defaults",
+    "excluded_domains",
+    "excluded_apps",
+    "tracking_params",
+    "sensitive_params",
+    "sensitive_path_prefixes",
+    "entropy_guard"
+  ],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "defaults": {
+      "type": "object",
+      "required": [
+        "omit_browser_os_window_title",
+        "strip_all_fragments",
+        "max_title_length",
+        "max_url_length"
+      ],
+      "properties": {
+        "omit_browser_os_window_title": { "type": "boolean" },
+        "strip_all_fragments": { "type": "boolean" },
+        "max_title_length": { "type": "integer", "minimum": 32, "maximum": 1024 },
+        "max_url_length": { "type": "integer", "minimum": 128, "maximum": 4096 }
+      }
+    },
+    "excluded_domains": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["match", "domain"],
+        "properties": {
+          "match": { "enum": ["exact", "exact_or_subdomain"] },
+          "domain": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "excluded_apps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["os", "match", "app_pattern"],
+        "properties": {
+          "os": { "enum": ["windows", "android", "any"] },
+          "match": { "enum": ["exact", "exe_basename", "prefix"] },
+          "app_pattern": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "tracking_params": {
+      "type": "object",
+      "required": ["exact", "prefixes"],
+      "properties": {
+        "exact": { "type": "array", "items": { "type": "string" } },
+        "prefixes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "sensitive_params": {
+      "type": "object",
+      "required": ["strip_entire_query_on_keys", "redact_keys_exact", "redact_keys_suffixes"],
+      "properties": {
+        "strip_entire_query_on_keys": { "type": "array", "items": { "type": "string" } },
+        "redact_keys_exact": { "type": "array", "items": { "type": "string" } },
+        "redact_keys_suffixes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "sensitive_path_prefixes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "entropy_guard": {
+      "type": "object",
+      "required": [
+        "hex_token_min_length",
+        "random_token_min_length",
+        "random_token_min_char_classes",
+        "random_token_min_shannon_entropy",
+        "allow_standard_uuid"
+      ],
+      "properties": {
+        "hex_token_min_length": { "type": "integer", "minimum": 16 },
+        "random_token_min_length": { "type": "integer", "minimum": 16 },
+        "random_token_min_char_classes": { "type": "integer", "minimum": 2, "maximum": 4 },
+        "random_token_min_shannon_entropy": { "type": "number", "minimum": 3.0, "maximum": 6.0 },
+        "allow_standard_uuid": { "type": "boolean" }
+      }
+    }
+  }
+}

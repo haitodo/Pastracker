@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Pastracker</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --surface: #ffffff;
+        --surface-muted: #f1f3f6;
+        --border: rgba(15, 23, 42, 0.1);
+        --text: #0f172a;
+        --text-sub: #64748b;
+        --accent: #3b82f6;
+        --accent-fg: #ffffff;
+        --ok: #10b981;
+        --warn: #d97706;
+        --warn-bg: rgba(217, 119, 6, 0.12);
+        --err: #ef4444;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b0b0d;
+          --surface: #141418;
+          --surface-muted: #1c1c22;
+          --border: rgba(255, 255, 255, 0.09);
+          --text: #f3f4f6;
+          --text-sub: #9ca3af;
+          --accent: #4f7cff;
+          --accent-fg: #ffffff;
+          --ok: #34d399;
+          --warn: #f59e0b;
+          --warn-bg: rgba(245, 158, 11, 0.16);
+          --err: #f87171;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        width: 316px;
+        margin: 0;
+        padding: 12px;
+        font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 8px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 700;
+        font-size: 12.5px;
+      }
+      .brand-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--ok);
+      }
+      .status-pill {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--surface-muted);
+        color: var(--ok);
+      }
+      .kicker {
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        color: var(--text-sub);
+      }
+      .mono {
+        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .meta-grid {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 7px;
+        padding-top: 7px;
+        border-top: 1px solid var(--border);
+        font-size: 11px;
+        color: var(--text-sub);
+      }
+      .domain-title {
+        font-size: 13px;
+        font-weight: 700;
+        margin: 4px 0 4px;
+        word-break: break-all;
+      }
+      .note {
+        font-size: 10.5px;
+        color: var(--text-sub);
+      }
+      .btn {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-family: inherit;
+        border-radius: 7px;
+        padding: 6px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn:hover {
+        background: var(--surface-muted);
+      }
+      .btn.primary {
+        background: var(--accent);
+        color: var(--accent-fg);
+        border-color: var(--accent);
+        flex: 1;
+      }
+      .btn.warn {
+        width: 100%;
+        background: var(--warn-bg);
+        color: var(--warn);
+        border-color: var(--warn);
+      }
+      .pause-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="row">
+        <div class="brand">
+          <span class="brand-dot" id="brand-dot"></span>
+          <span>Pastracker Web</span>
+        </div>
+        <span id="status-badge" class="status-pill">記録中</span>
+      </div>
+      <div class="meta-grid mono">
+        <span id="sync-meta">未送信: 0件</span>
+        <span id="last-sync">最終同期: —</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="kicker">現在のタブ</div>
+      <div id="cur-domain" class="domain-title mono">—</div>
+      <div id="domain-note" class="note">クラウド同期時は E2EE で暗号化保護されます</div>
+    </div>
+
+    <div class="card">
+      <div class="kicker" style="margin-bottom: 7px">一時停止（指定時間後に自動再開）</div>
+      <div id="pause-buttons" class="pause-grid">
+        <button class="btn" id="btn-p15">15分</button>
+        <button class="btn" id="btn-p60">1時間</button>
+        <button class="btn" id="btn-p180">3時間</button>
+      </div>
+      <button class="btn warn" id="btn-resume" style="display: none">記録を今すぐ再開する</button>
+    </div>
+
+    <div class="row">
+      <button class="btn primary" id="btn-sync">今すぐ同期</button>
+      <button class="btn" id="btn-options">設定</button>
+    </div>
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>

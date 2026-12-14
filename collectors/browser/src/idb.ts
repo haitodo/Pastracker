@@ -1,0 +1,237 @@
+/**
+ * Lightweight IndexedDB queue for MV3 Service Worker resilience.
+ * Keeps pending_logs, active_states, sync_state, paused_intervals, and quarantine_logs
+ * completely persistent across SW idle hibernation with Upsert-Supersede deduplication.
+ */
+
+export interface ActiveWebSession {
+  tabId: number;
+  windowId: number;
+  url: string;
+  domain: string;
+  title: string | null;
+  titlePending: boolean;
+  startAt: number;
+  lastPersistedAt: number;
+  isContinued: number;
+}
+
+export interface PendingLogRow {
+  record_id: string;
+  kind: string;
+  timestamp_ms: number;
+  assigned_batch_id: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface PausedInterval {
+  start_at: number;
+  end_at: number;
+}
+
+const DB_NAME = "pastracker_browser_ext_v1";
+const DB_VERSION = 1;
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("pending_logs")) {
+        const s = db.createObjectStore("pending_logs", { keyPath: "record_id" });
+        s.createIndex("by_batch", "assigned_batch_id", { unique: false });
+      }
+      if (!db.objectStoreNames.contains("quarantine_logs")) {
+        db.createObjectStore("quarantine_logs", { keyPath: "record_id" });
+      }
+      if (!db.objectStoreNames.contains("kv")) {
+        db.createObjectStore("kv", { keyPath: "key" });
+      }
+      if (!db.objectStoreNames.contains("paused_intervals")) {
+        db.createObjectStore("paused_intervals", { keyPath: "start_at" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbGetKv<T>(key: string): Promise<T | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("kv", "readonly");
+    const req = tx.objectStore("kv").get(key);
+    req.onsuccess = () => resolve(req.result ? (req.result.value as T) : null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbSetKv<T>(key: string, value: T): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("kv", "readwrite");
+    tx.objectStore("kv").put({ key, value });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/**
+ * Atomic IndexedDB Upsert-Supersede enqueue:
+ * - If an unassigned `web_session` / `collection_gap` checkpoint already exists with the same `record_id`,
+ *   merges `end_at = Math.max(...)`, `quality = Math.min(...)`, and keeps the latest non-null `title`
+ *   in place instead of fragmenting sessions across 5-minute alarms.
+ * - If a row is currently locked in an inflight `assigned_batch_id`, preserves the inflight row untouched;
+ *   subsequent checkpoints or D1 `ON CONFLICT DO UPDATE` will supersede it cleanly after batch ACK.
+ */
+export async function idbPutPending(
+  rows: PendingLogRow[],
+  cursorKey?: string,
+  cursorVal?: unknown,
+): Promise<void> {
+  if (rows.length === 0 && !cursorKey) return;
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const stores = cursorKey ? ["pending_logs", "kv"] : ["pending_logs"];
+    const tx = db.transaction(stores, "readwrite");
+    const ps = tx.objectStore("pending_logs");
+    for (const r of rows) {
+      const getReq = ps.get(r.record_id);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as PendingLogRow | undefined;
+        if (!existing) {
+          ps.put(r);
+          return;
+        }
+        if (existing.assigned_batch_id !== null) {
+          // Preserve inflight batch payload integrity during network retry
+          return;
+        }
+        const prevEnd = Number(existing.payload.end_at ?? 0);
+        const nextEnd = Number(r.payload.end_at ?? 0);
+        const prevQual = Number(existing.payload.quality ?? 0);
+        const nextQual = Number(r.payload.quality ?? 0);
+        const mergedPayload: Record<string, unknown> = {
+          ...existing.payload,
+          ...r.payload,
+        };
+        if (prevEnd > 0 || nextEnd > 0) {
+          mergedPayload.end_at = Math.max(prevEnd, nextEnd);
+        }
+        if (typeof existing.payload.quality === "number" && typeof r.payload.quality === "number") {
+          mergedPayload.quality = Math.min(prevQual, nextQual);
+        }
+        if (!mergedPayload.title && existing.payload.title) {
+          mergedPayload.title = existing.payload.title;
+        }
+        ps.put({
+          ...r,
+          assigned_batch_id: null,
+          payload: mergedPayload,
+        });
+      };
+    }
+    if (cursorKey) {
+      tx.objectStore("kv").put({ key: cursorKey, value: cursorVal });
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function idbListPending(limit = 500): Promise<PendingLogRow[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("pending_logs", "readonly");
+    const req = tx.objectStore("pending_logs").getAll(undefined, limit);
+    req.onsuccess = () => resolve((req.result as PendingLogRow[]) ?? []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbAssignBatch(batchId: string, recordIds: string[]): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("pending_logs", "readwrite");
+    const store = tx.objectStore("pending_logs");
+    for (const id of recordIds) {
+      const g = store.get(id);
+      g.onsuccess = () => {
+        const row = g.result as PendingLogRow | undefined;
+        if (row) {
+          row.assigned_batch_id = batchId;
+          store.put(row);
+        }
+      };
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function idbFinalizeBatch(
+  batchId: string,
+  rejected: Array<{ record_id: string; code: string; message: string }>,
+): Promise<void> {
+  const db = await openDb();
+  const rejMap = new Map(rejected.map((r) => [r.record_id, r]));
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["pending_logs", "quarantine_logs"], "readwrite");
+    const pStore = tx.objectStore("pending_logs");
+    const qStore = tx.objectStore("quarantine_logs");
+    const idx = pStore.index("by_batch");
+    const req = idx.getAll(IDBKeyRange.only(batchId));
+    req.onsuccess = () => {
+      const rows = (req.result as PendingLogRow[]) ?? [];
+      for (const row of rows) {
+        const rej = rejMap.get(row.record_id);
+        if (rej) {
+          qStore.put({ ...row, ...rej, quarantined_at: Date.now() });
+        }
+        pStore.delete(row.record_id);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function idbAddPausedInterval(interval: PausedInterval): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("paused_intervals", "readwrite");
+    tx.objectStore("paused_intervals").put(interval);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function idbListPausedIntervals(): Promise<PausedInterval[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("paused_intervals", "readonly");
+    const req = tx.objectStore("paused_intervals").getAll();
+    req.onsuccess = () => resolve((req.result as PausedInterval[]) ?? []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbPendingCount(): Promise<number> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("pending_logs", "readonly");
+    const req = tx.objectStore("pending_logs").count();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbQuarantineCount(): Promise<number> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("quarantine_logs", "readonly");
+    const req = tx.objectStore("quarantine_logs").count();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}

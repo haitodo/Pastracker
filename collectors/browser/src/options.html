@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Pastracker 拡張機能の設定</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --surface: #ffffff;
+        --surface-muted: #f1f3f6;
+        --border: rgba(15, 23, 42, 0.12);
+        --text: #0f172a;
+        --text-sub: #64748b;
+        --accent: #3b82f6;
+        --ok: #10b981;
+        --err: #ef4444;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b0b0d;
+          --surface: #141418;
+          --surface-muted: #1c1c22;
+          --border: rgba(255, 255, 255, 0.1);
+          --text: #f3f4f6;
+          --text-sub: #9ca3af;
+          --accent: #4f7cff;
+          --ok: #34d399;
+          --err: #f87171;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        max-width: 680px;
+        margin: 28px auto;
+        padding: 0 18px;
+        font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      h2 {
+        font-size: 18px;
+        margin: 0 0 4px;
+      }
+      .subtitle {
+        color: var(--text-sub);
+        font-size: 12px;
+        margin-bottom: 18px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 14px;
+      }
+      .card-title {
+        font-size: 13px;
+        font-weight: 700;
+        margin-bottom: 8px;
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--text-sub);
+        margin-bottom: 10px;
+      }
+      label {
+        display: block;
+        font-size: 11.5px;
+        font-weight: 600;
+        margin: 12px 0 4px;
+        color: var(--text-sub);
+      }
+      input,
+      select,
+      textarea {
+        width: 100%;
+        background: var(--surface-muted);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
+        font-size: 12.5px;
+      }
+      select {
+        font-family: inherit;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      button {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 14px;
+        background: var(--surface-muted);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #ffffff;
+      }
+      .msg {
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .mono {
+        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Pastracker ブラウザ拡張機能</h2>
+    <div class="subtitle">
+      Windows ローカル直接連携（Native Messaging）優先 ＋ ゼロ知識 E2EE クラウドフォールバック
+    </div>
+
+    <div class="card">
+      <div class="card-title">1. Windows アプリとのローカル直接連携（推奨）</div>
+      <div class="hint">
+        同じ PC に Pastracker Windows アプリが入っている場合、ローカル SQLite (WAL) へ直接書き込み、Windows アプリ側のマスターキーで一括 E2EE クラウド同期されます。拡張機能への URL・トークン・暗号化キー設定は不要です。
+      </div>
+
+      <label>接続モード</label>
+      <select id="connection_mode">
+        <option value="auto">自動（Windows ローカル連携を優先・未導入 PC では E2EE クラウド送信）</option>
+        <option value="local_only">Windows ローカル連携のみ（拡張からの直接クラウド通信を無効化）</option>
+        <option value="cloud_only">E2EE クラウド直接送信のみ（Windows アプリのない別 PC 用）</option>
+      </select>
+
+      <div class="actions">
+        <button id="test_local" class="primary">Windows ローカル連携を確認</button>
+        <span id="local_msg" class="msg"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">2. 収集ポリシー ＆ E2EE クラウドフォールバック設定</div>
+      <div class="hint">
+        ※ クラウド URL・書込トークン・E2EE マスターキーは、Windows アプリを入れていない別 PC で拡張単体運用する場合のみ入力してください。
+      </div>
+
+      <label>Source ID（このブラウザプロファイル固有の UUID）</label>
+      <input id="source_id" />
+
+      <label>他端末からブラウザ同期されたモバイル閲覧履歴の扱い（VisitItem.isLocal === false）</label>
+      <select id="synced_policy">
+        <option value="exclude">リモート同期履歴を除外する（既定・PC自身の閲覧のみ記録）</option>
+        <option value="record_tagged">同期モバイル履歴としてタグ付き記録する（モバイル URL 再発見を補完）</option>
+      </select>
+
+      <label>初回インストール時の履歴遡及期間</label>
+      <select id="backfill_hours">
+        <option value="0">導入時点以降のみ記録（0時間）</option>
+        <option value="24">過去24時間分を回収（既定）</option>
+        <option value="168">過去7日間分を段階回収</option>
+      </select>
+
+      <label>Cloudflare Workers API URL（Windows 非連携時のフォールバック用・任意）</label>
+      <input id="ingest_endpoint" placeholder="https://pastracker-api.your-domain.workers.dev" />
+
+      <label>書込専用トークン（pst_ing_* / Windows 非連携時のみ・chrome.storage.local 保管）</label>
+      <input id="ingest_token" type="password" placeholder="Windows ローカル連携時は空欄のままで構いません" />
+
+      <label>E2EE マスターキー（pst_e2ee_* / Windows 非連携時のみ・他端末と共通のキー）</label>
+      <input id="e2ee_master_key" type="password" placeholder="pst_e2ee_...（Windows ローカル連携時は空欄可）" />
+      <div id="key_id_hint" class="hint mono" style="margin-top: 4px; margin-bottom: 0"></div>
+
+      <div class="actions">
+        <button id="save" class="primary">設定を保存</button>
+        <button id="test_conn">クラウド接続・E2EE キー確認</button>
+        <span id="msg" class="msg"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">プロファイル設定のバックアップ／復元（JSON・秘密鍵とトークン除外）</div>
+      <textarea id="json_io" rows="5" placeholder='{"source_id": "..."}'></textarea>
+      <div class="actions">
+        <button id="export_btn">JSON を出力</button>
+        <button id="import_btn">JSON を読み込み</button>
+      </div>
+    </div>
+    <script type="module" src="./options.js"></script>
+  </body>
+</html>

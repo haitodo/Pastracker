@@ -1,0 +1,17 @@
+# Portable Android NDK cross-compilation flags (mandatory 16KB ELF page alignment for Android 15-17).
+# Machine-specific NDK `linker` and `ar` paths MUST NOT be committed here; supply them via:
+#   - `apps/android/scripts/build-rust-jni.ps1` (reads `$env:ANDROID_HOME`),
+#   - `CARGO_TARGET_<TRIPLE>_LINKER` / `CARGO_TARGET_<TRIPLE>_AR` environment variables, or
+#   - your local `~/.cargo/config.toml` (outside this repository).
+
+[target.aarch64-linux-android]
+rustflags = [
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]

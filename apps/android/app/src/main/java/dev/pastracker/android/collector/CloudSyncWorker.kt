@@ -1,0 +1,330 @@
+package dev.pastracker.android.collector
+
+import android.content.Context
+import android.os.UserManager
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import dev.pastracker.android.PastrackerApplication
+import dev.pastracker.android.core.KeystoreVault
+import dev.pastracker.android.core.NativeBridge
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * 6h Sans-I/O Zero-Knowledge E2EE Bidirectional Cloud Sync Worker using Android 17 platform TLS via OkHttp:
+ * 1. Encrypts & pushes Android 17 UsageEvents batches (`POST /v1/ingest` with `pst_ing_*` & `AES-256-GCM-SIV`)
+ * 2. Encrypts & pushes local metadata (`POST /v1/sync/push-meta` with `pst_app_*`)
+ * 3. Pulls & decrypts Windows PC + PC Browser records, categories & metadata (`GET /v1/sync/pull`)
+ */
+class CloudSyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val um = applicationContext.getSystemService(UserManager::class.java)
+        if (um != null && !um.isUserUnlocked) return Result.retry()
+
+        UsageCollectWorker.harvestNow(applicationContext)
+        val res = syncNowDetailed(applicationContext)
+        return if (res.ok) Result.success() else Result.retry()
+    }
+
+    data class SyncSummary(
+        val ok: Boolean,
+        val pushedRecords: Int = 0,
+        val pushedMeta: Int = 0,
+        val pulledRecords: Int = 0,
+        val message: String = "",
+    )
+
+    companion object {
+        const val SECRET_E2EE_MASTER_KEY = "e2ee_master_key"
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val httpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .build()
+        }
+
+        fun loadOrInitMasterKey(context: Context): String {
+            val existing = KeystoreVault.loadSecret(context, SECRET_E2EE_MASTER_KEY)?.takeIf { it.isNotBlank() }
+            if (existing != null) return existing
+            val generated = NativeBridge.nativeGenerateMasterKey()
+            KeystoreVault.saveSecret(context, SECRET_E2EE_MASTER_KEY, generated)
+            return generated
+        }
+
+        fun syncNow(context: Context): Boolean = syncNowDetailed(context).ok
+
+        @Synchronized
+        fun syncNowDetailed(context: Context): SyncSummary {
+            val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
+            val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
+                ?: return SyncSummary(ok = true, message = "同期先 URL 未設定")
+
+            val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint)
+            if (baseUrl.isEmpty()) {
+                return SyncSummary(ok = false, message = "同期先 URL の形式が正しくありません")
+            }
+
+            val ingestToken = KeystoreVault.loadSecret(context, "ingest_token")?.takeIf { it.isNotBlank() }
+            val appSyncToken = KeystoreVault.loadSecret(context, "app_sync_token")?.takeIf { it.isNotBlank() }
+            if (ingestToken == null && appSyncToken == null) {
+                return SyncSummary(ok = true, message = "トークン未設定")
+            }
+
+            val masterKey = loadOrInitMasterKey(context)
+            if (NativeBridge.nativeGetMasterKeyId(masterKey).isEmpty()) {
+                return SyncSummary(ok = false, message = "E2EE マスターキーの形式が不正です")
+            }
+
+            val dbPath = PastrackerApplication.dbPath(context)
+            val sourceId = PastrackerApplication.sourceId(context)
+            var pushedRecords = 0
+            var pushedMeta = 0
+            var pulledRecords = 0
+
+            return runCatching {
+                // 1. Encrypt & push pending Android usage batches (`POST /v1/ingest`)
+                if (ingestToken != null) {
+                    for (page in 0 until 15) {
+                        val nowMs = System.currentTimeMillis()
+                        val preparedJson = NativeBridge.nativePrepareSyncBatchJson(dbPath, sourceId, masterKey, nowMs)
+                        if (preparedJson.isEmpty()) break
+
+                        val prepared = JSONObject(preparedJson)
+                        val batchId = prepared.getString("batch_id")
+                        val recordCount = prepared.getInt("record_count")
+                        val bodyJson = prepared.getString("body_json")
+
+                        val req = Request.Builder()
+                            .url("$baseUrl/v1/ingest")
+                            .header("Authorization", "Bearer $ingestToken")
+                            .post(bodyJson.toRequestBody(JSON_MEDIA))
+                            .build()
+
+                        val ackOk = httpClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "送信エラー HTTP ${resp.code}")
+                            val respText = resp.body?.string() ?: return SyncSummary(ok = false, message = "応答が空です")
+                            val ackObj = runCatching { JSONObject(respText) }.getOrNull()
+                            if (ackObj != null) {
+                                pushedRecords += ackObj.optInt("accepted_count", 0)
+                            }
+                            NativeBridge.nativeApplySyncAck(
+                                dbPath,
+                                batchId,
+                                recordCount,
+                                respText,
+                                System.currentTimeMillis(),
+                            )
+                        }
+                        if (!ackOk) return SyncSummary(ok = false, message = "バッチ ACK 検証失敗")
+                    }
+                }
+
+                // 2. Zero-knowledge metadata push & multi-device pull (`pst_app_*`)
+                if (appSyncToken != null) {
+                    val metaPrepRaw = NativeBridge.nativePrepareMetaPushJson(dbPath, masterKey)
+                    if (metaPrepRaw.isNotEmpty()) {
+                        val metaPrep = JSONObject(metaPrepRaw)
+                        val keysJson = metaPrep.getJSONArray("mutation_keys").toString()
+                        val count = metaPrep.getJSONArray("mutation_keys").length()
+                        val bodyJson = metaPrep.getString("body_json")
+
+                        val metaReq = Request.Builder()
+                            .url("$baseUrl/v1/sync/push-meta")
+                            .header("Authorization", "Bearer $appSyncToken")
+                            .post(bodyJson.toRequestBody(JSON_MEDIA))
+                            .build()
+
+                        httpClient.newCall(metaReq).execute().use { resp ->
+                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "設定同期 HTTP ${resp.code}")
+                            val respText = resp.body?.string().orEmpty()
+                            if (NativeBridge.nativeApplyMetaPushAck(dbPath, keysJson, respText)) {
+                                pushedMeta += count
+                            }
+                        }
+                    }
+
+                    for (page in 0 until 10) {
+                        val pullUrl = NativeBridge.nativeBuildPullUrl(dbPath, baseUrl, sourceId)
+                        if (pullUrl.isEmpty()) break
+                        val pullReq = Request.Builder()
+                            .url(pullUrl)
+                            .header("Authorization", "Bearer $appSyncToken")
+                            .get()
+                            .build()
+
+                        val hasMore = httpClient.newCall(pullReq).execute().use { resp ->
+                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "受信エラー HTTP ${resp.code}")
+                            val deltaText = resp.body?.string() ?: return SyncSummary(ok = false, message = "受信データが空です")
+                            val summaryRaw = NativeBridge.nativeApplyPullDeltaJson(
+                                dbPath,
+                                masterKey,
+                                deltaText,
+                                System.currentTimeMillis(),
+                            )
+                            if (summaryRaw.isEmpty()) {
+                                return SyncSummary(ok = false, message = "E2EE 復号失敗（PC と共通のマスターキーを確認してください）")
+                            }
+                            val summary = JSONObject(summaryRaw)
+                            pulledRecords += summary.optInt("records_applied", 0)
+                            summary.optBoolean("has_more_batches", false)
+                        }
+                        if (!hasMore) break
+                    }
+                }
+
+                val msg = buildList {
+                    add("送信 ${pushedRecords}件")
+                    if (pushedMeta > 0) add("設定 ${pushedMeta}件")
+                    if (appSyncToken != null) add("受信 ${pulledRecords}件")
+                }.joinToString(" / ")
+
+                SyncSummary(
+                    ok = true,
+                    pushedRecords = pushedRecords,
+                    pushedMeta = pushedMeta,
+                    pulledRecords = pulledRecords,
+                    message = "E2EE 同期完了: $msg",
+                )
+            }.getOrElse { err ->
+                SyncSummary(ok = false, message = "通信失敗: ${err.message ?: "ネットワークエラー"}")
+            }
+        }
+
+        /**
+         * Hybrid Zero-Knowledge History Search (Web pages + PC App window titles):
+         * - 30-day range: instant <2ms local SQLite search with 0 network bytes.
+         * - 90-day / All-time (`days <= 0` or `days > 30`): queries `GET /v1/history/search` using
+         *   2-tier Keyed Bloom Filter via Android 17 OkHttp (ECH/CT) and merges with local unsynced cache.
+         */
+        fun searchHistory(
+            context: Context,
+            query: String,
+            kind: String,
+            days: Int,
+            dayCutoffHour: Int,
+        ): JSONObject {
+            val nowMs = System.currentTimeMillis()
+            val dbPath = PastrackerApplication.dbPath(context)
+            val useCloud = days <= 0 || days > 30
+            if (!useCloud) {
+                return runCatching {
+                    JSONObject(
+                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
+                            dbPath,
+                            query,
+                            kind,
+                            days,
+                            dayCutoffHour,
+                            nowMs,
+                        ),
+                    )
+                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+            }
+
+            val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
+            val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
+            val appSyncToken = KeystoreVault.loadSecret(context, "app_sync_token")?.takeIf { it.isNotBlank() }
+            if (rawEndpoint == null || appSyncToken == null) {
+                return runCatching {
+                    JSONObject(
+                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
+                            dbPath,
+                            query,
+                            kind,
+                            days,
+                            dayCutoffHour,
+                            nowMs,
+                        ),
+                    )
+                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+            }
+
+            val masterKey = loadOrInitMasterKey(context)
+            val fromMs = if (days <= 0) 0L else nowMs - days.coerceIn(1, 3650).toLong() * 86_400_000L
+            val toMs = nowMs + 60_000L
+            val searchUrl = NativeBridge.nativeBuildCloudHistorySearchUrl(
+                masterKey,
+                rawEndpoint,
+                fromMs,
+                toMs,
+                kind,
+                query,
+                160,
+            )
+            if (searchUrl.isEmpty()) {
+                return runCatching {
+                    JSONObject(
+                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
+                            dbPath,
+                            query,
+                            kind,
+                            days,
+                            dayCutoffHour,
+                            nowMs,
+                        ),
+                    )
+                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+            }
+
+            return runCatching {
+                val req = Request.Builder()
+                    .url(searchUrl)
+                    .header("Authorization", "Bearer $appSyncToken")
+                    .get()
+                    .build()
+                val respBody = httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else resp.body?.string()
+                }
+                if (respBody.isNullOrEmpty()) {
+                    JSONObject(
+                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
+                            dbPath,
+                            query,
+                            kind,
+                            days,
+                            dayCutoffHour,
+                            nowMs,
+                        ),
+                    )
+                } else {
+                    JSONObject(
+                        NativeBridge.nativeMergeCloudHistorySearchJson(
+                            dbPath,
+                            masterKey,
+                            respBody,
+                            fromMs,
+                            toMs,
+                            kind,
+                            query,
+                            dayCutoffHour,
+                            160,
+                        ),
+                    )
+                }
+            }.getOrElse {
+                runCatching {
+                    JSONObject(
+                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
+                            dbPath,
+                            query,
+                            kind,
+                            days,
+                            dayCutoffHour,
+                            nowMs,
+                        ),
+                    )
+                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+            }
+        }
+    }
+}

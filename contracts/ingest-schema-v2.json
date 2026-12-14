@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pastracker.local/contracts/ingest-schema-v2.json",
+  "title": "Pastracker Zero-Knowledge Encrypted Ingest Request v3",
+  "type": "object",
+  "required": ["schema_version", "batch_id", "source_id", "records", "coverage"],
+  "properties": {
+    "schema_version": { "const": 3 },
+    "sync_mode": { "enum": ["normal", "backfill"], "default": "normal" },
+    "batch_id": { "type": "string", "minLength": 8 },
+    "source_id": { "type": "string", "minLength": 8 },
+    "source_type": { "enum": ["windows_os", "browser_ext", "android_usage"] },
+    "source_name": { "type": "string", "maxLength": 120 },
+    "browser_tag": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "records": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "required": ["record_id", "kind"],
+        "properties": {
+          "record_id": { "type": "string", "minLength": 4 },
+          "kind": {
+            "enum": ["app_session", "web_session", "web_visit", "device_state", "collection_gap"]
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stream_kind", "through_at", "status"],
+        "properties": {
+          "stream_kind": { "enum": ["app", "web_session", "web_visit", "state"] },
+          "through_at": { "type": "integer", "minimum": 0 },
+          "status": { "enum": ["ok", "paused", "degraded", "permission_revoked", "disk_full"] }
+        }
+      }
+    }
+  }
+}

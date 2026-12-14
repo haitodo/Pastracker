@@ -1,0 +1,16 @@
+[package]
+name = "pastracker-nmhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pastracker-nmhost"
+path = "src/main.rs"
+
+[dependencies]
+pastracker-core = { path = "../pastracker-core" }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }

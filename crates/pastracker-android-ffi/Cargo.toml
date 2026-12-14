@@ -1,0 +1,16 @@
+[package]
+name = "pastracker-android-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pastracker_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pastracker-core = { path = "../pastracker-core" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+jni = "0.21"

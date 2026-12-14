@@ -1,0 +1,26 @@
+# Copy this file to `api/wrangler.toml` (ignored by git) and fill in your own
+# Cloudflare D1 database_id, R2 bucket name, and optional custom route/domain.
+# NEVER commit real database_id, account_id, custom domains, or secrets.
+# For production secrets (`TOKEN_PEPPER`, `CF_ACCESS_AUD`, etc.), use `wrangler secret put`.
+
+name = "pastracker-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pastracker-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "../migrations"
+
+[[r2_buckets]]
+binding = "ARCHIVE_BUCKET"
+bucket_name = "pastracker-archive"
+
+[triggers]
+crons = ["0 */6 * * *"]
+
+[vars]
+BACKFILL_PACE_MS = "10000"
+HOT_RETENTION_DAYS = "90"

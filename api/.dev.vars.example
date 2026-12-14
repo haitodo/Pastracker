@@ -1,0 +1,8 @@
+# Copy this file to `api/.dev.vars` (ignored by git) for local `wrangler dev`.
+# NEVER commit real tokens, peppers, or webhook URLs.
+
+TOKEN_PEPPER=replace-with-a-random-64-char-hex-string
+# Optional Cloudflare Access / Alerting settings:
+# CF_ACCESS_AUD=
+# CF_ACCESS_SERVICE_CLIENT_ID=
+# ALERT_WEBHOOK_URL=

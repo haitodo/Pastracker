@@ -1,0 +1,11 @@
+packages:
+  - "packages/*"
+  - "api"
+  - "collectors/browser"
+  - "apps/windows-tauri/ui"
+
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+

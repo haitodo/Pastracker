@@ -1,0 +1,854 @@
+//! Thin zero-GC JNI + Direct ByteBuffer bridge exposing pastracker-core to Android OS 17 (API 37).
+//! Compiled as libpastracker_ffi.so (arm64-v8a) with 16KB ELF PT_LOAD page alignment.
+
+use chrono::NaiveDate;
+use jni::objects::{JByteBuffer, JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::JNIEnv;
+
+use pastracker_core::analytics::{
+    compute_activity_timeline, compute_apps_sites_view, compute_entity_detail,
+    logical_date_for_utc, parse_tz, search_unified_history,
+};
+use pastracker_core::android_events::AndroidUsageStateMachine;
+use pastracker_core::id::deterministic_record_id;
+use pastracker_core::models::{
+    CoverageUpdate, DeviceScope, IngestRecord, UnifiedHistorySearchResponse,
+};
+use pastracker_core::sync::{normalize_cloud_base_url, SansIoSync};
+use pastracker_core::timeline_blocks::{compute_timeline_day_view, compute_week_timeline_view};
+use pastracker_core::{E2eeKeyring, LocalStore};
+
+const ANDROID_FOREGROUND_SLOT: &str = "android_foreground";
+const MAX_CHECKPOINT_CARRY_MS: i64 = 2 * 3_600_000; // 2h safety guard against missing screen-off events
+
+fn read_jstr(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s).map(|js| js.into()).unwrap_or_default()
+}
+
+fn read_opt_jstr(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    if s.is_null() {
+        None
+    } else {
+        let v = read_jstr(env, s);
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+}
+
+fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s)
+        .map(|js| js.into_raw())
+        .unwrap_or(core::ptr::null_mut())
+}
+
+fn parse_scope(scope: &str) -> DeviceScope {
+    match scope {
+        "windows" => DeviceScope::Windows,
+        "android" => DeviceScope::Android,
+        _ => DeviceScope::All,
+    }
+}
+
+fn resolve_date(opt_iso: Option<String>, cutoff: u8, now_ms: i64) -> NaiveDate {
+    let tz = parse_tz("Asia/Tokyo");
+    opt_iso
+        .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+        .unwrap_or_else(|| logical_date_for_utc(now_ms, tz, cutoff))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeInitDb(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    seed_demo: jboolean,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    match LocalStore::open(&path) {
+        Ok(store) => {
+            if seed_demo != 0 {
+                let _ = store.seed_sample_data_if_empty(now_ms);
+            }
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeAppNamesDue(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let source = read_jstr(&mut env, &source_id);
+    let keys = LocalStore::open(path)
+        .and_then(|store| store.app_names_due(&source, "android", now_ms))
+        .unwrap_or_default();
+    to_jstring(&mut env, &serde_json::json!(keys).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRememberAppNames(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    labels: JString,
+    now_ms: jlong,
+) {
+    let path = read_jstr(&mut env, &db_path);
+    let labels = read_jstr(&mut env, &labels);
+    if let (Ok(store), Ok(names)) = (LocalStore::open(path), serde_json::from_str(&labels)) {
+        let _ = store.remember_android_names(&names, now_ms);
+    }
+}
+
+/// Zero-GC hot path: reads packed UsageEvents directly from Kotlin's Direct ByteBuffer,
+/// restores & persists `active_states("android_foreground")` across 64KB chunks and 3h WorkManager runs,
+/// runs the Rust state machine (1,000ms merge, screen-off closure, paused_intervals shield),
+/// and commits in 250-record SQLite transactions.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeIngestUsageChunk(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    direct_buf: JByteBuffer,
+    byte_len: jint,
+    until_ms: jlong,
+) -> jint {
+    let path = read_jstr(&mut env, &db_path);
+    let sid = read_jstr(&mut env, &source_id);
+    if byte_len < 0 {
+        return 0;
+    }
+
+    let Ok(store) = LocalStore::open(&path) else {
+        return -2;
+    };
+    let _ = store.set_kv(&format!("source_os:{sid}"), "android");
+    let _ = store.resume_if_due_or_manual(&sid, "android", until_ms, false);
+    let paused = store
+        .load_paused_intervals(until_ms - 14 * 86_400_000)
+        .unwrap_or_default();
+    let privacy = store.load_privacy_engine();
+
+    let mut sm = AndroidUsageStateMachine::new(sid.clone(), paused);
+    if let Ok(Some(cp)) = store.load_active_checkpoint(ANDROID_FOREGROUND_SLOT) {
+        if cp.source_id == sid && until_ms - cp.last_checkpoint_at <= MAX_CHECKPOINT_CARRY_MS {
+            sm.restore_open_checkpoint(&cp);
+        } else {
+            let _ = store.clear_active_checkpoint(ANDROID_FOREGROUND_SLOT);
+        }
+    }
+
+    if byte_len > 0 {
+        let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+            return -1;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
+            return -1;
+        };
+        let len = (byte_len as usize).min(cap);
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        if sm.ingest_packed_chunk(bytes, &privacy).is_err() {
+            return -3;
+        }
+    }
+
+    let records = sm.drain_emitted(until_ms, &privacy);
+
+    // Small 250-record SQLite chunk commits to keep MemoryLimiter footprint tiny
+    let mut total_written = 0usize;
+    for chunk in records.chunks(250) {
+        match store.enqueue_and_cache_batch(&sid, "android", None, chunk) {
+            Ok(n) => total_written += n,
+            Err(_) => return -4,
+        }
+    }
+
+    match sm.export_open_checkpoint(until_ms) {
+        Some(cp) => {
+            let _ = store.save_active_checkpoint(&cp);
+        }
+        None => {
+            let _ = store.clear_active_checkpoint(ANDROID_FOREGROUND_SLOT);
+        }
+    }
+
+    total_written as jint
+}
+
+/// F10 Share Intent lightweight URL capture (zero network, 1 local SQLite write).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRecordSharedUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    raw_url: JString,
+    raw_title: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let sid = read_jstr(&mut env, &source_id);
+    let url = read_jstr(&mut env, &raw_url);
+    let title = read_opt_jstr(&mut env, &raw_title);
+
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let privacy = store.load_privacy_engine();
+    let san = privacy.sanitize_web(&url, title.as_deref());
+    if san.dropped {
+        return to_jstring(&mut env, "");
+    }
+    let (Some(clean_url), Some(domain)) = (san.url, san.domain) else {
+        return to_jstring(&mut env, "");
+    };
+    let rec_id = deterministic_record_id(&sid, &format!("android_share:{clean_url}:{now_ms}"));
+    let rec = IngestRecord::WebVisit {
+        record_id: rec_id,
+        url: clean_url,
+        domain: domain.clone(),
+        title: san.title,
+        visited_at: now_ms,
+        origin_kind: 0,
+        origin_visit_id: Some("android_share".to_string()),
+    };
+    let _ = store.enqueue_and_cache(&sid, "android", None, &rec);
+    to_jstring(&mut env, &domain)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetActivityTimelineJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    logical_date: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let date_opt = read_opt_jstr(&mut env, &logical_date);
+    let scope = parse_scope(&read_jstr(&mut env, &scope));
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let date = resolve_date(date_opt, cutoff, now_ms);
+    let result = LocalStore::open(&path)
+        .and_then(|store| {
+            compute_activity_timeline(
+                &store,
+                date,
+                parse_tz("Asia/Tokyo"),
+                cutoff,
+                scope,
+                DeviceScope::Android,
+                now_ms,
+                None,
+            )
+        })
+        .ok()
+        .and_then(|view| serde_json::to_string(&view).ok())
+        .unwrap_or_default();
+    to_jstring(&mut env, &result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetTimelineDayViewJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    logical_date: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let date_opt = read_opt_jstr(&mut env, &logical_date);
+    let scope = parse_scope(&read_jstr(&mut env, &scope));
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let date = resolve_date(date_opt, cutoff, now_ms);
+    let result = LocalStore::open(&path)
+        .and_then(|store| {
+            compute_timeline_day_view(
+                &store,
+                date,
+                parse_tz("Asia/Tokyo"),
+                cutoff,
+                scope,
+                DeviceScope::Android,
+                now_ms,
+                None,
+            )
+        })
+        .ok()
+        .and_then(|view| serde_json::to_string(&view).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetWeekTimelineViewJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    anchor_date: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let date_opt = read_opt_jstr(&mut env, &anchor_date);
+    let scope = parse_scope(&read_jstr(&mut env, &scope));
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let date = resolve_date(date_opt, cutoff, now_ms);
+    let result = LocalStore::open(&path)
+        .and_then(|store| {
+            compute_week_timeline_view(
+                &store,
+                date,
+                parse_tz("Asia/Tokyo"),
+                cutoff,
+                scope,
+                DeviceScope::Android,
+                now_ms,
+                None,
+            )
+        })
+        .ok()
+        .and_then(|view| serde_json::to_string(&view).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeListCategoriesJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let out = LocalStore::open(&path)
+        .and_then(|store| store.list_categories())
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| "[]".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetAppsSitesViewJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    anchor_date: JString,
+    period: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let date_opt = read_opt_jstr(&mut env, &anchor_date);
+    let period_s = read_jstr(&mut env, &period);
+    let scope_s = read_jstr(&mut env, &scope);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let date = resolve_date(date_opt, cutoff, now_ms);
+
+    let out = LocalStore::open(&path)
+        .and_then(|s| {
+            compute_apps_sites_view(&s, date, &period_s, tz, cutoff, parse_scope(&scope_s))
+        })
+        .ok()
+        .and_then(|vm| serde_json::to_string(&vm).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetEntityDetailJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    entity_key: JString,
+    anchor_date: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &entity_key);
+    let date_opt = read_opt_jstr(&mut env, &anchor_date);
+    let scope_s = read_jstr(&mut env, &scope);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let date = resolve_date(date_opt, cutoff, now_ms);
+
+    let out = LocalStore::open(&path)
+        .and_then(|s| compute_entity_detail(&s, &key, date, tz, cutoff, parse_scope(&scope_s)))
+        .ok()
+        .flatten()
+        .and_then(|vm| serde_json::to_string(&vm).ok())
+        .unwrap_or_else(|| "null".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearchUnifiedHistoryLocalJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    query: JString,
+    kind: JString,
+    days: jint,
+    day_cutoff_hour: jint,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let q = read_jstr(&mut env, &query);
+    let k = read_jstr(&mut env, &kind);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let from_ms = if days <= 0 {
+        0
+    } else {
+        now_ms - (days.clamp(1, 3_650) as i64) * 86_400_000
+    };
+    let tz = parse_tz("Asia/Tokyo");
+
+    let out = LocalStore::open(&path)
+        .and_then(|s| {
+            search_unified_history(
+                &s,
+                from_ms,
+                now_ms + 60_000,
+                Some(&q),
+                None,
+                &k,
+                None,
+                tz,
+                cutoff,
+                160,
+            )
+        })
+        .ok()
+        .map(|items| UnifiedHistorySearchResponse {
+            items,
+            r2_partitions_scanned: 0,
+        })
+        .and_then(|resp| serde_json::to_string(&resp).ok())
+        .unwrap_or_else(|| "{\"items\":[],\"r2_partitions_scanned\":0}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildCloudHistorySearchUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    master_key: JString,
+    base_url: JString,
+    from_ms: jlong,
+    to_ms: jlong,
+    kind: JString,
+    query: JString,
+    limit: jint,
+) -> jstring {
+    let mk = read_jstr(&mut env, &master_key);
+    let base = read_jstr(&mut env, &base_url);
+    let k = read_jstr(&mut env, &kind);
+    let q = read_jstr(&mut env, &query);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Some(norm_base) = normalize_cloud_base_url(&base) else {
+        return to_jstring(&mut env, "");
+    };
+    let url = SansIoSync::build_cloud_history_search_url(
+        &keyring,
+        &norm_base,
+        from_ms,
+        to_ms,
+        &k,
+        Some(&q),
+        None,
+        None,
+        limit.clamp(1, 250) as usize,
+    );
+    to_jstring(&mut env, &url)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeMergeCloudHistorySearchJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+    resp_json: JString,
+    from_ms: jlong,
+    to_ms: jlong,
+    kind: JString,
+    query: JString,
+    day_cutoff_hour: jint,
+    limit: jint,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let resp = read_jstr(&mut env, &resp_json);
+    let k = read_jstr(&mut env, &kind);
+    let q = read_jstr(&mut env, &query);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{\"items\":[],\"r2_partitions_scanned\":0}");
+    };
+    let keyring = E2eeKeyring::from_secret(&mk).ok();
+    let out = SansIoSync::merge_and_enrich_cloud_history(
+        &store,
+        keyring.as_ref(),
+        Some(&resp),
+        from_ms,
+        to_ms,
+        &k,
+        Some(&q),
+        None,
+        None,
+        tz,
+        cutoff,
+        limit.clamp(1, 250) as usize,
+    )
+    .ok()
+    .and_then(|r| serde_json::to_string(&r).ok())
+    .unwrap_or_else(|| "{\"items\":[],\"r2_partitions_scanned\":0}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSetPause(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    now_ms: jlong,
+    duration_minutes: jint,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let dur = if duration_minutes > 0 {
+        Some((duration_minutes as i64) * 60_000)
+    } else {
+        None
+    };
+    let out = LocalStore::open(&path)
+        .and_then(|s| {
+            let _ = s.clear_active_checkpoint(ANDROID_FOREGROUND_SLOT);
+            s.set_pause(now_ms, dur)
+        })
+        .ok()
+        .and_then(|p| serde_json::to_string(&p).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeResume(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let sid = read_jstr(&mut env, &source_id);
+    let out = LocalStore::open(&path)
+        .and_then(|s| s.resume_if_due_or_manual(&sid, "android", now_ms, true))
+        .ok()
+        .and_then(|p| serde_json::to_string(&p).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeDryRunSanitizeWeb(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    url: JString,
+    title: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let u = read_jstr(&mut env, &url);
+    let t = read_opt_jstr(&mut env, &title);
+    let out = LocalStore::open(&path)
+        .map(|s| s.load_privacy_engine().sanitize_web(&u, t.as_deref()))
+        .ok()
+        .and_then(|r| serde_json::to_string(&r).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeNormalizeCloudBaseUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_url: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &raw_url);
+    let norm = normalize_cloud_base_url(&raw).unwrap_or_default();
+    to_jstring(&mut env, &norm)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGenerateMasterKey(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let key = E2eeKeyring::generate_master_key();
+    to_jstring(&mut env, &key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetMasterKeyId(
+    mut env: JNIEnv,
+    _class: JClass,
+    master_key: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &master_key);
+    let key_id = E2eeKeyring::from_secret(&raw)
+        .map(|r| r.key_id_hex().to_string())
+        .unwrap_or_default();
+    to_jstring(&mut env, &key_id)
+}
+
+/// Sans-I/O zero-knowledge E2EE sync prepare: builds encrypted JSON batch for Kotlin OkHttp.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareSyncBatchJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    source_id: JString,
+    master_key: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let sid = read_jstr(&mut env, &source_id);
+    let mk = read_jstr(&mut env, &master_key);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let status = if store
+        .get_pause_state()
+        .map(|p| p.is_paused)
+        .unwrap_or(false)
+    {
+        "paused"
+    } else {
+        "ok"
+    };
+    let cov = vec![CoverageUpdate {
+        stream_kind: "app".to_string(),
+        through_at: now_ms,
+        status: status.to_string(),
+    }];
+    let pending_total = store
+        .pending_and_quarantine_counts()
+        .map(|(p, _)| p)
+        .unwrap_or(0);
+    let mode = if pending_total > 1_000 {
+        "backfill"
+    } else {
+        "normal"
+    };
+    let out = SansIoSync::prepare_ingest_batch(&store, &keyring, &sid, "android", mode, cov)
+        .ok()
+        .flatten()
+        .and_then(|req| serde_json::to_string(&req).ok())
+        .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplySyncAck(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    batch_id: JString,
+    sent_count: jint,
+    response_json: JString,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let bid = read_jstr(&mut env, &batch_id);
+    let resp = read_jstr(&mut env, &response_json);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    if SansIoSync::apply_ingest_ack(&store, &bid, sent_count.max(0) as usize, &resp, now_ms)
+        .is_ok()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareMetaPushJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let out = SansIoSync::prepare_meta_push(&store, &keyring)
+        .ok()
+        .flatten()
+        .and_then(|p| serde_json::to_string(&p).ok())
+        .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyMetaPushAck(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    mutation_keys_json: JString,
+    response_json: JString,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let keys_raw = read_jstr(&mut env, &mutation_keys_json);
+    let resp_raw = read_jstr(&mut env, &response_json);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_raw) else {
+        return 0;
+    };
+    if SansIoSync::apply_meta_push_ack(&store, &keys, &resp_raw).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildPullUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    base_url: JString,
+    exclude_source_id: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let base = read_jstr(&mut env, &base_url);
+    let excl = read_opt_jstr(&mut env, &exclude_source_id);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let out = SansIoSync::build_pull_url(&store, &base, excl.as_deref()).unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyPullDelta(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+    delta_json: JString,
+    now_ms: jlong,
+) -> jint {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let delta = read_jstr(&mut env, &delta_json);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return -3;
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return -1;
+    };
+    match SansIoSync::apply_pull_delta(&store, &keyring, &delta, now_ms) {
+        Ok(n) => n as jint,
+        Err(_) => -2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyPullDeltaJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+    delta_json: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let delta = read_jstr(&mut env, &delta_json);
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let out = SansIoSync::apply_pull_delta_detailed(&store, &keyring, &delta, now_ms)
+        .ok()
+        .and_then(|summary| serde_json::to_string(&summary).ok())
+        .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetSyncStatusJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{}");
+    };
+    let (pending, quarantine) = store.pending_and_quarantine_counts().unwrap_or((0, 0));
+    let last_push = store
+        .get_kv("last_push_at")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok());
+    let last_pull = store
+        .get_kv("last_pull_at")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok());
+    let batch_seq = store
+        .get_kv("last_pull_batch_seq")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let out = serde_json::json!({
+        "pending_count": pending,
+        "quarantine_count": quarantine,
+        "last_push_at": last_push,
+        "last_pull_at": last_pull,
+        "last_pull_batch_seq": batch_seq,
+    })
+    .to_string();
+    to_jstring(&mut env, &out)
+}

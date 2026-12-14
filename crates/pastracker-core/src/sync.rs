@@ -1,0 +1,1641 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::analytics::{enrich_history_search_items, search_unified_history, CoalescedAppTitleSession};
+use crate::app_names::{observed_name, valid_name};
+use crate::crypto::E2eeKeyring;
+use crate::db::{url_text_matches_query, LocalStore};
+use crate::id::{new_batch_id, sha256_hex};
+use crate::models::{
+    AppCustomNamePlain, AppIngestMetaPlain, AppUserMetaPlain, Category, CategoryMetaPlain, CoverageUpdate,
+    DomainUserMetaPlain, EncryptedBatchRequest, EncryptedIngestRecord,
+    IngestBatchResponse, IngestRecord, RemoteAppMetaDelta, RemoteCategoryDelta,
+    RemoteDomainMetaDelta, RemoteHealthAlert, UnifiedHistorySearchResponse, WebVisitRecord,
+    INGEST_SCHEMA_VERSION,
+};
+use crate::presets::detect_browser_family;
+
+pub const MAX_BATCH_RECORDS_NORMAL: usize = 500;
+pub const MAX_BATCH_RECORDS_BACKFILL: usize = 250;
+pub const MAX_BATCH_JSON_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedHttpRequest {
+    pub batch_id: String,
+    pub payload_hash: String,
+    pub record_count: usize,
+    pub body_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMetaMutationRow {
+    pub mutation_key: String,
+    pub entity_kind: String,
+    pub updated_at: i64,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedMetaPush {
+    pub mutation_keys: Vec<String>,
+    pub body_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPullDelta {
+    pub latest_batch_seq: i64,
+    #[serde(default)]
+    pub has_more_batches: bool,
+    #[serde(default)]
+    pub latest_meta_seq: i64,
+    #[serde(default)]
+    pub records: Vec<RemoteEncryptedDeltaRecord>,
+    #[serde(default)]
+    pub apps_meta: Vec<RemoteAppMetaDelta>,
+    #[serde(default)]
+    pub domains_meta: Vec<RemoteDomainMetaDelta>,
+    #[serde(default)]
+    pub categories: Vec<RemoteCategoryDelta>,
+    #[serde(default)]
+    pub health_alerts: Vec<RemoteHealthAlert>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEncryptedDeltaRecord {
+    pub source_id: String,
+    pub os: String,
+    pub record: EncryptedIngestRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedRemoteRecord {
+    pub source_id: String,
+    pub os: String,
+    pub browser_family: Option<String>,
+    pub record: IngestRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedCategoryDelta {
+    pub category_id: String,
+    pub plain: CategoryMetaPlain,
+    pub is_deleted: i32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedAppMetaDelta {
+    pub os: String,
+    pub app_key: String,
+    pub observed_name: Option<String>,
+    pub name_edit: Option<(i64, Option<String>)>,
+    pub settings: Option<AppUserMetaPlain>,
+    pub category_source: u8,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedDomainMetaDelta {
+    pub domain: String,
+    pub display_name: Option<String>,
+    pub category: u8,
+    pub category_id: String,
+    pub category_source: u8,
+    pub brand_color: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedPullDelta {
+    pub latest_batch_seq: i64,
+    pub has_more_batches: bool,
+    pub latest_meta_seq: i64,
+    pub records: Vec<DecryptedRemoteRecord>,
+    pub apps_meta: Vec<DecryptedAppMetaDelta>,
+    pub domains_meta: Vec<DecryptedDomainMetaDelta>,
+    pub categories: Vec<DecryptedCategoryDelta>,
+    pub health_alerts: Vec<RemoteHealthAlert>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedPullSummary {
+    pub records_applied: usize,
+    pub has_more_batches: bool,
+    pub latest_batch_seq: i64,
+    pub latest_meta_seq: i64,
+}
+
+pub fn normalize_cloud_base_url(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return None;
+    }
+    let base = trimmed
+        .strip_suffix("/v1/ingest")
+        .or_else(|| trimmed.strip_suffix("/v1/sync/pull"))
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .unwrap_or(trimmed);
+    Some(base.trim_end_matches('/').to_string())
+}
+
+fn extract_domain_from_url(raw_url: &str) -> String {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Sans-I/O zero-knowledge sync coordinator: encrypts outbound batches/metadata/queries with `E2eeKeyring`
+/// and decrypts inbound pull deltas & search results before persisting to local SQLite.
+pub struct SansIoSync;
+
+impl SansIoSync {
+    pub fn encrypt_ingest_record(
+        keyring: &E2eeKeyring,
+        host_os: &str,
+        browser_family: Option<&str>,
+        rec: &IngestRecord,
+        seen_web_index: &mut HashSet<String>,
+        seen_title_tags: &mut HashSet<String>,
+    ) -> Result<EncryptedIngestRecord, String> {
+        match rec {
+            IngestRecord::AppSession {
+                record_id,
+                app_key,
+                app_name,
+                browser_family: rec_bf,
+                window_title,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => {
+                let eff_os = if app_key.starts_with("android:") {
+                    "android"
+                } else {
+                    host_os
+                };
+                let app_tag = keyring.app_tag_hex(eff_os, app_key);
+                let eff_bf = rec_bf
+                    .as_deref()
+                    .or(browser_family)
+                    .or_else(|| detect_browser_family(app_key));
+                let browser_tag = eff_bf.map(|b| keyring.browser_tag_hex(b));
+                let clean_name = app_name.as_deref().and_then(|s| observed_name(app_key, s));
+                let name_priority = if clean_name.is_some() { 1 } else { 0 };
+                let resolved_name = clean_name.unwrap_or_default();
+
+                let ingest_meta = AppIngestMetaPlain {
+                    os: eff_os.to_string(),
+                    app_key: app_key.clone(),
+                    name: resolved_name.to_string(),
+                    browser_family: eff_bf.map(str::to_string),
+                };
+                let enc_app_meta = Some(keyring.encrypt_json_b64(
+                    &format!("v1:app_ingest:{app_tag}"),
+                    &ingest_meta,
+                )?);
+
+                let (title_tag, enc_window_title, title_bf, title_pbits_b64) = match window_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(wt) => {
+                        let ttag = keyring.title_tag_hex(&app_tag, wt);
+                        let enc_wt =
+                            keyring.encrypt_str_b64(&format!("v1:app_title:{ttag}"), wt)?;
+                        let (t_bf, t_pbits) = if seen_title_tags.insert(ttag.clone()) {
+                            let (b, p) = keyring.compute_index_bloom(&[resolved_name, wt], &ttag);
+                            (Some(b), Some(p))
+                        } else {
+                            (None, None)
+                        };
+                        (Some(ttag), Some(enc_wt), t_bf, t_pbits)
+                    }
+                    None => (None, None, None, None),
+                };
+
+                Ok(EncryptedIngestRecord::AppSession {
+                    record_id: record_id.clone(),
+                    app_tag,
+                    browser_tag,
+                    enc_app_meta,
+                    name_priority,
+                    title_tag,
+                    enc_window_title,
+                    title_bf,
+                    title_pbits_b64,
+                    start_at: *start_at,
+                    end_at: *end_at,
+                    quality: *quality,
+                    is_continued: *is_continued,
+                })
+            }
+            IngestRecord::WebSession {
+                record_id,
+                browser_family: rec_bf,
+                url,
+                domain,
+                title,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => {
+                let url_tag = keyring.url_tag_hex(url);
+                let domain_tag = keyring.domain_tag_hex(domain);
+                let eff_bf = rec_bf.as_deref().or(browser_family);
+                let browser_tag = eff_bf.map(|b| keyring.browser_tag_hex(b));
+                let enc_url = keyring.encrypt_str_b64(&format!("v1:page_url:{url_tag}"), url)?;
+                let clean_title = title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let enc_title = match clean_title {
+                    Some(t) => Some(keyring.encrypt_str_b64(&format!("v1:page_title:{url_tag}"), t)?),
+                    None => None,
+                };
+                let dedup_key = format!("{url_tag}:{}", clean_title.unwrap_or(""));
+                let (bf, pbits_b64) = if seen_web_index.insert(dedup_key) {
+                    let mut texts = vec![url.as_str(), domain.as_str()];
+                    if let Some(t) = clean_title {
+                        texts.push(t);
+                    }
+                    let (b, p) = keyring.compute_index_bloom(&texts, &url_tag);
+                    (Some(b), Some(p))
+                } else {
+                    (None, None)
+                };
+
+                Ok(EncryptedIngestRecord::WebSession {
+                    record_id: record_id.clone(),
+                    browser_tag,
+                    url_tag,
+                    domain_tag,
+                    enc_url,
+                    enc_title,
+                    bf,
+                    pbits_b64,
+                    start_at: *start_at,
+                    end_at: *end_at,
+                    quality: *quality,
+                    is_continued: *is_continued,
+                })
+            }
+            IngestRecord::WebVisit {
+                record_id,
+                url,
+                domain,
+                title,
+                visited_at,
+                origin_kind,
+                origin_visit_id,
+            } => {
+                let url_tag = keyring.url_tag_hex(url);
+                let domain_tag = keyring.domain_tag_hex(domain);
+                let enc_url = keyring.encrypt_str_b64(&format!("v1:page_url:{url_tag}"), url)?;
+                let clean_title = title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let enc_title = match clean_title {
+                    Some(t) => Some(keyring.encrypt_str_b64(&format!("v1:page_title:{url_tag}"), t)?),
+                    None => None,
+                };
+                let dedup_key = format!("{url_tag}:{}", clean_title.unwrap_or(""));
+                let (bf, pbits_b64) = if seen_web_index.insert(dedup_key) {
+                    let mut texts = vec![url.as_str(), domain.as_str()];
+                    if let Some(t) = clean_title {
+                        texts.push(t);
+                    }
+                    let (b, p) = keyring.compute_index_bloom(&texts, &url_tag);
+                    (Some(b), Some(p))
+                } else {
+                    (None, None)
+                };
+
+                Ok(EncryptedIngestRecord::WebVisit {
+                    record_id: record_id.clone(),
+                    url_tag,
+                    domain_tag,
+                    enc_url,
+                    enc_title,
+                    bf,
+                    pbits_b64,
+                    visited_at: *visited_at,
+                    origin_kind: *origin_kind,
+                    origin_visit_id: origin_visit_id.clone(),
+                })
+            }
+            IngestRecord::DeviceState {
+                record_id,
+                state_kind,
+                state,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => Ok(EncryptedIngestRecord::DeviceState {
+                record_id: record_id.clone(),
+                state_kind: state_kind.clone(),
+                state: state.clone(),
+                start_at: *start_at,
+                end_at: *end_at,
+                quality: *quality,
+                is_continued: *is_continued,
+            }),
+            IngestRecord::CollectionGap {
+                record_id,
+                stream_kind,
+                reason,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => Ok(EncryptedIngestRecord::CollectionGap {
+                record_id: record_id.clone(),
+                stream_kind: stream_kind.clone(),
+                reason: reason.clone(),
+                start_at: *start_at,
+                end_at: *end_at,
+                quality: *quality,
+                is_continued: *is_continued,
+            }),
+        }
+    }
+
+    pub fn decrypt_ingest_record(
+        keyring: &E2eeKeyring,
+        fallback_os: &str,
+        enc: &EncryptedIngestRecord,
+    ) -> Result<(String, Option<String>, IngestRecord), String> {
+        match enc {
+            EncryptedIngestRecord::AppSession {
+                record_id,
+                app_tag,
+                enc_app_meta,
+                title_tag,
+                enc_window_title,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+                ..
+            } => {
+                let meta_b64 = enc_app_meta
+                    .as_deref()
+                    .ok_or_else(|| "missing enc_app_meta on pulled app_session".to_string())?;
+                let meta: AppIngestMetaPlain =
+                    keyring.decrypt_json_b64(&format!("v1:app_ingest:{app_tag}"), meta_b64)?;
+                let window_title = match (title_tag.as_deref(), enc_window_title.as_deref()) {
+                    (Some(ttag), Some(ct)) => {
+                        Some(keyring.decrypt_str_b64(&format!("v1:app_title:{ttag}"), ct)?)
+                    }
+                    _ => None,
+                };
+                let bf = meta.browser_family.clone();
+                Ok((
+                    meta.os,
+                    bf.clone(),
+                    IngestRecord::AppSession {
+                        record_id: record_id.clone(),
+                        app_name: observed_name(&meta.app_key, &meta.name).map(str::to_owned),
+                        app_key: meta.app_key,
+                        browser_family: bf,
+                        window_title,
+                        start_at: *start_at,
+                        end_at: *end_at,
+                        quality: *quality,
+                        is_continued: *is_continued,
+                    },
+                ))
+            }
+            EncryptedIngestRecord::WebSession {
+                record_id,
+                url_tag,
+                enc_url,
+                enc_title,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+                ..
+            } => {
+                let url = keyring.decrypt_str_b64(&format!("v1:page_url:{url_tag}"), enc_url)?;
+                let domain = extract_domain_from_url(&url);
+                let title = match enc_title.as_deref() {
+                    Some(ct) => Some(keyring.decrypt_str_b64(&format!("v1:page_title:{url_tag}"), ct)?),
+                    None => None,
+                };
+                Ok((
+                    fallback_os.to_string(),
+                    None,
+                    IngestRecord::WebSession {
+                        record_id: record_id.clone(),
+                        browser_family: None,
+                        url,
+                        domain,
+                        title,
+                        start_at: *start_at,
+                        end_at: *end_at,
+                        quality: *quality,
+                        is_continued: *is_continued,
+                    },
+                ))
+            }
+            EncryptedIngestRecord::WebVisit {
+                record_id,
+                url_tag,
+                enc_url,
+                enc_title,
+                visited_at,
+                origin_kind,
+                origin_visit_id,
+                ..
+            } => {
+                let url = keyring.decrypt_str_b64(&format!("v1:page_url:{url_tag}"), enc_url)?;
+                let domain = extract_domain_from_url(&url);
+                let title = match enc_title.as_deref() {
+                    Some(ct) => Some(keyring.decrypt_str_b64(&format!("v1:page_title:{url_tag}"), ct)?),
+                    None => None,
+                };
+                Ok((
+                    fallback_os.to_string(),
+                    None,
+                    IngestRecord::WebVisit {
+                        record_id: record_id.clone(),
+                        url,
+                        domain,
+                        title,
+                        visited_at: *visited_at,
+                        origin_kind: *origin_kind,
+                        origin_visit_id: origin_visit_id.clone(),
+                    },
+                ))
+            }
+            EncryptedIngestRecord::DeviceState {
+                record_id,
+                state_kind,
+                state,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => Ok((
+                fallback_os.to_string(),
+                None,
+                IngestRecord::DeviceState {
+                    record_id: record_id.clone(),
+                    state_kind: state_kind.clone(),
+                    state: state.clone(),
+                    start_at: *start_at,
+                    end_at: *end_at,
+                    quality: *quality,
+                    is_continued: *is_continued,
+                },
+            )),
+            EncryptedIngestRecord::CollectionGap {
+                record_id,
+                stream_kind,
+                reason,
+                start_at,
+                end_at,
+                quality,
+                is_continued,
+            } => Ok((
+                fallback_os.to_string(),
+                None,
+                IngestRecord::CollectionGap {
+                    record_id: record_id.clone(),
+                    stream_kind: stream_kind.clone(),
+                    reason: reason.clone(),
+                    start_at: *start_at,
+                    end_at: *end_at,
+                    quality: *quality,
+                    is_continued: *is_continued,
+                },
+            )),
+        }
+    }
+
+    pub fn prepare_ingest_batch(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        source_id: &str,
+        host_os: &str,
+        sync_mode: &str,
+        coverage: Vec<CoverageUpdate>,
+    ) -> Result<Option<PreparedHttpRequest>, String> {
+        let max_records = if sync_mode == "backfill" {
+            MAX_BATCH_RECORDS_BACKFILL
+        } else {
+            MAX_BATCH_RECORDS_NORMAL
+        };
+
+        let mut seen_web_index = HashSet::new();
+        let mut seen_title_tags = HashSet::new();
+        let mut seen_app_meta: HashSet<(String, i32)> = HashSet::new();
+        let mut seen_title_ciphers: HashSet<String> = HashSet::new();
+        let mut seen_url_ciphers: HashSet<String> = HashSet::new();
+
+        let strip_batch_dups = |rec: &mut EncryptedIngestRecord,
+                                seen_app: &mut HashSet<(String, i32)>,
+                                seen_title: &mut HashSet<String>,
+                                seen_url: &mut HashSet<String>| {
+            match rec {
+                EncryptedIngestRecord::AppSession {
+                    app_tag,
+                    enc_app_meta,
+                    name_priority,
+                    title_tag,
+                    enc_window_title,
+                    ..
+                } => {
+                    if !seen_app.insert((app_tag.clone(), *name_priority)) {
+                        *enc_app_meta = None;
+                    }
+                    if let Some(tt) = title_tag {
+                        if !seen_title.insert(tt.clone()) {
+                            *enc_window_title = None;
+                        }
+                    }
+                }
+                EncryptedIngestRecord::WebSession {
+                    url_tag, enc_url, ..
+                }
+                | EncryptedIngestRecord::WebVisit {
+                    url_tag, enc_url, ..
+                } => {
+                    if !seen_url.insert(url_tag.clone()) {
+                        enc_url.clear();
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        let (batch_id, eff_source_id, opt_bf, enc_records) = if let Some((bid, sid, bf, plain_recs)) =
+            store
+                .load_inflight_batch_with_source(source_id)
+                .map_err(|e| format!("load_inflight_batch: {e}"))?
+        {
+            let mut out = Vec::with_capacity(plain_recs.len());
+            for rec in &plain_recs {
+                let mut enc_rec = Self::encrypt_ingest_record(
+                    keyring,
+                    host_os,
+                    bf.as_deref(),
+                    rec,
+                    &mut seen_web_index,
+                    &mut seen_title_tags,
+                )?;
+                strip_batch_dups(
+                    &mut enc_rec,
+                    &mut seen_app_meta,
+                    &mut seen_title_ciphers,
+                    &mut seen_url_ciphers,
+                );
+                out.push(enc_rec);
+            }
+            (bid, sid, bf, out)
+        } else {
+            let Some((next_sid, next_bf, pending)) = store
+                .take_unassigned_pending_for_next_source(source_id, max_records)
+                .map_err(|e| format!("take_unassigned_pending: {e}"))?
+            else {
+                return Ok(None);
+            };
+            let bid = new_batch_id();
+            let mut bounded: Vec<EncryptedIngestRecord> = Vec::with_capacity(pending.len());
+            let mut approx_bytes = 512usize;
+            let mut assigned_ids: Vec<String> = Vec::new();
+            for rec in pending {
+                let mut enc_rec = Self::encrypt_ingest_record(
+                    keyring,
+                    host_os,
+                    next_bf.as_deref(),
+                    &rec,
+                    &mut seen_web_index,
+                    &mut seen_title_tags,
+                )?;
+                strip_batch_dups(
+                    &mut enc_rec,
+                    &mut seen_app_meta,
+                    &mut seen_title_ciphers,
+                    &mut seen_url_ciphers,
+                );
+                let serialized_len = serde_json::to_string(&enc_rec).map(|s| s.len()).unwrap_or(512);
+                if !bounded.is_empty() && approx_bytes + serialized_len > MAX_BATCH_JSON_BYTES {
+                    break;
+                }
+                approx_bytes += serialized_len + 2;
+                assigned_ids.push(rec.record_id().to_string());
+                bounded.push(enc_rec);
+            }
+            if !assigned_ids.is_empty() {
+                store
+                    .assign_batch_id(&bid, &assigned_ids)
+                    .map_err(|e| format!("assign_batch_id: {e}"))?;
+            }
+            (bid, next_sid, next_bf, bounded)
+        };
+
+        let (source_type, source_name, browser_tag, eff_coverage) = if eff_source_id == source_id {
+            (None, None, None, coverage)
+        } else {
+            let local_info = store
+                .get_local_browser_source(&eff_source_id)
+                .ok()
+                .flatten();
+            let bf = local_info
+                .as_ref()
+                .map(|i| i.browser_family.clone())
+                .or(opt_bf);
+            let btag = bf.as_deref().map(|b| keyring.browser_tag_hex(b));
+            let sname = Some("browser_ext".to_string());
+            let through_at = local_info.as_ref().map(|i| i.last_through_at).unwrap_or(0);
+            let status = if store
+                .get_pause_state()
+                .map(|p| p.is_paused)
+                .unwrap_or(false)
+            {
+                "paused"
+            } else {
+                "ok"
+            };
+            let cov = if through_at > 0 {
+                vec![
+                    CoverageUpdate {
+                        stream_kind: "web_session".to_string(),
+                        through_at,
+                        status: status.to_string(),
+                    },
+                    CoverageUpdate {
+                        stream_kind: "web_visit".to_string(),
+                        through_at: (through_at - 5_000).max(0),
+                        status: status.to_string(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            (Some("browser_ext".to_string()), sname, btag, cov)
+        };
+
+        let req = EncryptedBatchRequest {
+            schema_version: INGEST_SCHEMA_VERSION,
+            sync_mode: sync_mode.to_string(),
+            batch_id: batch_id.clone(),
+            source_id: eff_source_id,
+            source_type,
+            source_name,
+            browser_tag,
+            records: enc_records,
+            coverage: eff_coverage,
+        };
+        let body_json =
+            serde_json::to_string(&req).map_err(|e| format!("serialize ingest batch: {e}"))?;
+        let payload_hash = sha256_hex(body_json.as_bytes());
+        Ok(Some(PreparedHttpRequest {
+            batch_id,
+            payload_hash,
+            record_count: req.records.len(),
+            body_json,
+        }))
+    }
+
+    pub fn apply_ingest_ack(
+        store: &LocalStore,
+        expected_batch_id: &str,
+        sent_count: usize,
+        response_json: &str,
+        now_ms: i64,
+    ) -> Result<IngestBatchResponse, String> {
+        let resp: IngestBatchResponse =
+            serde_json::from_str(response_json).map_err(|e| format!("parse ack: {e}"))?;
+        if resp.batch_id != expected_batch_id {
+            return Err(format!(
+                "batch_id mismatch: expected {}, got {}",
+                expected_batch_id, resp.batch_id
+            ));
+        }
+        if resp.status != "committed" && resp.status != "already_committed" {
+            return Err(format!("unexpected batch status: {}", resp.status));
+        }
+        if resp.accepted_count + resp.rejected.len() != sent_count {
+            return Err(format!(
+                "count mismatch: accepted({}) + rejected({}) != sent({})",
+                resp.accepted_count,
+                resp.rejected.len(),
+                sent_count
+            ));
+        }
+
+        store
+            .finalize_committed_batch(expected_batch_id, &resp.rejected, now_ms)
+            .map_err(|e| format!("finalize_committed_batch: {e}"))?;
+
+        Ok(resp)
+    }
+
+    /// Encrypt pending metadata mutations (`categories`, `apps_meta`, `domains_meta`)
+    /// into zero-knowledge `POST /v1/sync/push-meta` payload.
+    pub fn prepare_meta_push(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+    ) -> Result<Option<PreparedMetaPush>, String> {
+        let rows = store
+            .list_pending_meta_mutations()
+            .map_err(|e| format!("list_pending_meta_mutations: {e}"))?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut categories = Vec::new();
+        let mut apps_meta = Vec::new();
+        let mut domains_meta = Vec::new();
+        let mut mutation_keys = Vec::with_capacity(rows.len());
+
+        for r in rows {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&r.payload_json) {
+                match r.entity_kind.as_str() {
+                    "category" => {
+                        let cid = val
+                            .get("id")
+                            .or_else(|| val.get("category_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("other");
+                        let updated_at = val
+                            .get("updated_at")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(r.updated_at);
+                        let is_deleted = i32::from(
+                            val.get("is_deleted")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        );
+                        let is_system = i32::from(
+                            val.get("is_system")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        );
+                        let plain = CategoryMetaPlain {
+                            name: val
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(cid)
+                                .to_string(),
+                            subtitle: val
+                                .get("subtitle")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            color_hex: val
+                                .get("color_hex")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("#4154B3")
+                                .to_string(),
+                            role: val
+                                .get("role")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("neutral")
+                                .to_string(),
+                            sort_order: val
+                                .get("sort_order")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32,
+                            is_system,
+                        };
+                        let enc_meta = keyring.encrypt_json_b64(
+                            &format!("v1:category:{cid}:{updated_at}"),
+                            &plain,
+                        )?;
+                        categories.push(RemoteCategoryDelta {
+                            category_id: cid.to_string(),
+                            enc_meta,
+                            is_deleted,
+                            updated_at,
+                            meta_seq: 0,
+                        });
+                    }
+                    "app_name" => {
+                        let edit: AppCustomNamePlain = serde_json::from_value(val)
+                            .map_err(|e| format!("parse name edit: {e}"))?;
+                        let os = if edit.app_key.starts_with("android:") {
+                            "android"
+                        } else {
+                            "windows"
+                        };
+                        let app_tag = keyring.app_tag_hex(os, &edit.app_key);
+                        let enc = keyring.encrypt_json_b64(
+                            &format!("v1:app_meta:{app_tag}:{}", r.updated_at),
+                            &edit,
+                        )?;
+                        apps_meta.push(RemoteAppMetaDelta {
+                            app_tag,
+                            enc_name_meta: Some(enc),
+                            name_updated_at: Some(r.updated_at),
+                            updated_at: r.updated_at,
+                            ..Default::default()
+                        });
+                    }
+                    "app_meta" => {
+                        if let Some(ak) = val.get("app_key").and_then(|v| v.as_str()) {
+                            let os = val
+                                .get("os")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("windows");
+                            let updated_at = val
+                                .get("updated_at")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(r.updated_at);
+                            let cat = val
+                                .get("category")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u8;
+                            let cat_id = val
+                                .get("category_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    Category::from_u8(cat).default_category_id().to_string()
+                                });
+                            let app_tag = keyring.app_tag_hex(os, ak);
+                            let btag =
+                                detect_browser_family(ak).map(|bf| keyring.browser_tag_hex(bf));
+                            let plain = AppUserMetaPlain {
+                                os: os.to_string(),
+                                app_key: ak.to_string(),
+                                category: cat,
+                                category_id: cat_id,
+                                brand_color: val
+                                    .get("brand_color")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                            };
+                            let enc_user_meta = keyring.encrypt_json_b64(
+                                &format!("v1:app_meta:{app_tag}:{updated_at}"),
+                                &plain,
+                            )?;
+                            apps_meta.push(RemoteAppMetaDelta {
+                                app_tag,
+                                enc_user_meta: Some(enc_user_meta),
+                                category_source: 1,
+                                browser_tag: btag,
+                                updated_at,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    "domain_meta" => {
+                        if let Some(dom) = val.get("domain").and_then(|v| v.as_str()) {
+                            let updated_at = val
+                                .get("updated_at")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(r.updated_at);
+                            let cat = val
+                                .get("category")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u8;
+                            let cat_id = val
+                                .get("category_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    Category::from_u8(cat).default_category_id().to_string()
+                                });
+                            let domain_tag = keyring.domain_tag_hex(dom);
+                            let plain = DomainUserMetaPlain {
+                                domain: dom.to_ascii_lowercase(),
+                                display_name: val
+                                    .get("display_name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                category: cat,
+                                category_id: cat_id,
+                                brand_color: val
+                                    .get("brand_color")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                            };
+                            let enc_user_meta = keyring.encrypt_json_b64(
+                                &format!("v1:domain_meta:{domain_tag}:{updated_at}"),
+                                &plain,
+                            )?;
+                            domains_meta.push(RemoteDomainMetaDelta {
+                                domain_tag,
+                                enc_user_meta,
+                                category_source: 1,
+                                updated_at,
+                                meta_seq: 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            mutation_keys.push(r.mutation_key);
+        }
+
+        let body_json = serde_json::to_string(&serde_json::json!({
+            "categories": categories,
+            "apps_meta": apps_meta,
+            "domains_meta": domains_meta,
+        }))
+        .map_err(|e| format!("serialize meta push: {e}"))?;
+
+        Ok(Some(PreparedMetaPush {
+            mutation_keys,
+            body_json,
+        }))
+    }
+
+    pub fn apply_meta_push_ack(
+        store: &LocalStore,
+        mutation_keys: &[String],
+        response_json: &str,
+    ) -> Result<i64, String> {
+        #[derive(Deserialize)]
+        struct Ack {
+            ok: bool,
+            #[serde(default)]
+            latest_meta_seq: i64,
+        }
+        let ack: Ack =
+            serde_json::from_str(response_json).map_err(|e| format!("parse meta ack: {e}"))?;
+        if !ack.ok {
+            return Err("meta push rejected".to_string());
+        }
+        store
+            .clear_pending_mutations(mutation_keys)
+            .map_err(|e| format!("clear_pending_mutations: {e}"))?;
+        Ok(ack.latest_meta_seq)
+    }
+
+    pub fn build_pull_url(
+        store: &LocalStore,
+        base_url: &str,
+        exclude_source_id: Option<&str>,
+    ) -> Result<String, String> {
+        let since_batch = store
+            .get_kv("last_pull_batch_seq")
+            .map_err(|e| e.to_string())?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let since_meta = store
+            .get_kv("last_pull_meta_seq")
+            .map_err(|e| e.to_string())?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        let mut url = format!(
+            "{}/v1/sync/pull?since_batch_seq={since_batch}&since_meta_seq={since_meta}",
+            base_url.trim_end_matches('/')
+        );
+        if let Some(ex) = exclude_source_id.filter(|s| !s.is_empty()) {
+            url.push_str("&exclude_source_id=");
+            url.push_str(ex);
+        }
+        let local_browsers = store.list_local_browser_sources().unwrap_or_default();
+        if !local_browsers.is_empty() {
+            let mut all_local: Vec<&str> = Vec::with_capacity(1 + local_browsers.len());
+            if let Some(ex) = exclude_source_id.filter(|s| !s.is_empty()) {
+                all_local.push(ex);
+            }
+            for b in &local_browsers {
+                if !b.source_id.is_empty() && !all_local.contains(&b.source_id.as_str()) {
+                    all_local.push(&b.source_id);
+                }
+            }
+            if !all_local.is_empty() {
+                url.push_str("&exclude_source_ids=");
+                url.push_str(&all_local.join(","));
+            }
+        }
+        Ok(url)
+    }
+
+    pub fn apply_pull_delta(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        delta_json: &str,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        Ok(Self::apply_pull_delta_detailed(store, keyring, delta_json, now_ms)?.records_applied)
+    }
+
+    pub fn apply_pull_delta_detailed(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        delta_json: &str,
+        now_ms: i64,
+    ) -> Result<AppliedPullSummary, String> {
+        let raw_delta: SyncPullDelta =
+            serde_json::from_str(delta_json).map_err(|e| format!("parse pull delta: {e}"))?;
+
+        let mut records = Vec::with_capacity(raw_delta.records.len());
+        for item in &raw_delta.records {
+            let (os, bf, rec) = Self::decrypt_ingest_record(keyring, &item.os, &item.record)?;
+            records.push(DecryptedRemoteRecord {
+                source_id: item.source_id.clone(),
+                os,
+                browser_family: bf,
+                record: rec,
+            });
+        }
+
+        let mut categories = Vec::with_capacity(raw_delta.categories.len());
+        for cat in &raw_delta.categories {
+            let plain: CategoryMetaPlain = keyring.decrypt_json_b64(
+                &format!("v1:category:{}:{}", cat.category_id, cat.updated_at),
+                &cat.enc_meta,
+            )?;
+            categories.push(DecryptedCategoryDelta {
+                category_id: cat.category_id.clone(),
+                plain,
+                is_deleted: cat.is_deleted,
+                updated_at: cat.updated_at,
+            });
+        }
+
+        let mut apps_meta = Vec::new();
+        for app in &raw_delta.apps_meta {
+            // The three encrypted fields have independent lifetimes. Category
+            // metadata must not mask a good name from the collector.
+            let settings = app
+                .enc_user_meta
+                .as_ref()
+                .map(|blob| {
+                    keyring.decrypt_json_b64::<AppUserMetaPlain>(
+                        &format!("v1:app_meta:{}:{}", app.app_tag, app.updated_at),
+                        blob,
+                    )
+                })
+                .transpose()?;
+            let ingested = app
+                .enc_ingest_meta
+                .as_ref()
+                .map(|blob| {
+                    keyring.decrypt_json_b64::<AppIngestMetaPlain>(
+                        &format!("v1:app_ingest:{}", app.app_tag),
+                        blob,
+                    )
+                })
+                .transpose()?;
+            let at = app.name_updated_at.unwrap_or(app.updated_at);
+            let edit = app
+                .enc_name_meta
+                .as_ref()
+                .map(|blob| {
+                    keyring.decrypt_json_b64::<AppCustomNamePlain>(
+                        &format!("v1:app_meta:{}:{at}", app.app_tag),
+                        blob,
+                    )
+                })
+                .transpose()?;
+            let Some(key) = settings
+                .as_ref()
+                .map(|v| &v.app_key)
+                .or_else(|| ingested.as_ref().map(|v| &v.app_key))
+                .or_else(|| edit.as_ref().map(|v| &v.app_key))
+            else {
+                continue;
+            };
+            let os = if key.starts_with("android:") {
+                "android"
+            } else {
+                "windows"
+            };
+            let name_edit = edit.as_ref().and_then(|v| {
+                if v.reset {
+                    Some((at, None))
+                } else {
+                    v.display_name
+                        .as_deref()
+                        .and_then(|s| valid_name(key, s))
+                        .map(|s| (at, Some(s.to_owned())))
+                }
+            });
+            let observed = ingested
+                .as_ref()
+                .map(|v| v.name.as_str())
+                .and_then(|s| observed_name(key, s));
+            apps_meta.push(DecryptedAppMetaDelta {
+                os: os.to_owned(),
+                app_key: key.clone(),
+                observed_name: observed.map(str::to_owned),
+                name_edit,
+                settings,
+                category_source: app.category_source,
+                updated_at: app.updated_at,
+            });
+        }
+
+        let mut domains_meta = Vec::with_capacity(raw_delta.domains_meta.len());
+        for dom in &raw_delta.domains_meta {
+            let plain: DomainUserMetaPlain = keyring.decrypt_json_b64(
+                &format!("v1:domain_meta:{}:{}", dom.domain_tag, dom.updated_at),
+                &dom.enc_user_meta,
+            )?;
+            domains_meta.push(DecryptedDomainMetaDelta {
+                domain: plain.domain,
+                display_name: plain.display_name,
+                category: plain.category,
+                category_id: plain.category_id,
+                category_source: dom.category_source,
+                brand_color: plain.brand_color,
+                updated_at: dom.updated_at,
+            });
+        }
+
+        let dec_delta = DecryptedPullDelta {
+            latest_batch_seq: raw_delta.latest_batch_seq,
+            has_more_batches: raw_delta.has_more_batches,
+            latest_meta_seq: raw_delta.latest_meta_seq,
+            records,
+            apps_meta,
+            domains_meta,
+            categories,
+            health_alerts: raw_delta.health_alerts,
+        };
+
+        let count = store
+            .apply_decrypted_remote_delta(&dec_delta, now_ms)
+            .map_err(|e| format!("apply_decrypted_remote_delta: {e}"))?;
+
+        Ok(AppliedPullSummary {
+            records_applied: count,
+            has_more_batches: dec_delta.has_more_batches,
+            latest_batch_seq: dec_delta.latest_batch_seq,
+            latest_meta_seq: dec_delta.latest_meta_seq,
+        })
+    }
+
+    // ---------- Zero-Knowledge Encrypted Cloud History Search & Export Helpers ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_cloud_history_search_url(
+        keyring: &E2eeKeyring,
+        base_url: &str,
+        from_ms: i64,
+        to_ms: i64,
+        kind: &str, // "all" | "web" | "app"
+        query: Option<&str>,
+        domain: Option<&str>,
+        origin_kind: Option<u8>,
+        limit: usize,
+    ) -> String {
+        let fetch_limit = (limit.clamp(1, 250) * 3).min(500);
+        let clean_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "web" => "web",
+            "app" => "app",
+            _ => "all",
+        };
+        let mut url = format!(
+            "{}/v1/history/search?from={from_ms}&to={to_ms}&kind={clean_kind}&limit={fetch_limit}",
+            base_url.trim_end_matches('/')
+        );
+        if let Some(ok) = origin_kind {
+            url.push_str(&format!("&origin_kind={ok}"));
+        }
+        if let Some(d) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&domain_tag=");
+            url.push_str(&keyring.domain_tag_hex(d));
+        }
+        let (q_bf, q_pbits) = keyring.compute_query_bloom(query, domain);
+        if q_bf.iter().any(|&w| w != 0) {
+            let bf_csv = q_bf
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            url.push_str("&bf=");
+            url.push_str(&bf_csv);
+        }
+        if !q_pbits.is_empty() {
+            let pbits_csv = q_pbits
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            url.push_str("&pbits=");
+            url.push_str(&pbits_csv);
+        }
+        url
+    }
+
+    pub fn decrypt_cloud_history_response(
+        keyring: &E2eeKeyring,
+        resp_json: &str,
+        query: Option<&str>,
+        domain: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<WebVisitRecord>, Vec<CoalescedAppTitleSession>, usize), String> {
+        #[derive(Deserialize)]
+        struct RawEncryptedVisitItem {
+            record_id: String,
+            source_id: String,
+            url_tag: String,
+            enc_url: String,
+            #[serde(default)]
+            enc_title: Option<String>,
+            visited_at: i64,
+            origin_kind: u8,
+        }
+        #[derive(Deserialize)]
+        struct RawEncryptedAppTitleItem {
+            record_id: String,
+            source_id: String,
+            #[serde(default)]
+            os: String,
+            app_tag: String,
+            #[serde(default)]
+            enc_app_meta: Option<String>,
+            title_tag: String,
+            enc_window_title: String,
+            start_at: i64,
+            end_at: i64,
+            #[serde(default)]
+            active_ms: i64,
+        }
+        #[derive(Deserialize)]
+        struct RawUnifiedSearchResp {
+            #[serde(default)]
+            web_items: Vec<RawEncryptedVisitItem>,
+            #[serde(default)]
+            app_items: Vec<RawEncryptedAppTitleItem>,
+            #[serde(default)]
+            r2_partitions_scanned: usize,
+        }
+
+        let parsed: RawUnifiedSearchResp =
+            serde_json::from_str(resp_json).map_err(|e| format!("parse cloud history: {e}"))?;
+        let q_lower = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let d_lower = domain
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut web_out = Vec::with_capacity(parsed.web_items.len().min(limit));
+        for it in parsed.web_items {
+            let Ok(url) =
+                keyring.decrypt_str_b64(&format!("v1:page_url:{}", it.url_tag), &it.enc_url)
+            else {
+                continue;
+            };
+            let dom = extract_domain_from_url(&url);
+            let title = match it.enc_title.as_deref() {
+                Some(ct) => keyring
+                    .decrypt_str_b64(&format!("v1:page_title:{}", it.url_tag), ct)
+                    .ok(),
+                None => None,
+            };
+
+            if let Some(ref d) = d_lower {
+                if dom != *d && !dom.ends_with(&format!(".{d}")) {
+                    continue;
+                }
+            }
+            if let Some(ref q) = q_lower {
+                let hay_dom = dom.to_lowercase();
+                let hay_title = title.as_deref().unwrap_or("").to_lowercase();
+                if !url_text_matches_query(&url, q)
+                    && !hay_dom.contains(q)
+                    && !hay_title.contains(q)
+                {
+                    continue;
+                }
+            }
+
+            web_out.push(WebVisitRecord {
+                record_id: it.record_id,
+                source_id: it.source_id,
+                url,
+                domain: dom,
+                title,
+                visited_at: it.visited_at,
+                origin_kind: it.origin_kind,
+                origin_visit_id: None,
+            });
+            if web_out.len() >= limit {
+                break;
+            }
+        }
+
+        let mut app_out = Vec::with_capacity(parsed.app_items.len());
+        for it in parsed.app_items {
+            let Ok(window_title) = keyring.decrypt_str_b64(
+                &format!("v1:app_title:{}", it.title_tag),
+                &it.enc_window_title,
+            ) else {
+                continue;
+            };
+            let meta = it.enc_app_meta.as_deref().and_then(|ct| {
+                keyring
+                    .decrypt_json_b64::<AppIngestMetaPlain>(
+                        &format!("v1:app_ingest:{}", it.app_tag),
+                        ct,
+                    )
+                    .ok()
+            });
+            let (eff_os, app_key, obs_name, browser_family) = match meta {
+                Some(m) => {
+                    let obs = observed_name(&m.app_key, &m.name).map(str::to_owned);
+                    (
+                        if m.os.is_empty() { it.os.clone() } else { m.os },
+                        m.app_key,
+                        obs,
+                        m.browser_family,
+                    )
+                }
+                None => (
+                    if it.os.is_empty() {
+                        "windows".to_string()
+                    } else {
+                        it.os.clone()
+                    },
+                    format!("app_tag:{}", it.app_tag),
+                    None,
+                    None,
+                ),
+            };
+            // Note: final query substring post-filtering on `app_out` happens inside
+            // `enrich_history_search_items` AFTER resolving custom/preset app names!
+            let dur = (it.end_at - it.start_at).max(0);
+            app_out.push(CoalescedAppTitleSession {
+                record_id: it.record_id,
+                source_id: it.source_id,
+                os: eff_os,
+                app_key,
+                observed_app_name: obs_name,
+                browser_family,
+                window_title,
+                start_at: it.start_at,
+                end_at: it.end_at,
+                active_ms: if it.active_ms > 0 { it.active_ms } else { dur },
+            });
+        }
+
+        Ok((web_out, app_out, parsed.r2_partitions_scanned))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_and_enrich_cloud_history(
+        store: &LocalStore,
+        keyring: Option<&E2eeKeyring>,
+        resp_json: Option<&str>,
+        from_ms: i64,
+        to_ms: i64,
+        kind: &str,
+        query: Option<&str>,
+        domain: Option<&str>,
+        origin_kind: Option<u8>,
+        tz: chrono_tz::Tz,
+        day_cutoff_hour: u8,
+        limit: usize,
+    ) -> Result<UnifiedHistorySearchResponse, String> {
+        let Some((ring, json)) = keyring.zip(resp_json.filter(|s| !s.trim().is_empty())) else {
+            let items = search_unified_history(
+                store,
+                from_ms,
+                to_ms,
+                query,
+                domain,
+                kind,
+                origin_kind,
+                tz,
+                day_cutoff_hour,
+                limit,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(UnifiedHistorySearchResponse {
+                items,
+                r2_partitions_scanned: 0,
+            });
+        };
+
+        let (cloud_web, cloud_apps, r2_partitions_scanned) =
+            Self::decrypt_cloud_history_response(ring, json, query, domain, limit)?;
+
+        let kind_norm = kind.trim().to_ascii_lowercase();
+        let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
+        let include_web = kind_norm != "app";
+        let include_app =
+            kind_norm != "web" && !has_domain && (origin_kind.is_none() || origin_kind == Some(0));
+
+        let mut web_seen = HashSet::new();
+        let mut merged_web = Vec::new();
+        if include_web {
+            for w in cloud_web {
+                if web_seen.insert(w.record_id.clone()) {
+                    merged_web.push(w);
+                }
+            }
+            let local_web = store
+                .query_web_visits(from_ms, to_ms, query, domain, origin_kind, limit)
+                .map_err(|e| e.to_string())?;
+            for w in local_web {
+                if web_seen.insert(w.record_id.clone()) {
+                    merged_web.push(w);
+                }
+            }
+        }
+
+        let mut app_seen = HashSet::new();
+        let mut merged_apps = Vec::new();
+        if include_app {
+            for a in cloud_apps {
+                if app_seen.insert(a.record_id.clone()) {
+                    merged_apps.push(a);
+                }
+            }
+            let raw_scan_cap = (limit * 12).clamp(300, 4000);
+            let local_apps = store
+                .query_titled_app_sessions(from_ms, to_ms, raw_scan_cap)
+                .map_err(|e| e.to_string())?;
+            for r in local_apps {
+                let Some(wt) = r
+                    .window_title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if app_seen.insert(r.record_id.clone()) {
+                    let dur = (r.end_at - r.start_at).max(0);
+                    merged_apps.push(CoalescedAppTitleSession {
+                        record_id: r.record_id,
+                        source_id: r.source_id,
+                        os: r.os,
+                        app_key: r.app_key,
+                        observed_app_name: r.app_name,
+                        browser_family: r.browser_family,
+                        window_title: wt,
+                        start_at: r.start_at,
+                        end_at: r.end_at,
+                        active_ms: dur,
+                    });
+                }
+            }
+        }
+
+        let items = enrich_history_search_items(
+            store,
+            merged_web,
+            merged_apps,
+            query,
+            from_ms,
+            to_ms,
+            tz,
+            day_cutoff_hour,
+            limit,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(UnifiedHistorySearchResponse {
+            items,
+            r2_partitions_scanned,
+        })
+    }
+
+    /// Decrypt encrypted NDJSON lines returned by `POST /v1/export` back into plaintext NDJSON.
+    pub fn decrypt_cloud_export_ndjson(
+        keyring: &E2eeKeyring,
+        encrypted_ndjson: &str,
+    ) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct ExportLine {
+            source_id: String,
+            #[serde(default)]
+            os: String,
+            #[serde(flatten)]
+            record: EncryptedIngestRecord,
+        }
+
+        let mut out_lines = Vec::new();
+        for line in encrypted_ndjson.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: ExportLine =
+                serde_json::from_str(trimmed).map_err(|e| format!("parse export line: {e}"))?;
+            let (os, bf, rec) = Self::decrypt_ingest_record(keyring, &parsed.os, &parsed.record)?;
+            let plain_json = match rec {
+                IngestRecord::AppSession {
+                    record_id,
+                    app_key,
+                    app_name,
+                    browser_family,
+                    window_title,
+                    start_at,
+                    end_at,
+                    quality,
+                    is_continued,
+                } => serde_json::json!({
+                    "kind": "app_session",
+                    "record_id": record_id,
+                    "source_id": parsed.source_id,
+                    "os": os,
+                    "app_key": app_key,
+                    "app_name": app_name,
+                    "browser_family": browser_family.or(bf),
+                    "window_title": window_title,
+                    "start_at": start_at,
+                    "end_at": end_at,
+                    "quality": quality,
+                    "is_continued": is_continued,
+                }),
+                IngestRecord::WebSession {
+                    record_id,
+                    browser_family,
+                    url,
+                    domain,
+                    title,
+                    start_at,
+                    end_at,
+                    quality,
+                    is_continued,
+                } => serde_json::json!({
+                    "kind": "web_session",
+                    "record_id": record_id,
+                    "source_id": parsed.source_id,
+                    "os": os,
+                    "browser_family": browser_family.or(bf),
+                    "url": url,
+                    "domain": domain,
+                    "title": title,
+                    "start_at": start_at,
+                    "end_at": end_at,
+                    "quality": quality,
+                    "is_continued": is_continued,
+                }),
+                IngestRecord::WebVisit {
+                    record_id,
+                    url,
+                    domain,
+                    title,
+                    visited_at,
+                    origin_kind,
+                    origin_visit_id,
+                } => serde_json::json!({
+                    "kind": "web_visit",
+                    "record_id": record_id,
+                    "source_id": parsed.source_id,
+                    "os": os,
+                    "url": url,
+                    "domain": domain,
+                    "title": title,
+                    "visited_at": visited_at,
+                    "origin_kind": origin_kind,
+                    "origin_visit_id": origin_visit_id,
+                }),
+                IngestRecord::DeviceState {
+                    record_id,
+                    state_kind,
+                    state,
+                    start_at,
+                    end_at,
+                    quality,
+                    is_continued,
+                } => serde_json::json!({
+                    "kind": "device_state",
+                    "record_id": record_id,
+                    "source_id": parsed.source_id,
+                    "os": os,
+                    "state_kind": state_kind,
+                    "state": state,
+                    "start_at": start_at,
+                    "end_at": end_at,
+                    "quality": quality,
+                    "is_continued": is_continued,
+                }),
+                IngestRecord::CollectionGap {
+                    record_id,
+                    stream_kind,
+                    reason,
+                    start_at,
+                    end_at,
+                    quality,
+                    is_continued,
+                } => serde_json::json!({
+                    "kind": "collection_gap",
+                    "record_id": record_id,
+                    "source_id": parsed.source_id,
+                    "os": os,
+                    "stream_kind": stream_kind,
+                    "reason": reason,
+                    "start_at": start_at,
+                    "end_at": end_at,
+                    "quality": quality,
+                    "is_continued": is_continued,
+                }),
+            };
+            out_lines.push(plain_json.to_string());
+        }
+        Ok(out_lines.join("\n"))
+    }
+}
