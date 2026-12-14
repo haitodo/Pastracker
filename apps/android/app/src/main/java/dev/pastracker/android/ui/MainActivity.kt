@@ -487,6 +487,7 @@ private fun AndroidSettingsScreen(
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE) }
     val dbPath = remember { PastrackerApplication.dbPath(context) }
+    val sourceId = remember { PastrackerApplication.sourceId(context) }
     var endpoint by remember { mutableStateOf(prefs.getString("ingest_endpoint", "") ?: "") }
     var ingestToken by remember { mutableStateOf("") }
     var appSyncToken by remember { mutableStateOf("") }
@@ -553,6 +554,37 @@ private fun AndroidSettingsScreen(
                     fontSize = 11.sp,
                     color = colors.textSecondary,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "この端末の Source ID",
+                            fontFamily = SansFont,
+                            fontSize = 11.sp,
+                            color = colors.textMuted,
+                        )
+                        Text(
+                            sourceId,
+                            fontFamily = MonoFont,
+                            fontSize = 11.sp,
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    CompactAction(
+                        label = "コピー",
+                        description = "この端末の Source ID をクリップボードにコピー",
+                        outlined = true,
+                    ) {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        cm?.setPrimaryClip(ClipData.newPlainText("Pastracker Source ID", sourceId))
+                        feedbackMsg = "この端末の Source ID をクリップボードにコピーしました。"
+                    }
+                }
                 OutlinedTextField(
                     value = endpoint,
                     onValueChange = { endpoint = it },
