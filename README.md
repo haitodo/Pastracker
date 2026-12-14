@@ -43,13 +43,17 @@ Windows 版との連携に使う拡張機能 ID は `apps/browser-extension/dist
 
 初回は Rust と Tauri v2 のビルド環境を用意し、リポジトリ直下で `pnpm install --frozen-lockfile` を実行します。
 
-次のコマンドで UI をビルドし、成功したら Windows アプリ本体とブラウザ連携用ホストのリリース版を作成します。
+次のコマンドで UI、Windows アプリ本体、ブラウザ連携用ホストをビルドし、日本語の NSIS インストーラーを作成します。
 
 ```powershell
 pnpm build:windows
 ```
 
-実行ファイルは `target/release/pastracker-windows-tauri.exe` と `target/release/pastracker-nmhost.exe` です。
+完了時にインストーラーの絶対パスが表示されます。配布するファイルは `Pastracker_<バージョン>_<アーキテクチャ>-setup.exe` の 1 本です。
+
+出力先は Cargo のターゲットディレクトリ内の `release\bundle\nsis` です。`CARGO_TARGET_DIR` や Cargo の `build.target-dir` を設定している場合はその設定を使い、未設定の場合はリポジトリ直下の `target\release\bundle\nsis` に出力します。
+
+インストール先の既定値は `%LOCALAPPDATA%\Programs\Pastracker` です。ログオン時の自動起動とブラウザ連携はアプリの設定画面から登録します。以前の実行ファイルで登録していた場合は、インストールしたアプリから再登録してください。アンインストール後も利用履歴は `%LOCALAPPDATA%\Pastracker` に残ります。
 
 ### API のローカル開発
 

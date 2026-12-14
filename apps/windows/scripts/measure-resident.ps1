@@ -2,12 +2,22 @@
 # -TestWindow briefly displays the dashboard twice. Only this test's processes are measured.
 [CmdletBinding()]
 param(
-    [string]$Exe = "$PSScriptRoot\..\..\..\target\release\pastracker-windows-tauri.exe",
+    [string]$Exe,
     [ValidateRange(1, 3600)][int]$Seconds = 30,
     [switch]$TestWindow
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Exe) {
+    Push-Location -LiteralPath "$PSScriptRoot\..\..\.."
+    try {
+        $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve the Cargo target directory.' }
+        $Exe = Join-Path $metadata.target_directory 'release\pastracker-windows-tauri.exe'
+    } finally {
+        Pop-Location
+    }
+}
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("pastracker-measure-" + [guid]::NewGuid().ToString("N"))
 $db = Join-Path $root 'Pastracker\pastracker.db'
