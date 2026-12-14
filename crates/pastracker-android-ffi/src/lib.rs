@@ -1,8 +1,8 @@
 //! Thin zero-GC JNI + Direct ByteBuffer bridge exposing pastracker-core to Android OS 17 (API 37).
 //! Compiled as libpastracker_ffi.so (arm64-v8a) with 16KB ELF PT_LOAD page alignment.
 
-use chrono::NaiveDate;
-use jni::objects::{JByteBuffer, JClass, JString};
+use chrono::{NaiveDate, Utc};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 
@@ -11,10 +11,16 @@ use pastracker_core::analytics::{
     logical_date_for_utc, parse_tz, search_unified_history,
 };
 use pastracker_core::android_events::AndroidUsageStateMachine;
+use pastracker_core::cf_analytics::{
+    build_graphql_usage_request_body, load_cached_cloud_storage, load_cached_usage_report,
+    load_monitor_config, parse_graphql_usage_response, save_cached_usage_report,
+    save_monitor_config, should_refresh_usage_cache, CF_USAGE_UI_CACHE_TTL_MS,
+};
 use pastracker_core::id::deterministic_record_id;
 use pastracker_core::models::{
     CoverageUpdate, DeviceScope, IngestRecord, UnifiedHistorySearchResponse,
 };
+use pastracker_core::psta::verify_psta_sha256;
 use pastracker_core::sync::{normalize_cloud_base_url, SansIoSync};
 use pastracker_core::timeline_blocks::{compute_timeline_day_view, compute_week_timeline_view};
 use pastracker_core::{E2eeKeyring, LocalStore};
@@ -471,7 +477,8 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     let Some(norm_base) = normalize_cloud_base_url(&base) else {
         return to_jstring(&mut env, "");
     };
-    let url = SansIoSync::build_cloud_history_search_url(
+    let skip_r2 = q.trim().is_empty();
+    let url = SansIoSync::build_cloud_history_search_url_v2(
         &keyring,
         &norm_base,
         from_ms,
@@ -481,6 +488,8 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         None,
         None,
         limit.clamp(1, 250) as usize,
+        true,
+        skip_r2,
     );
     to_jstring(&mut env, &url)
 }
@@ -761,7 +770,9 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     let Ok(store) = LocalStore::open(&path) else {
         return to_jstring(&mut env, "");
     };
-    let out = SansIoSync::build_pull_url(&store, &base, excl.as_deref()).unwrap_or_default();
+    let now_ms = Utc::now().timestamp_millis();
+    let out = SansIoSync::build_pull_url_with_opts(&store, &base, excl.as_deref(), now_ms, true)
+        .unwrap_or_default();
     to_jstring(&mut env, &out)
 }
 
@@ -852,3 +863,237 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetSy
     .to_string();
     to_jstring(&mut env, &out)
 }
+
+// ---------- Cold PSTA v1 Local LRU Cache & Streaming Search JNI ----------
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeHasCachedPstaBlob(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    manifest_id: JString,
+    sha256_hex: JString,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let mid = read_jstr(&mut env, &manifest_id);
+    let sha = read_jstr(&mut env, &sha256_hex);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    match store.get_cached_psta_blob(&mid, &sha, now_ms) {
+        Ok(Some(_)) => 1,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePutCachedPstaBlob(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    manifest_id: JString,
+    sha256_hex: JString,
+    blob_bytes: JByteArray,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let mid = read_jstr(&mut env, &manifest_id);
+    let sha = read_jstr(&mut env, &sha256_hex);
+    let Ok(bytes) = env.convert_byte_array(&blob_bytes) else {
+        return 0;
+    };
+    if verify_psta_sha256(&bytes, &sha).is_err() {
+        return 0;
+    }
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    if store
+        .put_cached_psta_blob(&mid, &sha, &bytes, now_ms)
+        .is_ok()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeMergeCloudHistoryWithCachedPstaJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+    resp_json: JString,
+    from_ms: jlong,
+    to_ms: jlong,
+    kind: JString,
+    query: JString,
+    day_cutoff_hour: jint,
+    limit: jint,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let resp = read_jstr(&mut env, &resp_json);
+    let k = read_jstr(&mut env, &kind);
+    let q = read_jstr(&mut env, &query);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{\"items\":[],\"r2_partitions_scanned\":0}");
+    };
+    let keyring = E2eeKeyring::from_secret(&mk).ok();
+    let manifests = SansIoSync::extract_matched_manifests_from_search_response(&resp);
+    let mut cold_blobs = Vec::with_capacity(manifests.len());
+    for m in &manifests {
+        if let Ok(Some(blob)) = store.get_cached_psta_blob(&m.manifest_id, &m.sha256_hex, now_ms) {
+            cold_blobs.push(blob);
+        }
+    }
+    let out = SansIoSync::merge_and_enrich_cloud_history_with_psta(
+        &store,
+        keyring.as_ref(),
+        Some(&resp),
+        &cold_blobs,
+        from_ms,
+        to_ms,
+        &k,
+        Some(&q),
+        None,
+        None,
+        tz,
+        cutoff,
+        limit.clamp(1, 250) as usize,
+    )
+    .ok()
+    .and_then(|r| serde_json::to_string(&r).ok())
+    .unwrap_or_else(|| "{\"items\":[],\"r2_partitions_scanned\":0}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+// ---------- Cloudflare Official GraphQL Free Tier Usage Monitor JNI ----------
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetCfMonitorConfigJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    has_api_token: jboolean,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{}");
+    };
+    let cfg = load_monitor_config(&store, has_api_token != 0);
+    let out = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSaveCfMonitorConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    account_id: JString,
+    d1_db_id: JString,
+    r2_bucket_name: JString,
+    worker_script_name: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let acct = read_jstr(&mut env, &account_id);
+    let d1_id = read_opt_jstr(&mut env, &d1_db_id);
+    let r2_b = read_opt_jstr(&mut env, &r2_bucket_name);
+    let w_s = read_opt_jstr(&mut env, &worker_script_name);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "DB open error");
+    };
+    match save_monitor_config(
+        &store,
+        &acct,
+        d1_id.as_deref(),
+        r2_b.as_deref(),
+        w_s.as_deref(),
+        false,
+    ) {
+        Ok(()) => to_jstring(&mut env, ""),
+        Err(err) => to_jstring(&mut env, &err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeShouldRefreshCfUsage(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    if should_refresh_usage_cache(&store, now_ms, CF_USAGE_UI_CACHE_TTL_MS) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildCfGraphqlRequestJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    account_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let acct = read_jstr(&mut env, &account_id);
+    let out = build_graphql_usage_request_body(&acct, now_ms).unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplyCfGraphqlResponseJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    resp_json: JString,
+    has_api_token: jboolean,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let resp = read_jstr(&mut env, &resp_json);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let cfg = load_monitor_config(&store, has_api_token != 0);
+    let cloud_storage = load_cached_cloud_storage(&store);
+    match parse_graphql_usage_response(&resp, &cfg, now_ms, None, cloud_storage) {
+        Ok(report) => {
+            save_cached_usage_report(&store, &report, now_ms);
+            let json = serde_json::to_string(&report).unwrap_or_default();
+            to_jstring(&mut env, &json)
+        }
+        Err(_) => to_jstring(&mut env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetCachedCfUsageReportJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    has_api_token: jboolean,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{}");
+    };
+    let cfg = load_monitor_config(&store, has_api_token != 0);
+    let rep = load_cached_usage_report(&store, &cfg, now_ms);
+    let out = serde_json::to_string(&rep).unwrap_or_else(|_| "{}".to_string());
+    to_jstring(&mut env, &out)
+}
+

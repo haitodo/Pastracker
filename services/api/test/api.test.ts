@@ -3,9 +3,11 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { E2eeKeyring } from "@pastracker/privacy-engine";
 import { describe, expect, it } from "vitest";
+import { clearAuthCache } from "../src/auth";
 import { runHealthCheckCron } from "../src/cron";
 import worker from "../src/index";
-import { type Env, gzipDecompressToUtf8, hmacSha256Hex } from "../src/types";
+import { decodePstaV1 } from "../src/psta";
+import { type Env, encodeIdBlob, hmacSha256Hex } from "../src/types";
 
 const TEST_MASTER_KEY =
   "pst_e2ee_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -16,6 +18,8 @@ const TEST_MASTER_KEY =
  */
 function createSqliteD1(sqlInit: string): { db: D1Database; raw: DatabaseSync } {
   const raw = new DatabaseSync(":memory:");
+  // Match Cloudflare D1's mandatory PRAGMA foreign_keys = ON!
+  raw.exec("PRAGMA foreign_keys = ON;");
   raw.exec(sqlInit);
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
@@ -150,7 +154,10 @@ function createMemoryR2Bucket(): {
       return {
         key,
         size: copy.byteLength,
+        etag: `etag-${copy.byteLength}`,
+        httpEtag: `"etag-${copy.byteLength}"`,
         customMetadata: entry.customMetadata ?? {},
+        body: new Response(copy).body,
         async arrayBuffer() {
           return copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength);
         },
@@ -169,6 +176,7 @@ function createMemoryR2Bucket(): {
 }
 
 async function setupEnv(withR2 = true) {
+  clearAuthCache();
   const migrationSql = readFileSync(
     resolve(import.meta.dirname, "../migrations/0001_init.sql"),
     "utf8",
@@ -607,9 +615,14 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
 
     const wsRows = raw
       .prepare(
-        "SELECT start_at, end_at, quality, enc_title FROM web_sessions WHERE record_id = 'sess-upsert-1'",
+        "SELECT start_at, end_at, quality, enc_title FROM web_sessions WHERE record_id = ?",
       )
-      .all() as Array<{ start_at: number; end_at: number; quality: number; enc_title: unknown }>;
+      .all(encodeIdBlob("sess-upsert-1")) as Array<{
+      start_at: number;
+      end_at: number;
+      quality: number;
+      enc_title: unknown;
+    }>;
     expect(wsRows).toHaveLength(1);
     expect(wsRows[0]!.end_at).toBe(sessionStart + 960_000);
     expect(wsRows[0]!.quality).toBe(0);
@@ -772,13 +785,19 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(archSummary.archived_records).toBe(3);
     expect(r2Objects.size).toBe(2);
 
-    // Zero plaintext inside raw R2 `.ndjson.gz` objects!
-    for (const obj of r2Objects.values()) {
-      const decompressed = await gzipDecompressToUtf8(obj.bytes);
-      expect(decompressed).not.toContain("blog.cloudflare.com");
-      expect(decompressed).not.toContain("確定申告");
-      expect(decompressed).not.toContain("private-vault.example.jp");
-      expect(decompressed).not.toContain("zenn.dev");
+    // Zero plaintext inside raw R2 `PSTA v1` binary objects!
+    const lossyDec = new TextDecoder("utf-8", { fatal: false });
+    for (const [key, obj] of r2Objects.entries()) {
+      expect(key.startsWith("psta/v1/")).toBe(true);
+      expect(String.fromCharCode(obj.bytes[0]!, obj.bytes[1]!, obj.bytes[2]!, obj.bytes[3]!)).toBe(
+        "PSTA",
+      );
+      const rawText = lossyDec.decode(obj.bytes);
+      expect(rawText).not.toContain("blog.cloudflare.com");
+      expect(rawText).not.toContain("確定申告");
+      expect(rawText).not.toContain("private-vault.example.jp");
+      expect(rawText).not.toContain("zenn.dev");
+      expect(decodePstaV1(obj.bytes).length).toBeGreaterThan(0);
     }
 
     // Legacy /v1/visits endpoint MUST be removed (404)
@@ -1113,13 +1132,16 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(archRes.status).toBe(200);
     expect(r2Objects.size).toBe(2); // 2026-07 + 2026-08
 
-    // Verify v4 R2 object omits pbits_b64 and contains zero plaintext
+    // Verify PSTA v1 R2 object omits pbits and contains zero plaintext
     const dumpedD1 = dumpAllD1ContentAsString(raw);
     expect(dumpedD1).not.toContain("山田商事");
     expect(dumpedD1).not.toContain("確定申告");
+    const lossyDec = new TextDecoder("utf-8", { fatal: false });
     for (const obj of r2Objects.values()) {
-      const text = await gzipDecompressToUtf8(obj.bytes);
-      expect(text.startsWith('{"_v":4')).toBe(true);
+      expect(String.fromCharCode(obj.bytes[0]!, obj.bytes[1]!, obj.bytes[2]!, obj.bytes[3]!)).toBe(
+        "PSTA",
+      );
+      const text = lossyDec.decode(obj.bytes);
       expect(text).not.toContain("title_pbits_b64");
       expect(text).not.toContain("山田商事");
       expect(text).not.toContain("kubernetes");
@@ -1173,5 +1195,269 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     );
     expect(titles[0]).toContain("確定申告の手引き_山田.pdf");
     expect(titles[1]).toContain("山田商事_2026見積書");
+  });
+
+  it("supports /v2/ingest multi-source coalescing, zero-CPU PSTA v1 blob streaming, R2 $0 hard-cap guard, last_seen_day dictionary GC, and ZERO fact-table full scans under EXPLAIN QUERY PLAN", async () => {
+    const { env, raw, r2Objects, appToken, keyring } = await setupEnv(true);
+    const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const coldDay1 = Date.UTC(2026, 6, 5, 10, 0, 0); // 2026-07-05
+    const coldDay2 = Date.UTC(2026, 6, 6, 10, 0, 0); // 2026-07-06
+    const edgeTag = keyring.browserTagHex("edge");
+
+    const createWin = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          device_id: "dev-v2-pc",
+          device_name: "V2 PC",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-v2-win",
+          source_type: "windows_os",
+          name: "Win Agent",
+        }),
+      }),
+      env,
+    );
+    const { token_once: winToken } = (await createWin.json()) as { token_once: string };
+
+    // 1. Multi-source coalesced `POST /v2/ingest` (`windows_os` + delegated `browser_ext` in 1 call!)
+    const multiIngestRes = await worker.fetch(
+      new Request("https://app.example.com/v2/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          sync_mode: "normal",
+          batches: [
+            {
+              batch_id: "0193a000-0000-7000-8000-000000000101",
+              source_id: "src-v2-win",
+              records: [
+                keyring.encryptAppSessionRecord({
+                  record_id: "0193a000-0000-7000-8000-000000000201",
+                  os: "windows",
+                  app_key: "windows:exe:<pf>/code/code.exe",
+                  app_name: "VS Code",
+                  window_title: "psta.rs - Pastracker",
+                  start_at: coldDay1,
+                  end_at: coldDay1 + 60_000,
+                }),
+              ],
+              coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+            },
+            {
+              batch_id: "0193a000-0000-7000-8000-000000000102",
+              source_id: "src-v2-edge-ext",
+              source_type: "browser_ext",
+              source_name: "browser_ext",
+              browser_tag: edgeTag,
+              records: [
+                keyring.encryptWebVisitRecord({
+                  record_id: "0193a000-0000-7000-8000-000000000202",
+                  url: "https://developers.cloudflare.com/analytics/graphql-api/",
+                  domain: "developers.cloudflare.com",
+                  title: "Cloudflare GraphQL Analytics API",
+                  visited_at: coldDay1 + 5_000,
+                  origin_kind: 0,
+                }),
+                keyring.encryptWebVisitRecord({
+                  record_id: "0193a000-0000-7000-8000-000000000203",
+                  url: "https://developers.cloudflare.com/d1/platform/pricing/",
+                  domain: "developers.cloudflare.com",
+                  title: "Cloudflare D1 Free Tier Pricing",
+                  visited_at: coldDay2 + 5_000,
+                  origin_kind: 0,
+                }),
+              ],
+              coverage: [{ stream_kind: "web_visit", through_at: now, status: "ok" }],
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(multiIngestRes.status).toBe(200);
+    const multiAck = (await multiIngestRes.json()) as {
+      results: Array<{ status: string; accepted_count: number }>;
+    };
+    expect(multiAck.results).toHaveLength(2);
+    expect(multiAck.results[0]!.accepted_count).toBe(1);
+    expect(multiAck.results[1]!.accepted_count).toBe(2);
+
+    // Canonical UUID record_ids MUST be stored as compact 16-byte BLOBs in D1!
+    const blobLenRow = raw
+      .prepare("SELECT length(record_id) AS len FROM app_sessions LIMIT 1")
+      .get() as { len: number };
+    expect(blobLenRow.len).toBe(16);
+
+    // 2. Pull with `include_storage=1` & cold-start `min_ts` filter
+    const fastPullRes = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/sync/pull?since_batch_seq=0&min_ts=${now - 30 * 86_400_000}&include_storage=1`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    expect(fastPullRes.status).toBe(200);
+    const fastPull = (await fastPullRes.json()) as {
+      latest_batch_seq: number;
+      records: unknown[];
+      cloud_storage: { d1_hot_counts: { app_session: number; web_visit: number } };
+    };
+    // Fast-forwarded cursor past >30d batches while returning 0 old records and accurate ledger counts!
+    expect(fastPull.latest_batch_seq).toBe(2);
+    expect(fastPull.records).toHaveLength(0);
+    expect(fastPull.cloud_storage.d1_hot_counts.app_session).toBe(1);
+    expect(fastPull.cloud_storage.d1_hot_counts.web_visit).toBe(2);
+
+    // 3. Archive 1 day (`max_days: 1`), then test `stream_blobs=1` & `/v1/archive/blob/:manifest_id`
+    const archDay1Res = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/archive/run", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: now, hot_retention_days: 90, max_days: 1 }),
+      }),
+      env,
+    );
+    expect(archDay1Res.status).toBe(200);
+    expect(r2Objects.size).toBe(1); // 2026-07-05 archived
+
+    const qGql = keyring.computeQueryBloom("GraphQL");
+    const streamSearchRes = await worker.fetch(
+      new Request(
+        `https://app.example.com/v1/history/search?from=0&to=${now}&kind=all&stream_blobs=1&bf=${qGql.bf.join(",")}&pbits=${qGql.pbits.join(",")}`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ),
+      env,
+    );
+    const streamSearch = (await streamSearchRes.json()) as {
+      matched_manifests: Array<{ manifest_id: string; sha256_hex: string }>;
+    };
+    expect(streamSearch.matched_manifests).toHaveLength(1);
+    const manifestId = streamSearch.matched_manifests[0]!.manifest_id;
+
+    const rawBlobRes = await worker.fetch(
+      new Request(`https://app.example.com/v1/archive/blob/${encodeURIComponent(manifestId)}`, {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    expect(rawBlobRes.status).toBe(200);
+    expect(rawBlobRes.headers.get("x-psta-sha256")).toBe(
+      streamSearch.matched_manifests[0]!.sha256_hex,
+    );
+    const rawPstaBytes = new Uint8Array(await rawBlobRes.arrayBuffer());
+    expect(decodePstaV1(rawPstaBytes)).toHaveLength(2);
+
+    // `skip_r2=1` skips cold manifest scanning on empty-query tab switches
+    const skipR2Res = await worker.fetch(
+      new Request(`https://app.example.com/v1/history/search?from=0&to=${now}&stream_blobs=1&skip_r2=1`, {
+        headers: { authorization: `Bearer ${appToken}` },
+      }),
+      env,
+    );
+    const skipR2Json = (await skipR2Res.json()) as { matched_manifests: unknown[] };
+    expect(skipR2Json.matched_manifests).toHaveLength(0);
+
+    // 4. R2 $0.00 billing hard-cap guard stops further R2 PUTs when R2_FREE_HARD_CAP_BYTES is reached!
+    const cappedEnv: Env = { ...env, R2_FREE_HARD_CAP_BYTES: "10" };
+    const cappedArchRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/archive/run", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: now, hot_retention_days: 90 }),
+      }),
+      cappedEnv,
+    );
+    const cappedSummary = (await cappedArchRes.json()) as {
+      archived_partitions: number;
+      r2_cap_reached: boolean;
+    };
+    expect(cappedSummary.r2_cap_reached).toBe(true);
+    expect(cappedSummary.archived_partitions).toBe(0);
+    // Cold day 2 data stays safely intact in D1 instead of being deleted or incurring R2 charges!
+    const remainingVisits = raw.prepare("SELECT COUNT(*) AS c FROM web_visits").get() as {
+      c: number;
+    };
+    expect(remainingVisits.c).toBe(1);
+
+    // Lift cap and archive remaining cold day 2 + run bounded `last_seen_day` orphan dictionary GC!
+    const archDay2Res = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/archive/run", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: now, hot_retention_days: 90 }),
+      }),
+      env,
+    );
+    const archDay2 = (await archDay2Res.json()) as {
+      archived_partitions: number;
+      gc_deleted_pages: number;
+      gc_deleted_titles: number;
+    };
+    expect(archDay2.archived_partitions).toBe(1);
+    expect(archDay2.gc_deleted_pages).toBe(2);
+    expect(archDay2.gc_deleted_titles).toBe(1);
+
+    // 5. Strict SQLite EXPLAIN QUERY PLAN audit: ZERO full-table scans on any fact table!
+    const criticalQueries: Array<{ name: string; sql: string; params: unknown[] }> = [
+      {
+        name: "cron_oldest_cold_seek_app_sessions",
+        sql: "SELECT start_at FROM app_sessions WHERE source_no = ?1 AND start_at < ?2 ORDER BY start_at ASC LIMIT 1",
+        params: [1, now],
+      },
+      {
+        name: "pull_window_seek_web_sessions",
+        sql: "SELECT record_id, page_id, start_at, end_at FROM web_sessions WHERE source_no = ?1 AND start_at >= ?2 AND start_at <= ?3",
+        params: [1, now - 3600_000, now],
+      },
+      {
+        name: "search_stage2_web_visits_by_page_id",
+        sql: "SELECT record_id, visited_at FROM web_visits WHERE page_id IN (?1, ?2) AND visited_at >= ?3 AND visited_at < ?4 ORDER BY visited_at DESC LIMIT 50",
+        params: [1, 2, 0, now],
+      },
+      {
+        name: "search_stage2_app_sessions_partial_title_idx",
+        sql: "SELECT record_id, start_at, end_at FROM app_sessions WHERE title_id IS NOT NULL AND title_id IN (?1, ?2) AND start_at > ?3 AND start_at < ?4 AND end_at > ?5 ORDER BY start_at DESC LIMIT 50",
+        params: [1, 2, 0, now, 0],
+      },
+      {
+        name: "export_pk_seek_app_sessions",
+        sql: "SELECT record_id, start_at, end_at FROM app_sessions WHERE source_no IN (?1, ?2) AND start_at > ?3 AND start_at < ?4 AND end_at > ?5",
+        params: [1, 2, 0, now, 0],
+      },
+      {
+        name: "archive_pk_range_delete_web_visits",
+        sql: "DELETE FROM web_visits WHERE source_no IN (?1, ?2) AND visited_at >= ?3 AND visited_at < ?4",
+        params: [1, 2, coldDay1, coldDay2],
+      },
+      {
+        name: "orphan_gc_web_pages_last_seen_day",
+        sql: "DELETE FROM web_pages WHERE page_id IN (SELECT page_id FROM web_pages WHERE last_seen_day < ?1 LIMIT 250)",
+        params: [19000],
+      },
+    ];
+
+    const factTables = [
+      "app_sessions",
+      "web_sessions",
+      "web_visits",
+      "device_states",
+      "collection_gaps",
+    ];
+    for (const q of criticalQueries) {
+      const planRows = raw
+        .prepare(`EXPLAIN QUERY PLAN ${q.sql}`)
+        .all(...(q.params as never[])) as Array<{ detail: string }>;
+      const planText = planRows.map((r) => r.detail).join(" | ");
+      for (const ft of factTables) {
+        expect(planText, `Full scan detected in ${q.name}: ${planText}`).not.toContain(
+          `SCAN ${ft}`,
+        );
+      }
+      expect(planText, `Expected index/PK SEARCH in ${q.name}: ${planText}`).toContain("SEARCH");
+    }
   });
 });

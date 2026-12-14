@@ -117,9 +117,9 @@ export function normalizeCloudBaseUrl(raw: string): string | null {
     return null;
   }
   return trimmed
-    .replace(/\/v1\/ingest$/i, "")
-    .replace(/\/v1\/sync\/pull$/i, "")
-    .replace(/\/v1$/i, "")
+    .replace(/\/v[12]\/ingest$/i, "")
+    .replace(/\/v[12]\/sync\/pull$/i, "")
+    .replace(/\/v[12]$/i, "")
     .replace(/\/+$/, "");
 }
 

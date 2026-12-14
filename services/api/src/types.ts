@@ -7,6 +7,12 @@ export interface Env {
   ALERT_WEBHOOK_URL?: string;
   BACKFILL_PACE_MS?: string;
   HOT_RETENTION_DAYS?: string;
+  /** Hard R2 byte cap to guarantee $0.00 pay-as-you-go charges (default 9.0 GB = 9,000,000,000). */
+  R2_FREE_HARD_CAP_BYTES?: string;
+  /** Hard monthly R2 Put cap (default 900,000 = 90% of 1M Class A Free Tier). */
+  R2_FREE_MONTHLY_PUT_CAP?: string;
+  /** Auto-shrink D1 hot retention days when D1 exceeds this byte threshold (default 425 MB). */
+  D1_AUTO_SHRINK_BYTES?: string;
 }
 
 export type Bloom256 = [number, number, number, number, number, number, number, number];
@@ -52,26 +58,118 @@ export interface ArchivedEnvelope {
   record: EncryptedIngestRecordPayload;
 }
 
+export const DAY_MS = 86_400_000;
 export const MAX_INTERVAL_MS = 86_400_000;
 export const MAX_FUTURE_SKEW_MS = 300_000;
-export const PARTITION_BF_BYTES = 2048; // 16,384 bits (2 KB)
+export const PARTITION_BF_BYTES = 4096; // 32,768 bits (4 KB)
+export const PARTITION_BF_MASK = 0x7fff;
+export const MIN_PARTITION_BF_BITS = 6554; // 20% minimum density applied once per daily partition
+export const LAZY_DICT_TOUCH_DAYS = 7;
+
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder();
+const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function epochDayUtc(ms: number): number {
+  return Math.floor(ms / DAY_MS);
+}
+
+export function formatDayUtc(ms: number): string {
+  const dt = new Date(ms);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function formatYmUtc(ms: number): string {
+  return formatDayUtc(ms).slice(0, 7);
+}
+
+export function dayBoundsUtc(dayIso: string): { startMs: number; endMs: number } {
+  const [yStr, mStr, dStr] = dayIso.split("-");
+  const startMs = Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr), 0, 0, 0, 0);
+  return { startMs, endMs: startMs + DAY_MS };
+}
+
+/**
+ * Lossless compact binary encoding for UUIDs & arbitrary string IDs in D1 `BLOB` columns:
+ * - Canonical lowercase 36-char UUID -> exact 16-byte binary BLOB (`byteLength === 16`).
+ * - Any non-UUID string (e.g. custom IDs in tests) -> `>= 17` bytes `[0x7f, lenHi, lenLo, ...utf8, 0-pad]`.
+ */
+export function encodeIdBlob(id: string): Uint8Array {
+  if (id.length === 36 && CANONICAL_UUID_RE.test(id)) {
+    const out = new Uint8Array(16);
+    let p = 0;
+    for (let i = 0; i < 16; i++) {
+      if (id.charCodeAt(p) === 45) p++;
+      const hi = hexNibble(id.charCodeAt(p));
+      const lo = hexNibble(id.charCodeAt(p + 1));
+      out[i] = (hi << 4) | lo;
+      p += 2;
+    }
+    return out;
+  }
+  const raw = UTF8_ENC.encode(id);
+  const totalLen = Math.max(17, 3 + raw.byteLength);
+  const out = new Uint8Array(totalLen);
+  out[0] = 0x7f;
+  out[1] = (raw.byteLength >>> 8) & 0xff;
+  out[2] = raw.byteLength & 0xff;
+  out.set(raw, 3);
+  return out;
+}
+
+export function decodeIdBlob(val: unknown): string {
+  if (typeof val === "string") return val;
+  const bytes = blobToBytes(val);
+  if (!bytes || bytes.byteLength === 0) return "";
+  if (bytes.byteLength === 16) {
+    return formatUuidBytes(bytes);
+  }
+  if (bytes[0] === 0x7f && bytes.byteLength >= 3) {
+    const len = ((bytes[1]! << 8) | bytes[2]!) >>> 0;
+    return UTF8_DEC.decode(bytes.subarray(3, 3 + len));
+  }
+  return UTF8_DEC.decode(bytes);
+}
+
+export function tryEncodeCanonicalUuid16(id: string): Uint8Array | null {
+  if (id.length !== 36 || !CANONICAL_UUID_RE.test(id)) return null;
+  return encodeIdBlob(id);
+}
+
+export function formatUuidBytes(b: Uint8Array): string {
+  const h = bytesToHex(b);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+function hexNibble(code: number): number {
+  return code <= 57 ? code - 48 : (code | 32) - 87;
+}
+
+export async function sha256Bytes(input: string | Uint8Array): Promise<Uint8Array> {
+  const bytes = typeof input === "string" ? UTF8_ENC.encode(input) : input;
+  const buf = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? (bytes.buffer as ArrayBuffer)
+    : bytes.slice().buffer;
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return new Uint8Array(hash);
+}
 
 export async function sha256Hex(input: string | Uint8Array): Promise<string> {
-  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
-  const hash = await crypto.subtle.digest("SHA-256", bytes);
-  return bytesToHex(new Uint8Array(hash));
+  return bytesToHex(await sha256Bytes(input));
 }
 
 export async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
-  const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
-    enc.encode(secret),
+    UTF8_ENC.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
+  const sig = await crypto.subtle.sign("HMAC", key, UTF8_ENC.encode(payload));
   return bytesToHex(new Uint8Array(sig));
 }
 
@@ -85,26 +183,6 @@ export async function allocateMetaSequenceBlock(db: D1Database, count = 1): Prom
     .first<{ seq_val: number }>();
   if (!row) throw new Error("Missing metadata sequence");
   return row.seq_val - count + 1;
-}
-
-export async function gzipCompressUtf8(text: string): Promise<Uint8Array> {
-  const raw = new TextEncoder().encode(text);
-  const cs = new CompressionStream("gzip");
-  const writer = cs.writable.getWriter();
-  void writer.write(raw);
-  void writer.close();
-  const buf = await new Response(cs.readable).arrayBuffer();
-  return new Uint8Array(buf);
-}
-
-export async function gzipDecompressToUtf8(compressed: ArrayBuffer | Uint8Array): Promise<string> {
-  const bytes = compressed instanceof Uint8Array ? compressed : new Uint8Array(compressed);
-  const ds = new DecompressionStream("gzip");
-  const writer = ds.writable.getWriter();
-  void writer.write(bytes);
-  void writer.close();
-  const buf = await new Response(ds.readable).arrayBuffer();
-  return new TextDecoder().decode(buf);
 }
 
 export function timingSafeEqualHex(a: string, b: string): boolean {
@@ -222,38 +300,89 @@ export function mergePbitsBlobs(a: Uint8Array | null, b: Uint8Array | null): Uin
   if (!b || b.length < 2) return a;
   const set = new Set<number>();
   for (let i = 0; i + 1 < a.length; i += 2) {
-    set.add((a[i]! | (a[i + 1]! << 8)) & 0x3fff);
+    set.add((a[i]! | (a[i + 1]! << 8)) & PARTITION_BF_MASK);
   }
   for (let i = 0; i + 1 < b.length; i += 2) {
-    set.add((b[i]! | (b[i + 1]! << 8)) & 0x3fff);
+    set.add((b[i]! | (b[i + 1]! << 8)) & PARTITION_BF_MASK);
   }
   const sorted = Array.from(set)
     .sort((x, y) => x - y)
-    .slice(0, 256);
+    .slice(0, 4096);
   const out = new Uint8Array(sorted.length * 2);
   for (let i = 0; i < sorted.length; i++) {
     const v = sorted[i]!;
     out[i * 2] = v & 0xff;
-    out[i * 2 + 1] = (v >> 8) & 0x3f;
+    out[i * 2 + 1] = (v >> 8) & 0x7f;
   }
   return out;
 }
 
 export function addPbitsToPartitionBf(partitionBf: Uint8Array, pbitsBytes: Uint8Array): void {
+  const mask = (partitionBf.byteLength << 3) - 1;
   for (let i = 0; i + 1 < pbitsBytes.length; i += 2) {
-    const bit = (pbitsBytes[i]! | (pbitsBytes[i + 1]! << 8)) & 0x3fff;
+    const bit = (pbitsBytes[i]! | (pbitsBytes[i + 1]! << 8)) & mask;
     partitionBf[bit >> 3]! |= 1 << (bit & 7);
   }
 }
 
+export function popcountBytes(bytes: Uint8Array): number {
+  let count = 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    let v = bytes[i]!;
+    v = v - ((v >>> 1) & 0x55);
+    v = (v & 0x33) + ((v >>> 2) & 0x33);
+    count += ((v + (v >>> 4)) & 0x0f);
+  }
+  return count;
+}
+
+/**
+ * Pad a 4 KB (32,768-bit) partition Bloom Filter ONCE per daily archive partition
+ * (instead of padding 48 bits on every single URL row, which saturated 2 KB filters to 100%).
+ */
+export async function padPartitionBfOnce(
+  partitionBf: Uint8Array,
+  partitionKey: string,
+  minBits = MIN_PARTITION_BF_BITS,
+): Promise<void> {
+  const mask = (partitionBf.byteLength << 3) - 1;
+  let setBits = popcountBytes(partitionBf);
+  let ctr = 0;
+  while (setBits < minBits && ctr < 512) {
+    const digest = await sha256Bytes(`psta-part-bf:${partitionKey}:${ctr}`);
+    for (let i = 0; i + 1 < digest.byteLength && setBits < minBits; i += 2) {
+      const bit = (digest[i]! | (digest[i + 1]! << 8)) & mask;
+      const byteIdx = bit >> 3;
+      const bitMask = 1 << (bit & 7);
+      if ((partitionBf[byteIdx]! & bitMask) === 0) {
+        partitionBf[byteIdx]! |= bitMask;
+        setBits++;
+      }
+    }
+    ctr++;
+  }
+}
+
 export function partitionBfContainsAll(partitionBf: Uint8Array, queryPbits: readonly number[]): boolean {
+  const mask = (partitionBf.byteLength << 3) - 1;
   for (const rawBit of queryPbits) {
-    const bit = rawBit & 0x3fff;
+    const bit = rawBit & mask;
     if ((partitionBf[bit >> 3]! & (1 << (bit & 7))) === 0) {
       return false;
     }
   }
   return true;
+}
+
+export function extractMaxD1SizeAfter(results: readonly D1Result<unknown>[]): number {
+  let maxBytes = 0;
+  for (const r of results) {
+    const sz = Number((r.meta as { size_after?: number } | undefined)?.size_after ?? 0);
+    if (Number.isFinite(sz) && sz > maxBytes) {
+      maxBytes = sz;
+    }
+  }
+  return maxBytes;
 }
 
 export function randomTokenSecret(byteLen = 32): string {

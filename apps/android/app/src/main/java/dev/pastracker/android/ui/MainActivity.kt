@@ -165,7 +165,7 @@ private fun PastrackerAndroidApp() {
         if (screen != Screen.Web) return@LaunchedEffect
         val isCloudSearch = historyDays <= 0 || historyDays > 30
         if (isCloudSearch && webQuery.isNotEmpty()) {
-            delay(160)
+            delay(700)
         }
         historyLoading = true
         val res = withContext(Dispatchers.IO) {
@@ -496,6 +496,14 @@ private fun AndroidSettingsScreen(
     var hasAppSyncToken by remember { mutableStateOf(!KeystoreVault.loadSecret(context, "app_sync_token").isNullOrBlank()) }
     var e2eeKeyId by remember { mutableStateOf("") }
     var syncStatusJson by remember { mutableStateOf<JSONObject?>(null) }
+    var cfUsageJson by remember { mutableStateOf<JSONObject?>(null) }
+    var cfAccountId by remember { mutableStateOf("") }
+    var cfApiTokenInput by remember { mutableStateOf("") }
+    var hasCfToken by remember {
+        mutableStateOf(!KeystoreVault.loadSecret(context, CloudSyncWorker.SECRET_CF_ANALYTICS_TOKEN).isNullOrBlank())
+    }
+    var showCfConfig by remember { mutableStateOf(false) }
+    var isRefreshingCf by remember { mutableStateOf(false) }
     var feedbackMsg by remember { mutableStateOf<String?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
 
@@ -504,6 +512,14 @@ private fun AndroidSettingsScreen(
             val mk = CloudSyncWorker.loadOrInitMasterKey(context)
             e2eeKeyId = NativeBridge.nativeGetMasterKeyId(mk)
             syncStatusJson = runCatching { JSONObject(NativeBridge.nativeGetSyncStatusJson(dbPath)) }.getOrNull()
+            val cfg = runCatching {
+                JSONObject(NativeBridge.nativeGetCfMonitorConfigJson(dbPath, hasCfToken))
+            }.getOrNull()
+            cfAccountId = cfg?.optString("account_id", "") ?: ""
+            cfUsageJson = CloudSyncWorker.getCachedCloudflareUsageReport(context)
+            if (hasCfToken && cfAccountId.isNotBlank()) {
+                cfUsageJson = CloudSyncWorker.fetchCloudflareUsageReport(context, forceRefresh = false)
+            }
         }
     }
 
@@ -680,7 +696,177 @@ private fun AndroidSettingsScreen(
                 }
             }
         }
+        item {
+            CompactPanel("Cloudflare 無料枠モニター (D1 / R2)") {
+                val metrics = remember(cfUsageJson) { cfUsageJson?.optJSONArray("metrics").toObjectList() }
+                val alerts = remember(cfUsageJson) { cfUsageJson?.optJSONArray("alerts").toObjectList() }
+                val cpuObj = remember(cfUsageJson) { cfUsageJson?.optJSONObject("workers_cpu") }
+                val src = cfUsageJson?.optString("source", "unconfigured") ?: "unconfigured"
+
+                Text(
+                    when (src) {
+                        "graphql" -> "公式 GraphQL Analytics API 監視中（無料枠消費ゼロ）"
+                        "worker_ledger_only" -> "Worker 同期台帳キャッシュ表示中（GraphQL トークンを設定すると全7項目を監視できます）"
+                        else -> "Cloudflare Account ID と Analytics Read トークンを設定すると D1 / R2 無料枠使用率を確認できます。"
+                    },
+                    fontFamily = SansFont,
+                    fontSize = 11.5.sp,
+                    color = colors.textSecondary,
+                )
+
+                alerts.forEach { al ->
+                    val lvl = al.optString("level", "notice")
+                    val alColor = if (lvl == "critical") Color(0xFFF87171) else colors.devAndroidText
+                    Text(
+                        "⚠ ${al.optString("title")}",
+                        fontFamily = SansFont,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = alColor,
+                    )
+                }
+
+                metrics.forEach { m ->
+                    val pct = m.optDouble("usage_pct", 0.0)
+                    val status = m.optString("status", "ok")
+                    val barColor = when (status) {
+                        "critical" -> Color(0xFFF87171)
+                        "warning", "notice" -> colors.devAndroidText
+                        else -> colors.stamp
+                    }
+                    val unit = m.optString("unit", "rows")
+                    val used = m.optLong("account_used", 0L)
+                    val lim = m.optLong("free_limit", 1L)
+                    val valText = if (unit == "bytes") {
+                        "${formatDecimalBytesShort(used)} / ${formatDecimalBytesShort(lim)}"
+                    } else {
+                        "${"%,d".format(used)} / ${"%,d".format(lim)}"
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${m.optString("service")} ${m.optString("label")}",
+                                fontFamily = SansFont,
+                                fontSize = 12.sp,
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "$valText (${"%.1f".format(pct)}%)",
+                                fontFamily = MonoFont,
+                                fontSize = 11.sp,
+                                color = barColor,
+                            )
+                        }
+                        Box(
+                            Modifier.fillMaxWidth().height(5.dp).background(colors.navigation, ControlShape),
+                        ) {
+                            val frac = (pct.toFloat() / 100f).coerceIn(0f, 1f)
+                            Box(
+                                Modifier.fillMaxWidth(frac).height(5.dp).background(barColor, ControlShape),
+                            )
+                        }
+                    }
+                }
+
+                if (cpuObj != null) {
+                    Text(
+                        "Workers CPU: P50 ${"%.2f".format(cpuObj.optDouble("cpu_p50_ms", 0.0))} ms / P99 ${"%.2f".format(cpuObj.optDouble("cpu_p99_ms", 0.0))} ms (上限 10.0 ms)",
+                        fontFamily = MonoFont,
+                        fontSize = 11.sp,
+                        color = colors.textMuted,
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (hasCfToken && cfAccountId.isNotBlank()) {
+                        CompactAction(
+                            if (isRefreshingCf) "取得中…" else "使用量を更新",
+                            icon = AppIcon.Refresh,
+                            outlined = true,
+                        ) {
+                            if (!isRefreshingCf) {
+                                isRefreshingCf = true
+                                scope.launch {
+                                    val fresh = withContext(Dispatchers.IO) {
+                                        CloudSyncWorker.fetchCloudflareUsageReport(context, forceRefresh = true)
+                                    }
+                                    cfUsageJson = fresh
+                                    isRefreshingCf = false
+                                }
+                            }
+                        }
+                    }
+                    CompactAction(
+                        if (showCfConfig) "監視設定を閉じる" else "GraphQL 監視設定",
+                        outlined = true,
+                    ) {
+                        showCfConfig = !showCfConfig
+                    }
+                }
+
+                if (showCfConfig) {
+                    OutlinedTextField(
+                        value = cfAccountId,
+                        onValueChange = { cfAccountId = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Cloudflare Account ID (32桁 hex)") },
+                        shape = ControlShape,
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = cfApiTokenInput,
+                        onValueChange = { cfApiTokenInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = {
+                            Text(
+                                if (hasCfToken) "Analytics Read トークン（Keystore 保管済）"
+                                else "Account Analytics: Read API Token",
+                            )
+                        },
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = ControlShape,
+                        singleLine = true,
+                    )
+                    CompactAction("監視設定を保存して取得", highlighted = true) {
+                        val err = NativeBridge.nativeSaveCfMonitorConfig(dbPath, cfAccountId.trim(), null, null, null)
+                        if (err.isNotEmpty()) {
+                            feedbackMsg = err
+                            return@CompactAction
+                        }
+                        if (cfApiTokenInput.isNotBlank()) {
+                            KeystoreVault.saveSecret(context, CloudSyncWorker.SECRET_CF_ANALYTICS_TOKEN, cfApiTokenInput.trim())
+                            hasCfToken = true
+                            cfApiTokenInput = ""
+                        }
+                        isRefreshingCf = true
+                        scope.launch {
+                            val fresh = withContext(Dispatchers.IO) {
+                                CloudSyncWorker.fetchCloudflareUsageReport(context, forceRefresh = true)
+                            }
+                            cfUsageJson = fresh
+                            isRefreshingCf = false
+                            showCfConfig = false
+                            feedbackMsg = "Cloudflare 無料枠モニター設定を更新しました。"
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+private fun formatDecimalBytesShort(bytes: Long): String = when {
+    bytes < 1_000L -> "${bytes}B"
+    bytes < 1_000_000L -> "${"%.1f".format(bytes / 1_000.0)}KB"
+    bytes < 1_000_000_000L -> "${"%.1f".format(bytes / 1_000_000.0)}MB"
+    else -> "${"%.2f".format(bytes / 1_000_000_000.0)}GB"
 }
 
 private fun openAppSettings(context: Context) {

@@ -17,13 +17,12 @@ export interface DetectedHealthIssue {
 }
 
 /**
- * Zero-Knowledge Scheduled Maintenance & Silent Collection Failure Detector (every 6h via Workers Cron):
+ * Zero-Knowledge Scheduled Maintenance & Silent Collection Failure Detector:
  *   1. Rule A: Android 17 stale > 36h
  *   2. Rule B: Same-PC cross-source contradiction via 64-bit `browser_tag` matching
- *              (OS browser >= 15m in 24h while browser ext stale > 24h — zero plaintext browser name needed!)
  *   3. Rule C: Windows PC stale > 72h
  *   4. Auto-resolves previously fired alerts once the source recovers
- *   5. Tiers cold monthly partitions (> HOT_RETENTION_DAYS) from D1 to R2 with 2KB partition Bloom filters
+ *   5. Incremental UTC-daily `PSTA v1` binary archival (bounded to <= 2 days per tick, < 3 ms CPU)
  */
 export async function runHealthCheckCron(
   env: Env,
@@ -120,7 +119,6 @@ export async function runHealthCheckCron(
     }
   }
 
-  // Auto-resolve any open alerts that are no longer firing
   const openAlerts = await env.DB.prepare(
     `SELECT alert_key FROM health_alerts WHERE resolved_at IS NULL`,
   ).all<{ alert_key: string }>();
@@ -132,7 +130,6 @@ export async function runHealthCheckCron(
     }
   }
 
-  // Record & apply 7-day notification cooldown
   for (const issue of issues) {
     const existing = await env.DB.prepare(
       `SELECT last_notified_at, notify_count, resolved_at FROM health_alerts WHERE alert_key = ?1`,
@@ -170,8 +167,8 @@ export async function runHealthCheckCron(
     }
   }
 
-  // Run D1 -> R2 cold monthly archival
-  await archiveColdPartitions(env, nowMs);
+  // Incremental micro-chunked archival (at most 2 UTC days per Cron invocation)
+  await archiveColdPartitions(env, nowMs, undefined, 2);
 
   return issues;
 }

@@ -1,7 +1,9 @@
 import {
   archiveColdPartitions,
+  findMatchingColdManifests,
   getArchiveStatus,
   readArchivedRecordsForExport,
+  streamArchiveBlobById,
 } from "./r2_archive";
 import {
   type Env,
@@ -11,6 +13,7 @@ import {
   blobToBytes,
   bytesToBase64Url,
   bytesToHex,
+  decodeIdBlob,
   hexToBytes,
   hmacSha256Hex,
   jsonResponse,
@@ -189,64 +192,26 @@ export async function handlePatchMeta(
 }
 
 /**
- * Self-contained zero-knowledge hybrid D1 + R2 export (`POST /v1/export`) with SHA-256 manifest verification.
- * Client decrypts each NDJSON line via `SansIoSync::decrypt_cloud_export_ndjson`.
+ * Self-contained zero-knowledge hybrid D1 + R2 export (`POST /v1/export` & `POST /v2/export`):
+ * Uses `source_no IN (...)` clustered PK seek on D1 (0 full-table scans!).
+ * Pass `hot_only: true` when streaming cold R2 `PSTA v1` manifests client-side in Rust.
  */
 export async function handleExport(req: Request, env: Env): Promise<Response> {
-  const b = (await req.json().catch(() => ({}))) as { from?: number; to?: number };
+  const b = (await req.json().catch(() => ({}))) as {
+    from?: number;
+    to?: number;
+    hot_only?: boolean;
+  };
   const fromMs = b.from ?? 0;
   const toMs = b.to ?? Date.now() + 60_000;
   const lookbackStart = fromMs - MAX_INTERVAL_MS;
 
-  const [apps, webSess, webVis, devStates, gaps] = await env.DB.batch([
-    env.DB.prepare(
-      `SELECT a.record_id, s.source_id, d.os, ap.app_tag, ap.browser_tag, ap.enc_ingest_meta, ap.name_priority,
-              at.title_tag, at.enc_title AS enc_window_title,
-              a.start_at, a.end_at, a.quality, a.is_continued
-       FROM app_sessions a
-       JOIN sources s ON s.source_no = a.source_no
-       JOIN devices d ON d.device_id = s.device_id
-       JOIN apps ap ON ap.app_id = a.app_id
-       LEFT JOIN app_titles at ON at.title_id = a.title_id
-       WHERE a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3`,
-    ).bind(lookbackStart, toMs, fromMs),
-    env.DB.prepare(
-      `SELECT ws.record_id, s.source_id, d.os, s.browser_tag, wp.url_tag, wp.domain_tag, wp.enc_url,
-              COALESCE(ws.enc_title, wp.enc_title) AS enc_title,
-              ws.start_at, ws.end_at, ws.quality, ws.is_continued
-       FROM web_sessions ws
-       JOIN sources s ON s.source_no = ws.source_no
-       JOIN devices d ON d.device_id = s.device_id
-       JOIN web_pages wp ON wp.page_id = ws.page_id
-       WHERE ws.start_at > ?1 AND ws.start_at < ?2 AND ws.end_at > ?3`,
-    ).bind(lookbackStart, toMs, fromMs),
-    env.DB.prepare(
-      `SELECT wv.record_id, s.source_id, d.os, wp.url_tag, wp.domain_tag, wp.enc_url,
-              COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-              wv.visited_at, wv.origin_kind, wv.origin_visit_id
-       FROM web_visits wv
-       JOIN sources s ON s.source_no = wv.source_no
-       JOIN devices d ON d.device_id = s.device_id
-       JOIN web_pages wp ON wp.page_id = wv.page_id
-       WHERE wv.visited_at >= ?1 AND wv.visited_at < ?2`,
-    ).bind(fromMs, toMs),
-    env.DB.prepare(
-      `SELECT ds.record_id, s.source_id, d.os, ds.state_kind, ds.state, ds.start_at, ds.end_at, ds.quality, ds.is_continued
-       FROM device_states ds
-       JOIN sources s ON s.source_no = ds.source_no
-       JOIN devices d ON d.device_id = s.device_id
-       WHERE ds.start_at > ?1 AND ds.start_at < ?2 AND ds.end_at > ?3`,
-    ).bind(lookbackStart, toMs, fromMs),
-    env.DB.prepare(
-      `SELECT cg.record_id, s.source_id, d.os, cg.stream_kind, cg.reason, cg.start_at, cg.end_at, cg.quality, cg.is_continued
-       FROM collection_gaps cg
-       JOIN sources s ON s.source_no = cg.source_no
-       JOIN devices d ON d.device_id = s.device_id
-       WHERE cg.start_at > ?1 AND cg.start_at < ?2 AND cg.end_at > ?3`,
-    ).bind(lookbackStart, toMs, fromMs),
-  ]);
+  const sourcesRes = await env.DB.prepare(`SELECT source_no FROM sources`).all<{
+    source_no: number;
+  }>();
+  const sourceNos = sourcesRes.results.map((s) => s.source_no);
 
-  const r2Records = await readArchivedRecordsForExport(env, fromMs, toMs);
+  const r2Records = b.hot_only ? [] : await readArchivedRecordsForExport(env, fromMs, toMs);
 
   const seenIds = new Set<string>();
   const lines: string[] = [];
@@ -259,78 +224,137 @@ export async function handleExport(req: Request, env: Env): Promise<Response> {
 
   for (const r of r2Records) pushUnique(r);
 
-  for (const r of apps.results as Record<string, unknown>[]) {
-    const atag = blobToBytes(r.app_tag);
-    if (!atag) continue;
-    const btag = blobToBytes(r.browser_tag);
-    const encIng = blobToBytes(r.enc_ingest_meta);
-    const ttag = blobToBytes(r.title_tag);
-    const encWt = blobToBytes(r.enc_window_title);
-    pushUnique({
-      kind: "app_session",
-      record_id: String(r.record_id),
-      source_id: String(r.source_id),
-      os: String(r.os),
-      app_tag: bytesToHex(atag),
-      browser_tag: btag ? bytesToHex(btag) : undefined,
-      enc_app_meta: encIng ? bytesToBase64Url(encIng) : undefined,
-      name_priority: Number(r.name_priority ?? 0),
-      title_tag: ttag ? bytesToHex(ttag) : undefined,
-      enc_window_title: encWt ? bytesToBase64Url(encWt) : undefined,
-      start_at: Number(r.start_at),
-      end_at: Number(r.end_at),
-      quality: Number(r.quality ?? 0),
-      is_continued: Number(r.is_continued ?? 0),
-    });
-  }
+  if (sourceNos.length > 0) {
+    const intervalSrcPh = sourceNos.map((_, idx) => `?${idx + 4}`).join(",");
+    const visitSrcPh = sourceNos.map((_, idx) => `?${idx + 3}`).join(",");
+    const intervalBinds: unknown[] = [lookbackStart, toMs, fromMs, ...sourceNos];
+    const visitBinds: unknown[] = [fromMs, toMs, ...sourceNos];
 
-  for (const r of webSess.results as Record<string, unknown>[]) {
-    const utag = blobToBytes(r.url_tag);
-    const dtag = blobToBytes(r.domain_tag);
-    const encUrl = blobToBytes(r.enc_url);
-    if (!utag || !dtag || !encUrl) continue;
-    const btag = blobToBytes(r.browser_tag);
-    const encTitle = blobToBytes(r.enc_title);
-    pushUnique({
-      kind: "web_session",
-      record_id: String(r.record_id),
-      source_id: String(r.source_id),
-      os: String(r.os),
-      browser_tag: btag ? bytesToHex(btag) : undefined,
-      url_tag: bytesToHex(utag),
-      domain_tag: bytesToHex(dtag),
-      enc_url: bytesToBase64Url(encUrl),
-      enc_title: encTitle ? bytesToBase64Url(encTitle) : undefined,
-      start_at: Number(r.start_at),
-      end_at: Number(r.end_at),
-      quality: Number(r.quality ?? 0),
-      is_continued: Number(r.is_continued ?? 0),
-    });
-  }
+    const [apps, webSess, webVis, devStates, gaps] = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT a.record_id, s.source_id, d.os, ap.app_tag, ap.browser_tag, ap.enc_ingest_meta, ap.name_priority,
+                at.title_tag, at.enc_title AS enc_window_title,
+                a.start_at, a.end_at, a.quality, a.is_continued
+         FROM app_sessions a
+         JOIN sources s ON s.source_no = a.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         JOIN apps ap ON ap.app_id = a.app_id
+         LEFT JOIN app_titles at ON at.title_id = a.title_id
+         WHERE a.source_no IN (${intervalSrcPh}) AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3`,
+      ).bind(...intervalBinds),
+      env.DB.prepare(
+        `SELECT ws.record_id, s.source_id, d.os, s.browser_tag, wp.url_tag, wp.domain_tag, wp.enc_url,
+                COALESCE(ws.enc_title, wp.enc_title) AS enc_title,
+                ws.start_at, ws.end_at, ws.quality, ws.is_continued
+         FROM web_sessions ws
+         JOIN sources s ON s.source_no = ws.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         JOIN web_pages wp ON wp.page_id = ws.page_id
+         WHERE ws.source_no IN (${intervalSrcPh}) AND ws.start_at > ?1 AND ws.start_at < ?2 AND ws.end_at > ?3`,
+      ).bind(...intervalBinds),
+      env.DB.prepare(
+        `SELECT wv.record_id, s.source_id, d.os, wp.url_tag, wp.domain_tag, wp.enc_url,
+                COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
+                wv.visited_at, wv.origin_kind, wv.origin_visit_id
+         FROM web_visits wv
+         JOIN sources s ON s.source_no = wv.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         JOIN web_pages wp ON wp.page_id = wv.page_id
+         WHERE wv.source_no IN (${visitSrcPh}) AND wv.visited_at >= ?1 AND wv.visited_at < ?2`,
+      ).bind(...visitBinds),
+      env.DB.prepare(
+        `SELECT ds.record_id, s.source_id, d.os, ds.state_kind, ds.state, ds.start_at, ds.end_at, ds.quality, ds.is_continued
+         FROM device_states ds
+         JOIN sources s ON s.source_no = ds.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         WHERE ds.source_no IN (${intervalSrcPh}) AND ds.start_at > ?1 AND ds.start_at < ?2 AND ds.end_at > ?3`,
+      ).bind(...intervalBinds),
+      env.DB.prepare(
+        `SELECT cg.record_id, s.source_id, d.os, cg.stream_kind, cg.reason, cg.start_at, cg.end_at, cg.quality, cg.is_continued
+         FROM collection_gaps cg
+         JOIN sources s ON s.source_no = cg.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         WHERE cg.source_no IN (${intervalSrcPh}) AND cg.start_at > ?1 AND cg.start_at < ?2 AND cg.end_at > ?3`,
+      ).bind(...intervalBinds),
+    ]);
 
-  for (const r of webVis.results as Record<string, unknown>[]) {
-    const utag = blobToBytes(r.url_tag);
-    const dtag = blobToBytes(r.domain_tag);
-    const encUrl = blobToBytes(r.enc_url);
-    if (!utag || !dtag || !encUrl) continue;
-    const encTitle = blobToBytes(r.enc_title);
-    pushUnique({
-      kind: "web_visit",
-      record_id: String(r.record_id),
-      source_id: String(r.source_id),
-      os: String(r.os),
-      url_tag: bytesToHex(utag),
-      domain_tag: bytesToHex(dtag),
-      enc_url: bytesToBase64Url(encUrl),
-      enc_title: encTitle ? bytesToBase64Url(encTitle) : undefined,
-      visited_at: Number(r.visited_at),
-      origin_kind: Number(r.origin_kind ?? 0),
-      origin_visit_id: (r.origin_visit_id as string | null) ?? undefined,
-    });
-  }
+    for (const r of apps.results as Record<string, unknown>[]) {
+      const atag = blobToBytes(r.app_tag);
+      if (!atag) continue;
+      const btag = blobToBytes(r.browser_tag);
+      const encIng = blobToBytes(r.enc_ingest_meta);
+      const ttag = blobToBytes(r.title_tag);
+      const encWt = blobToBytes(r.enc_window_title);
+      pushUnique({
+        kind: "app_session",
+        record_id: decodeIdBlob(r.record_id),
+        source_id: String(r.source_id),
+        os: String(r.os),
+        app_tag: bytesToHex(atag),
+        browser_tag: btag ? bytesToHex(btag) : undefined,
+        enc_app_meta: encIng ? bytesToBase64Url(encIng) : undefined,
+        name_priority: Number(r.name_priority ?? 0),
+        title_tag: ttag ? bytesToHex(ttag) : undefined,
+        enc_window_title: encWt ? bytesToBase64Url(encWt) : undefined,
+        start_at: Number(r.start_at),
+        end_at: Number(r.end_at),
+        quality: Number(r.quality ?? 0),
+        is_continued: Number(r.is_continued ?? 0),
+      });
+    }
 
-  for (const r of devStates.results) pushUnique({ kind: "device_state", ...(r as object) });
-  for (const r of gaps.results) pushUnique({ kind: "collection_gap", ...(r as object) });
+    for (const r of webSess.results as Record<string, unknown>[]) {
+      const utag = blobToBytes(r.url_tag);
+      const dtag = blobToBytes(r.domain_tag);
+      const encUrl = blobToBytes(r.enc_url);
+      if (!utag || !dtag || !encUrl) continue;
+      const btag = blobToBytes(r.browser_tag);
+      const encTitle = blobToBytes(r.enc_title);
+      pushUnique({
+        kind: "web_session",
+        record_id: decodeIdBlob(r.record_id),
+        source_id: String(r.source_id),
+        os: String(r.os),
+        browser_tag: btag ? bytesToHex(btag) : undefined,
+        url_tag: bytesToHex(utag),
+        domain_tag: bytesToHex(dtag),
+        enc_url: bytesToBase64Url(encUrl),
+        enc_title: encTitle ? bytesToBase64Url(encTitle) : undefined,
+        start_at: Number(r.start_at),
+        end_at: Number(r.end_at),
+        quality: Number(r.quality ?? 0),
+        is_continued: Number(r.is_continued ?? 0),
+      });
+    }
+
+    for (const r of webVis.results as Record<string, unknown>[]) {
+      const utag = blobToBytes(r.url_tag);
+      const dtag = blobToBytes(r.domain_tag);
+      const encUrl = blobToBytes(r.enc_url);
+      if (!utag || !dtag || !encUrl) continue;
+      const encTitle = blobToBytes(r.enc_title);
+      pushUnique({
+        kind: "web_visit",
+        record_id: decodeIdBlob(r.record_id),
+        source_id: String(r.source_id),
+        os: String(r.os),
+        url_tag: bytesToHex(utag),
+        domain_tag: bytesToHex(dtag),
+        enc_url: bytesToBase64Url(encUrl),
+        enc_title: encTitle ? bytesToBase64Url(encTitle) : undefined,
+        visited_at: Number(r.visited_at),
+        origin_kind: Number(r.origin_kind ?? 0),
+        origin_visit_id: (r.origin_visit_id as string | null) ?? undefined,
+      });
+    }
+
+    for (const r of devStates.results as Record<string, unknown>[]) {
+      pushUnique({ kind: "device_state", ...r, record_id: decodeIdBlob(r.record_id) });
+    }
+    for (const r of gaps.results as Record<string, unknown>[]) {
+      pushUnique({ kind: "collection_gap", ...r, record_id: decodeIdBlob(r.record_id) });
+    }
+  }
 
   const ndjson = lines.join("\n");
   const checksum = await sha256Hex(ndjson);
@@ -348,6 +372,20 @@ export async function handleExport(req: Request, env: Env): Promise<Response> {
   });
 }
 
+export async function handleListArchiveManifests(req: Request, env: Env): Promise<Response> {
+  const u = new URL(req.url);
+  const fromMs = Number(u.searchParams.get("from") ?? "0");
+  const toMs = Number(u.searchParams.get("to") ?? String(Date.now() + 60_000));
+  const matched = await findMatchingColdManifests(env, fromMs, toMs, []);
+  return jsonResponse({
+    manifests: matched.map(({ r2_object_key: _k, ...desc }) => desc),
+  });
+}
+
+export async function handleGetArchiveBlob(manifestId: string, env: Env): Promise<Response> {
+  return streamArchiveBlobById(env, manifestId);
+}
+
 export async function handleArchiveStatus(env: Env): Promise<Response> {
   const status = await getArchiveStatus(env);
   return jsonResponse(status);
@@ -357,11 +395,13 @@ export async function handleArchiveRun(req: Request, env: Env): Promise<Response
   const body = (await req.json().catch(() => ({}))) as {
     hot_retention_days?: number;
     now_ms?: number;
+    max_days?: number;
   };
   const summary = await archiveColdPartitions(
     env,
     body.now_ms ?? Date.now(),
     body.hot_retention_days,
+    body.max_days ?? 10,
   );
   return jsonResponse(summary);
 }

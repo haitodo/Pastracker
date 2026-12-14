@@ -5,17 +5,20 @@ use url::Url;
 
 use crate::analytics::{enrich_history_search_items, search_unified_history, CoalescedAppTitleSession};
 use crate::app_names::{observed_name, valid_name};
+use crate::cf_analytics::{save_cached_cloud_storage, CloudStorageSummary};
 use crate::crypto::E2eeKeyring;
 use crate::db::{url_text_matches_query, LocalStore};
 use crate::id::{new_batch_id, sha256_hex};
 use crate::models::{
-    AppCustomNamePlain, AppIngestMetaPlain, AppUserMetaPlain, Category, CategoryMetaPlain, CoverageUpdate,
-    DomainUserMetaPlain, EncryptedBatchRequest, EncryptedIngestRecord,
-    IngestBatchResponse, IngestRecord, RemoteAppMetaDelta, RemoteCategoryDelta,
+    AppCustomNamePlain, AppIngestMetaPlain, AppUserMetaPlain, Category, CategoryMetaPlain,
+    ColdManifestDescriptor, CoverageUpdate, DomainUserMetaPlain, EncryptedBatchRequest,
+    EncryptedIngestRecord, EncryptedMultiBatchRequest, IngestBatchResponse, IngestRecord,
+    MultiIngestBatchResponse, MultiSourceBatchItem, RemoteAppMetaDelta, RemoteCategoryDelta,
     RemoteDomainMetaDelta, RemoteHealthAlert, UnifiedHistorySearchResponse, WebVisitRecord,
     INGEST_SCHEMA_VERSION,
 };
 use crate::presets::detect_browser_family;
+use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_v1_decrypted};
 
 pub const MAX_BATCH_RECORDS_NORMAL: usize = 500;
 pub const MAX_BATCH_RECORDS_BACKFILL: usize = 250;
@@ -26,6 +29,20 @@ pub struct PreparedHttpRequest {
     pub batch_id: String,
     pub payload_hash: String,
     pub record_count: usize,
+    pub body_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedMultiBatchItem {
+    pub batch_id: String,
+    pub source_id: String,
+    pub record_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedMultiHttpRequest {
+    pub items: Vec<PreparedMultiBatchItem>,
+    pub total_records: usize,
     pub body_json: String,
 }
 
@@ -43,7 +60,7 @@ pub struct PreparedMetaPush {
     pub body_json: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncPullDelta {
     pub latest_batch_seq: i64,
     #[serde(default)]
@@ -60,6 +77,8 @@ pub struct SyncPullDelta {
     pub categories: Vec<RemoteCategoryDelta>,
     #[serde(default)]
     pub health_alerts: Vec<RemoteHealthAlert>,
+    #[serde(default)]
+    pub cloud_storage: Option<CloudStorageSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,8 +155,11 @@ pub fn normalize_cloud_base_url(input: &str) -> Option<String> {
         return None;
     }
     let base = trimmed
-        .strip_suffix("/v1/ingest")
+        .strip_suffix("/v2/ingest")
+        .or_else(|| trimmed.strip_suffix("/v1/ingest"))
+        .or_else(|| trimmed.strip_suffix("/v2/sync/pull"))
         .or_else(|| trimmed.strip_suffix("/v1/sync/pull"))
+        .or_else(|| trimmed.strip_suffix("/v2"))
         .or_else(|| trimmed.strip_suffix("/v1"))
         .unwrap_or(trimmed);
     Some(base.trim_end_matches('/').to_string())
@@ -738,6 +760,277 @@ impl SansIoSync {
         Ok(resp)
     }
 
+    /// Coalesce up to 4 sources (`windows_os` + local `browser_ext` profiles) into a single
+    /// `POST /v2/ingest` (`batches: [...]`) request so sync consumes 1 Worker invocation per cycle.
+    pub fn prepare_multi_ingest_batch(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        host_source_id: &str,
+        host_os: &str,
+        sync_mode: &str,
+        host_coverage: Vec<CoverageUpdate>,
+    ) -> Result<Option<PreparedMultiHttpRequest>, String> {
+        let max_per_source = if sync_mode == "backfill" {
+            MAX_BATCH_RECORDS_BACKFILL
+        } else {
+            MAX_BATCH_RECORDS_NORMAL
+        };
+
+        let strip_dups = |rec: &mut EncryptedIngestRecord,
+                          seen_app: &mut HashSet<(String, i32)>,
+                          seen_title: &mut HashSet<String>,
+                          seen_url: &mut HashSet<String>| {
+            match rec {
+                EncryptedIngestRecord::AppSession {
+                    app_tag,
+                    enc_app_meta,
+                    name_priority,
+                    title_tag,
+                    enc_window_title,
+                    ..
+                } => {
+                    if !seen_app.insert((app_tag.clone(), *name_priority)) {
+                        *enc_app_meta = None;
+                    }
+                    if let Some(tt) = title_tag {
+                        if !seen_title.insert(tt.clone()) {
+                            *enc_window_title = None;
+                        }
+                    }
+                }
+                EncryptedIngestRecord::WebSession {
+                    url_tag, enc_url, ..
+                }
+                | EncryptedIngestRecord::WebVisit {
+                    url_tag, enc_url, ..
+                } => {
+                    if !seen_url.insert(url_tag.clone()) {
+                        enc_url.clear();
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        let inflights = store
+            .load_inflight_batches_all(host_source_id, 4)
+            .map_err(|e| format!("load_inflight_batches_all: {e}"))?;
+
+        let mut source_chunks: Vec<(String, String, Option<String>, Vec<EncryptedIngestRecord>)> =
+            Vec::new();
+        let mut total_approx_bytes = 256usize;
+
+        if !inflights.is_empty() {
+            for (bid, sid, opt_bf, plain_recs) in inflights {
+                let mut seen_web_index = HashSet::new();
+                let mut seen_title_tags = HashSet::new();
+                let mut seen_app_meta = HashSet::new();
+                let mut seen_title_ciphers = HashSet::new();
+                let mut seen_url_ciphers = HashSet::new();
+                let mut out = Vec::with_capacity(plain_recs.len());
+                for rec in &plain_recs {
+                    let mut enc_rec = Self::encrypt_ingest_record(
+                        keyring,
+                        host_os,
+                        opt_bf.as_deref(),
+                        rec,
+                        &mut seen_web_index,
+                        &mut seen_title_tags,
+                    )?;
+                    strip_dups(
+                        &mut enc_rec,
+                        &mut seen_app_meta,
+                        &mut seen_title_ciphers,
+                        &mut seen_url_ciphers,
+                    );
+                    out.push(enc_rec);
+                }
+                if !out.is_empty() {
+                    source_chunks.push((bid, sid, opt_bf, out));
+                }
+            }
+        } else {
+            let pending_by_src = store
+                .take_unassigned_pending_multi_source(host_source_id, 4, max_per_source)
+                .map_err(|e| format!("take_unassigned_pending_multi_source: {e}"))?;
+            if pending_by_src.is_empty() {
+                return Ok(None);
+            }
+
+            for (sid, opt_bf, pending) in pending_by_src {
+                if !source_chunks.is_empty() && total_approx_bytes >= MAX_BATCH_JSON_BYTES {
+                    break;
+                }
+                let mut seen_web_index = HashSet::new();
+                let mut seen_title_tags = HashSet::new();
+                let mut seen_app_meta = HashSet::new();
+                let mut seen_title_ciphers = HashSet::new();
+                let mut seen_url_ciphers = HashSet::new();
+                let mut bounded = Vec::with_capacity(pending.len());
+                let mut assigned_ids = Vec::with_capacity(pending.len());
+
+                for rec in pending {
+                    let mut enc_rec = Self::encrypt_ingest_record(
+                        keyring,
+                        host_os,
+                        opt_bf.as_deref(),
+                        &rec,
+                        &mut seen_web_index,
+                        &mut seen_title_tags,
+                    )?;
+                    strip_dups(
+                        &mut enc_rec,
+                        &mut seen_app_meta,
+                        &mut seen_title_ciphers,
+                        &mut seen_url_ciphers,
+                    );
+                    let item_len = serde_json::to_string(&enc_rec)
+                        .map(|s| s.len())
+                        .unwrap_or(512);
+                    if (!bounded.is_empty() || !source_chunks.is_empty())
+                        && total_approx_bytes + item_len > MAX_BATCH_JSON_BYTES
+                    {
+                        break;
+                    }
+                    total_approx_bytes += item_len + 2;
+                    assigned_ids.push(rec.record_id().to_string());
+                    bounded.push(enc_rec);
+                }
+                if !bounded.is_empty() {
+                    let bid = new_batch_id();
+                    store
+                        .assign_batch_id(&bid, &assigned_ids)
+                        .map_err(|e| format!("assign_batch_id: {e}"))?;
+                    source_chunks.push((bid, sid, opt_bf, bounded));
+                }
+            }
+        }
+
+        if source_chunks.is_empty() {
+            return Ok(None);
+        }
+
+        let is_paused = store
+            .get_pause_state()
+            .map(|p| p.is_paused)
+            .unwrap_or(false);
+        let pause_status = if is_paused { "paused" } else { "ok" };
+
+        let mut batches = Vec::with_capacity(source_chunks.len());
+        let mut items = Vec::with_capacity(source_chunks.len());
+        let mut total_records = 0usize;
+        let mut host_cov_opt = Some(host_coverage);
+
+        for (bid, sid, opt_bf, enc_records) in source_chunks {
+            let (source_type, source_name, browser_tag, eff_coverage) = if sid == host_source_id {
+                (None, None, None, host_cov_opt.take().unwrap_or_default())
+            } else {
+                let local_info = store.get_local_browser_source(&sid).ok().flatten();
+                let bf = local_info
+                    .as_ref()
+                    .map(|i| i.browser_family.clone())
+                    .or(opt_bf);
+                let btag = bf.as_deref().map(|b| keyring.browser_tag_hex(b));
+                let through_at = local_info.as_ref().map(|i| i.last_through_at).unwrap_or(0);
+                let cov = if through_at > 0 {
+                    vec![
+                        CoverageUpdate {
+                            stream_kind: "web_session".to_string(),
+                            through_at,
+                            status: pause_status.to_string(),
+                        },
+                        CoverageUpdate {
+                            stream_kind: "web_visit".to_string(),
+                            through_at: (through_at - 5_000).max(0),
+                            status: pause_status.to_string(),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                (
+                    Some("browser_ext".to_string()),
+                    Some("browser_ext".to_string()),
+                    btag,
+                    cov,
+                )
+            };
+
+            let rec_count = enc_records.len();
+            total_records += rec_count;
+            items.push(PreparedMultiBatchItem {
+                batch_id: bid.clone(),
+                source_id: sid.clone(),
+                record_count: rec_count,
+            });
+            batches.push(MultiSourceBatchItem {
+                sync_mode: Some(sync_mode.to_string()),
+                batch_id: bid,
+                source_id: sid,
+                source_type,
+                source_name,
+                browser_tag,
+                records: enc_records,
+                coverage: eff_coverage,
+            });
+        }
+
+        let req = EncryptedMultiBatchRequest {
+            schema_version: INGEST_SCHEMA_VERSION,
+            sync_mode: sync_mode.to_string(),
+            batches,
+        };
+        let body_json =
+            serde_json::to_string(&req).map_err(|e| format!("serialize multi batch: {e}"))?;
+
+        Ok(Some(PreparedMultiHttpRequest {
+            items,
+            total_records,
+            body_json,
+        }))
+    }
+
+    pub fn apply_multi_ingest_ack(
+        store: &LocalStore,
+        expected_items: &[PreparedMultiBatchItem],
+        response_json: &str,
+        now_ms: i64,
+    ) -> Result<MultiIngestBatchResponse, String> {
+        let resp: MultiIngestBatchResponse = serde_json::from_str(response_json)
+            .map_err(|e| format!("parse multi ingest ack: {e}"))?;
+        if resp.results.len() != expected_items.len() {
+            return Err(format!(
+                "multi-batch result length mismatch: expected {}, got {}",
+                expected_items.len(),
+                resp.results.len()
+            ));
+        }
+        for (exp, got) in expected_items.iter().zip(resp.results.iter()) {
+            if got.batch_id != exp.batch_id {
+                return Err(format!(
+                    "batch_id mismatch: expected {}, got {}",
+                    exp.batch_id, got.batch_id
+                ));
+            }
+            if got.status != "committed" && got.status != "already_committed" {
+                return Err(format!("unexpected batch status: {}", got.status));
+            }
+            if got.accepted_count + got.rejected.len() != exp.record_count {
+                return Err(format!(
+                    "count mismatch on batch {}: accepted({}) + rejected({}) != sent({})",
+                    exp.batch_id,
+                    got.accepted_count,
+                    got.rejected.len(),
+                    exp.record_count
+                ));
+            }
+            store
+                .finalize_committed_batch(&exp.batch_id, &got.rejected, now_ms)
+                .map_err(|e| format!("finalize_committed_batch: {e}"))?;
+        }
+        Ok(resp)
+    }
+
     /// Encrypt pending metadata mutations (`categories`, `apps_meta`, `domains_meta`)
     /// into zero-knowledge `POST /v1/sync/push-meta` payload.
     pub fn prepare_meta_push(
@@ -977,6 +1270,16 @@ impl SansIoSync {
         base_url: &str,
         exclude_source_id: Option<&str>,
     ) -> Result<String, String> {
+        Self::build_pull_url_with_opts(store, base_url, exclude_source_id, 0, false)
+    }
+
+    pub fn build_pull_url_with_opts(
+        store: &LocalStore,
+        base_url: &str,
+        exclude_source_id: Option<&str>,
+        now_ms: i64,
+        include_storage: bool,
+    ) -> Result<String, String> {
         let since_batch = store
             .get_kv("last_pull_batch_seq")
             .map_err(|e| e.to_string())?
@@ -992,6 +1295,14 @@ impl SansIoSync {
             "{}/v1/sync/pull?since_batch_seq={since_batch}&since_meta_seq={since_meta}",
             base_url.trim_end_matches('/')
         );
+        // Fast cold-start catchup: local SQLite cache only retains 30 days, so skip >31-day batches!
+        if since_batch == 0 && now_ms > 31 * 86_400_000 {
+            let min_ts = now_ms - 31 * 86_400_000;
+            url.push_str(&format!("&min_ts={min_ts}"));
+        }
+        if include_storage {
+            url.push_str("&include_storage=1");
+        }
         if let Some(ex) = exclude_source_id.filter(|s| !s.is_empty()) {
             url.push_str("&exclude_source_id=");
             url.push_str(ex);
@@ -1163,6 +1474,10 @@ impl SansIoSync {
             .apply_decrypted_remote_delta(&dec_delta, now_ms)
             .map_err(|e| format!("apply_decrypted_remote_delta: {e}"))?;
 
+        if let Some(ref cs) = raw_delta.cloud_storage {
+            save_cached_cloud_storage(store, cs);
+        }
+
         Ok(AppliedPullSummary {
             records_applied: count,
             has_more_batches: dec_delta.has_more_batches,
@@ -1185,6 +1500,35 @@ impl SansIoSync {
         origin_kind: Option<u8>,
         limit: usize,
     ) -> String {
+        Self::build_cloud_history_search_url_v2(
+            keyring,
+            base_url,
+            from_ms,
+            to_ms,
+            kind,
+            query,
+            domain,
+            origin_kind,
+            limit,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_cloud_history_search_url_v2(
+        keyring: &E2eeKeyring,
+        base_url: &str,
+        from_ms: i64,
+        to_ms: i64,
+        kind: &str, // "all" | "web" | "app"
+        query: Option<&str>,
+        domain: Option<&str>,
+        origin_kind: Option<u8>,
+        limit: usize,
+        stream_blobs: bool,
+        skip_r2: bool,
+    ) -> String {
         let fetch_limit = (limit.clamp(1, 250) * 3).min(500);
         let clean_kind = match kind.trim().to_ascii_lowercase().as_str() {
             "web" => "web",
@@ -1195,6 +1539,12 @@ impl SansIoSync {
             "{}/v1/history/search?from={from_ms}&to={to_ms}&kind={clean_kind}&limit={fetch_limit}",
             base_url.trim_end_matches('/')
         );
+        if stream_blobs {
+            url.push_str("&stream_blobs=1");
+        }
+        if skip_r2 {
+            url.push_str("&skip_r2=1");
+        }
         if let Some(ok) = origin_kind {
             url.push_str(&format!("&origin_kind={ok}"));
         }
@@ -1382,11 +1732,70 @@ impl SansIoSync {
         Ok((web_out, app_out, parsed.r2_partitions_scanned))
     }
 
+    pub fn extract_matched_manifests_from_search_response(
+        resp_json: &str,
+    ) -> Vec<ColdManifestDescriptor> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            matched_manifests: Vec<ColdManifestDescriptor>,
+        }
+        serde_json::from_str::<Envelope>(resp_json)
+            .map(|e| e.matched_manifests)
+            .unwrap_or_default()
+    }
+
+    pub fn parse_archive_manifests_response(
+        resp_json: &str,
+    ) -> Result<Vec<ColdManifestDescriptor>, String> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            manifests: Vec<ColdManifestDescriptor>,
+        }
+        serde_json::from_str::<Envelope>(resp_json)
+            .map(|e| e.manifests)
+            .map_err(|e| format!("parse archive manifests: {e}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn merge_and_enrich_cloud_history(
         store: &LocalStore,
         keyring: Option<&E2eeKeyring>,
         resp_json: Option<&str>,
+        from_ms: i64,
+        to_ms: i64,
+        kind: &str,
+        query: Option<&str>,
+        domain: Option<&str>,
+        origin_kind: Option<u8>,
+        tz: chrono_tz::Tz,
+        day_cutoff_hour: u8,
+        limit: usize,
+    ) -> Result<UnifiedHistorySearchResponse, String> {
+        Self::merge_and_enrich_cloud_history_with_psta(
+            store,
+            keyring,
+            resp_json,
+            &[],
+            from_ms,
+            to_ms,
+            kind,
+            query,
+            domain,
+            origin_kind,
+            tz,
+            day_cutoff_hour,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_and_enrich_cloud_history_with_psta(
+        store: &LocalStore,
+        keyring: Option<&E2eeKeyring>,
+        resp_json: Option<&str>,
+        cold_psta_blobs: &[Vec<u8>],
         from_ms: i64,
         to_ms: i64,
         kind: &str,
@@ -1417,23 +1826,71 @@ impl SansIoSync {
             });
         };
 
-        let (cloud_web, cloud_apps, r2_partitions_scanned) =
+        let (cloud_web, cloud_apps, server_r2_scanned) =
             Self::decrypt_cloud_history_response(ring, json, query, domain, limit)?;
+        let r2_partitions_scanned = server_r2_scanned + cold_psta_blobs.len();
 
         let kind_norm = kind.trim().to_ascii_lowercase();
         let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
         let include_web = kind_norm != "app";
         let include_app =
             kind_norm != "web" && !has_domain && (origin_kind.is_none() || origin_kind == Some(0));
+        let raw_scan_cap = (limit * 12).clamp(300, 4000);
 
         let mut web_seen = HashSet::new();
         let mut merged_web = Vec::new();
+        let mut app_seen = HashSet::new();
+        let mut merged_apps = Vec::new();
+
         if include_web {
             for w in cloud_web {
                 if web_seen.insert(w.record_id.clone()) {
                     merged_web.push(w);
                 }
             }
+        }
+        if include_app {
+            for a in cloud_apps {
+                if app_seen.insert(a.record_id.clone()) {
+                    merged_apps.push(a);
+                }
+            }
+        }
+
+        // Streamed zero-Worker-CPU cold `PSTA v1` partitions
+        for blob in cold_psta_blobs {
+            let need_web = include_web && merged_web.len() < limit * 2;
+            let need_app = include_app && merged_apps.len() < raw_scan_cap;
+            if !need_web && !need_app {
+                break;
+            }
+            if let Ok((p_web, p_app)) = search_psta_v1_decrypted(
+                blob,
+                ring,
+                from_ms,
+                to_ms,
+                need_web,
+                need_app,
+                query,
+                domain,
+                origin_kind,
+                limit,
+                raw_scan_cap,
+            ) {
+                for w in p_web {
+                    if web_seen.insert(w.record_id.clone()) {
+                        merged_web.push(w);
+                    }
+                }
+                for a in p_app {
+                    if app_seen.insert(a.record_id.clone()) {
+                        merged_apps.push(a);
+                    }
+                }
+            }
+        }
+
+        if include_web {
             let local_web = store
                 .query_web_visits(from_ms, to_ms, query, domain, origin_kind, limit)
                 .map_err(|e| e.to_string())?;
@@ -1444,15 +1901,7 @@ impl SansIoSync {
             }
         }
 
-        let mut app_seen = HashSet::new();
-        let mut merged_apps = Vec::new();
         if include_app {
-            for a in cloud_apps {
-                if app_seen.insert(a.record_id.clone()) {
-                    merged_apps.push(a);
-                }
-            }
-            let raw_scan_cap = (limit * 12).clamp(300, 4000);
             let local_apps = store
                 .query_titled_app_sessions(from_ms, to_ms, raw_scan_cap)
                 .map_err(|e| e.to_string())?;
@@ -1636,6 +2085,48 @@ impl SansIoSync {
             };
             out_lines.push(plain_json.to_string());
         }
+        Ok(out_lines.join("\n"))
+    }
+
+    /// Merge decrypted cold `PSTA v1` blobs + hot D1 encrypted NDJSON into deduplicated plaintext NDJSON.
+    pub fn merge_hybrid_export_ndjson(
+        keyring: &E2eeKeyring,
+        hot_encrypted_ndjson: &str,
+        cold_psta_blobs: &[Vec<u8>],
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<String, String> {
+        let mut seen = HashSet::new();
+        let mut out_lines = Vec::new();
+
+        for blob in cold_psta_blobs {
+            for (dedupe_key, line) in
+                decode_psta_v1_to_plain_ndjson_lines(blob, keyring, from_ms, to_ms)?
+            {
+                if seen.insert(dedupe_key) {
+                    out_lines.push(line);
+                }
+            }
+        }
+
+        let hot_plain = Self::decrypt_cloud_export_ndjson(keyring, hot_encrypted_ndjson)?;
+        for line in hot_plain.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let sid = val.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+                let rid = val.get("record_id").and_then(|v| v.as_str()).unwrap_or("");
+                let key = format!("{kind}|{sid}|{rid}");
+                if !seen.insert(key) {
+                    continue;
+                }
+            }
+            out_lines.push(trimmed.to_string());
+        }
+
         Ok(out_lines.join("\n"))
     }
 }

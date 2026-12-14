@@ -8,6 +8,13 @@ pub struct HttpResponse {
     pub etag: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HttpBytesResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub etag: Option<String>,
+}
+
 pub fn url_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.as_bytes() {
@@ -23,13 +30,27 @@ pub fn url_encode_component(input: &str) -> String {
     out
 }
 
-#[cfg(windows)]
 pub fn send_https_request(
     method: &str,
     full_url: &str,
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<HttpResponse, String> {
+    let raw = send_https_request_bytes(method, full_url, headers, body.map(str::as_bytes))?;
+    Ok(HttpResponse {
+        status: raw.status,
+        body: String::from_utf8_lossy(&raw.bytes).to_string(),
+        etag: raw.etag,
+    })
+}
+
+#[cfg(windows)]
+pub fn send_https_request_bytes(
+    method: &str,
+    full_url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<HttpBytesResponse, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Networking::WinHttp::{
@@ -105,7 +126,7 @@ pub fn send_https_request(
             .map(|(k, v)| format!("{k}: {v}\r\n"))
             .collect::<String>();
         let header_w = to_wide(&header_block);
-        let body_bytes = body.unwrap_or("").as_bytes();
+        let body_bytes = body.unwrap_or(&[]);
 
         let sent = WinHttpSendRequest(
             req,
@@ -187,20 +208,20 @@ pub fn send_https_request(
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
 
-        Ok(HttpResponse {
+        Ok(HttpBytesResponse {
             status: status_code as u16,
-            body: String::from_utf8_lossy(&resp_bytes).to_string(),
+            bytes: resp_bytes,
             etag,
         })
     }
 }
 
 #[cfg(not(windows))]
-pub fn send_https_request(
+pub fn send_https_request_bytes(
     _method: &str,
     _full_url: &str,
     _headers: &[(&str, &str)],
-    _body: Option<&str>,
-) -> Result<HttpResponse, String> {
+    _body: Option<&[u8]>,
+) -> Result<HttpBytesResponse, String> {
     Err("WinHTTP only available on Windows".to_string())
 }

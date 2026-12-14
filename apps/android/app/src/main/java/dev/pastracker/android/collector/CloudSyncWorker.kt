@@ -44,6 +44,8 @@ class CloudSyncWorker(
 
     companion object {
         const val SECRET_E2EE_MASTER_KEY = "e2ee_master_key"
+        const val SECRET_CF_ANALYTICS_TOKEN = "cf_analytics_token"
+        private const val CF_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -182,6 +184,9 @@ class CloudSyncWorker(
                     }
                 }
 
+                // Piggyback zero-cost Cloudflare GraphQL Analytics refresh if configured
+                runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
+
                 val msg = buildList {
                     add("送信 ${pushedRecords}件")
                     if (pushedMeta > 0) add("設定 ${pushedMeta}件")
@@ -249,6 +254,7 @@ class CloudSyncWorker(
                 }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
             }
 
+            val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint)
             val masterKey = loadOrInitMasterKey(context)
             val fromMs = if (days <= 0) 0L else nowMs - days.coerceIn(1, 3650).toLong() * 86_400_000L
             val toMs = nowMs + 60_000L
@@ -261,7 +267,7 @@ class CloudSyncWorker(
                 query,
                 160,
             )
-            if (searchUrl.isEmpty()) {
+            if (baseUrl.isEmpty() || searchUrl.isEmpty()) {
                 return runCatching {
                     JSONObject(
                         NativeBridge.nativeSearchUnifiedHistoryLocalJson(
@@ -297,8 +303,35 @@ class CloudSyncWorker(
                         ),
                     )
                 } else {
+                    // Stream & cache cold PSTA v1 blobs into 32 MB local SQLite LRU cache (0 ms Worker CPU!)
+                    val manifestsArr = runCatching { JSONObject(respBody).optJSONArray("matched_manifests") }.getOrNull()
+                    if (manifestsArr != null) {
+                        for (i in 0 until manifestsArr.length()) {
+                            val m = manifestsArr.optJSONObject(i) ?: continue
+                            val mid = m.optString("manifest_id", "")
+                            val sha = m.optString("sha256_hex", "")
+                            if (mid.isEmpty()) continue
+                            if (!NativeBridge.nativeHasCachedPstaBlob(dbPath, mid, sha, nowMs)) {
+                                val encMid = java.net.URLEncoder.encode(mid, "UTF-8")
+                                val blobReq = Request.Builder()
+                                    .url("$baseUrl/v1/archive/blob/$encMid")
+                                    .header("Authorization", "Bearer $appSyncToken")
+                                    .get()
+                                    .build()
+                                httpClient.newCall(blobReq).execute().use { bResp ->
+                                    if (bResp.isSuccessful) {
+                                        val bytes = bResp.body?.bytes()
+                                        if (bytes != null && bytes.isNotEmpty()) {
+                                            NativeBridge.nativePutCachedPstaBlob(dbPath, mid, sha, bytes, nowMs)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     JSONObject(
-                        NativeBridge.nativeMergeCloudHistorySearchJson(
+                        NativeBridge.nativeMergeCloudHistoryWithCachedPstaJson(
                             dbPath,
                             masterKey,
                             respBody,
@@ -308,6 +341,7 @@ class CloudSyncWorker(
                             query,
                             dayCutoffHour,
                             160,
+                            nowMs,
                         ),
                     )
                 }
@@ -325,6 +359,54 @@ class CloudSyncWorker(
                     )
                 }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
             }
+        }
+
+        fun getCachedCloudflareUsageReport(context: Context): JSONObject {
+            val dbPath = PastrackerApplication.dbPath(context)
+            val hasTok = !KeystoreVault.loadSecret(context, SECRET_CF_ANALYTICS_TOKEN).isNullOrBlank()
+            val nowMs = System.currentTimeMillis()
+            return runCatching {
+                JSONObject(NativeBridge.nativeGetCachedCfUsageReportJson(dbPath, hasTok, nowMs))
+            }.getOrElse { JSONObject() }
+        }
+
+        fun fetchCloudflareUsageReport(context: Context, forceRefresh: Boolean): JSONObject {
+            val dbPath = PastrackerApplication.dbPath(context)
+            val nowMs = System.currentTimeMillis()
+            val token = KeystoreVault.loadSecret(context, SECRET_CF_ANALYTICS_TOKEN)?.trim()?.takeIf { it.isNotEmpty() }
+            val cfg = runCatching {
+                JSONObject(NativeBridge.nativeGetCfMonitorConfigJson(dbPath, token != null))
+            }.getOrNull()
+            val accountId = cfg?.optString("account_id", "")?.trim().orEmpty()
+
+            if (token == null || accountId.isEmpty()) {
+                return getCachedCloudflareUsageReport(context)
+            }
+            if (!forceRefresh && !NativeBridge.nativeShouldRefreshCfUsage(dbPath, nowMs)) {
+                return getCachedCloudflareUsageReport(context)
+            }
+
+            val gqlReqBody = NativeBridge.nativeBuildCfGraphqlRequestJson(accountId, nowMs)
+            if (gqlReqBody.isEmpty()) {
+                return getCachedCloudflareUsageReport(context)
+            }
+
+            return runCatching {
+                val req = Request.Builder()
+                    .url(CF_GRAPHQL_ENDPOINT)
+                    .header("Authorization", "Bearer $token")
+                    .post(gqlReqBody.toRequestBody(JSON_MEDIA))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.isNotEmpty()) {
+                        val applied = NativeBridge.nativeApplyCfGraphqlResponseJson(dbPath, body, true, nowMs)
+                        if (applied.isNotEmpty()) JSONObject(applied) else getCachedCloudflareUsageReport(context)
+                    } else {
+                        getCachedCloudflareUsageReport(context)
+                    }
+                }
+            }.getOrElse { getCachedCloudflareUsageReport(context) }
         }
     }
 }

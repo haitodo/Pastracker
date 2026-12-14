@@ -3,6 +3,7 @@
 pub const CRED_INGEST_TOKEN_KEY: &str = "Pastracker:Windows:IngestToken";
 pub const CRED_APP_SYNC_TOKEN_KEY: &str = "Pastracker:Windows:AppSyncToken";
 pub const CRED_E2EE_MASTER_KEY: &str = "Pastracker:Windows:E2eeMasterKey";
+pub const CRED_CF_ANALYTICS_TOKEN_KEY: &str = "Pastracker:Windows:CfAnalyticsToken";
 
 /// Load the E2EE master key from Windows Credential Manager (DPAPI), or auto-generate & persist
 /// a fresh 256-bit `pst_e2ee_*` master key on first run so E2EE works out-of-the-box.

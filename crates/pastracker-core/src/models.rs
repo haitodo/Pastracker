@@ -394,6 +394,30 @@ pub struct EncryptedBatchRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiSourceBatchItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_mode: Option<String>,
+    pub batch_id: String,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_tag: Option<String>,
+    pub records: Vec<EncryptedIngestRecord>,
+    #[serde(default)]
+    pub coverage: Vec<CoverageUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedMultiBatchRequest {
+    pub schema_version: u32,
+    pub sync_mode: String,
+    pub batches: Vec<MultiSourceBatchItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalBrowserSourceInfo {
     pub source_id: String,
     pub browser_family: String,
@@ -420,6 +444,27 @@ pub struct IngestBatchResponse {
     pub rejected: Vec<RejectedRecordInfo>,
     #[serde(default)]
     pub next_sync_after_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiIngestBatchResponse {
+    pub results: Vec<IngestBatchResponse>,
+    #[serde(default)]
+    pub next_sync_after_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColdManifestDescriptor {
+    pub manifest_id: String,
+    #[serde(default)]
+    pub partition_day: String,
+    #[serde(default)]
+    pub partition_ym: String,
+    pub min_start_at: i64,
+    pub max_end_at: i64,
+    pub record_count: usize,
+    pub compressed_size: usize,
+    pub sha256_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

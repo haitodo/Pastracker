@@ -159,4 +159,59 @@ object NativeBridge {
     ): String
 
     external fun nativeGetSyncStatusJson(dbPath: String): String
+
+    external fun nativeHasCachedPstaBlob(
+        dbPath: String,
+        manifestId: String,
+        sha256Hex: String,
+        nowMs: Long,
+    ): Boolean
+
+    external fun nativePutCachedPstaBlob(
+        dbPath: String,
+        manifestId: String,
+        sha256Hex: String,
+        blobBytes: ByteArray,
+        nowMs: Long,
+    ): Boolean
+
+    external fun nativeMergeCloudHistoryWithCachedPstaJson(
+        dbPath: String,
+        masterKey: String,
+        respJson: String,
+        fromMs: Long,
+        toMs: Long,
+        kind: String,
+        query: String,
+        dayCutoffHour: Int,
+        limit: Int,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetCfMonitorConfigJson(dbPath: String, hasApiToken: Boolean): String
+
+    external fun nativeSaveCfMonitorConfig(
+        dbPath: String,
+        accountId: String,
+        d1DbId: String?,
+        r2BucketName: String?,
+        workerScriptName: String?,
+    ): String
+
+    external fun nativeShouldRefreshCfUsage(dbPath: String, nowMs: Long): Boolean
+
+    external fun nativeBuildCfGraphqlRequestJson(accountId: String, nowMs: Long): String
+
+    external fun nativeApplyCfGraphqlResponseJson(
+        dbPath: String,
+        respJson: String,
+        hasApiToken: Boolean,
+        nowMs: Long,
+    ): String
+
+    external fun nativeGetCachedCfUsageReportJson(
+        dbPath: String,
+        hasApiToken: Boolean,
+        nowMs: Long,
+    ): String
 }

@@ -28,9 +28,10 @@ use crate::presets::{
 use crate::privacy::PrivacyEngine;
 use crate::sync::{DecryptedPullDelta, PendingMetaMutationRow};
 
-const LOCAL_DB_SCHEMA_VERSION: i32 = 9;
+const LOCAL_DB_SCHEMA_VERSION: i32 = 10;
 pub const LOCAL_CACHE_RETENTION_MS: i64 = 30 * 86_400_000;
 pub const LIVE_WEB_SESSION_STALE_MS: i64 = 390_000; // 6.5m cap (5m MV3 checkpoint + 90s grace)
+pub const MAX_CACHED_PSTA_BYTES: i64 = 32 * 1024 * 1024; // 32 MB local LRU cache for cold PSTA v1 blobs
 
 pub struct LocalStore {
     conn: Connection,
@@ -83,7 +84,7 @@ impl LocalStore {
     }
 
     fn migrate(tx: &rusqlite::Transaction<'_>, ver: i32) -> rusqlite::Result<()> {
-        if ver > 0 && ver < LOCAL_DB_SCHEMA_VERSION {
+        if ver > 0 && ver < 9 {
             tx.execute_batch(
                 "
                 DROP TABLE IF EXISTS sync_state;
@@ -283,6 +284,16 @@ impl LocalStore {
                     is_continued INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (source_id, start_at, record_id)
                 ) WITHOUT ROWID;
+
+                -- 32 MB LRU cache for downloaded cold R2 PSTA v1 binary partitions
+                CREATE TABLE IF NOT EXISTS cached_psta_blobs (
+                    manifest_id      TEXT PRIMARY KEY,
+                    sha256_hex       TEXT NOT NULL,
+                    byte_size        INTEGER NOT NULL,
+                    last_accessed_at INTEGER NOT NULL,
+                    data             BLOB NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS idx_cached_psta_lru ON cached_psta_blobs(last_accessed_at ASC);
                 ",
             )?;
         Ok(())
@@ -1239,6 +1250,191 @@ impl LocalStore {
             return Ok(None);
         }
         Ok(Some((target_sid, opt_bf, records)))
+    }
+
+    pub fn load_inflight_batches_all(
+        &self,
+        default_source_id: &str,
+        max_batches: usize,
+    ) -> rusqlite::Result<Vec<(String, String, Option<String>, Vec<IngestRecord>)>> {
+        let mut head_stmt = self.conn.prepare_cached(
+            "SELECT assigned_batch_id, MIN(COALESCE(source_id, '')), MAX(browser_family)
+             FROM pending_logs
+             WHERE assigned_batch_id IS NOT NULL
+             GROUP BY assigned_batch_id
+             ORDER BY MIN(timestamp_ms) ASC
+             LIMIT ?1",
+        )?;
+        let heads: Vec<(String, String, Option<String>)> = head_stmt
+            .query_map([max_batches as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(heads.len());
+        let mut rec_stmt = self.conn.prepare_cached(
+            "SELECT payload_json FROM pending_logs WHERE assigned_batch_id = ?1 ORDER BY timestamp_ms ASC",
+        )?;
+        for (bid, raw_sid, opt_bf) in heads {
+            let eff_sid = if raw_sid.trim().is_empty() {
+                default_source_id.to_string()
+            } else {
+                raw_sid
+            };
+            let mut records = Vec::new();
+            for row in rec_stmt.query_map([&bid], |r| r.get::<_, String>(0))? {
+                if let Ok(rec) = serde_json::from_str::<IngestRecord>(&row?) {
+                    records.push(rec);
+                }
+            }
+            if !records.is_empty() {
+                out.push((bid, eff_sid, opt_bf, records));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Coalesce up to `max_sources` distinct sources (e.g. `windows_os` + local browser extensions)
+    /// in a single read pass so `/v2/ingest` uploads all sources in 1 HTTP roundtrip!
+    pub fn take_unassigned_pending_multi_source(
+        &self,
+        default_source_id: &str,
+        max_sources: usize,
+        limit_per_source: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, Vec<IngestRecord>)>> {
+        let mut src_stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(NULLIF(source_id, ''), ?1) AS eff_sid, MAX(browser_family)
+             FROM pending_logs
+             WHERE assigned_batch_id IS NULL
+             GROUP BY eff_sid
+             ORDER BY CASE WHEN eff_sid = ?1 THEN 0 ELSE 1 END ASC, MIN(timestamp_ms) ASC
+             LIMIT ?2",
+        )?;
+        let sources: Vec<(String, Option<String>)> = src_stmt
+            .query_map(params![default_source_id, max_sources as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(sources.len());
+        let mut rec_stmt = self.conn.prepare_cached(
+            "SELECT payload_json FROM pending_logs
+             WHERE assigned_batch_id IS NULL
+               AND COALESCE(NULLIF(source_id, ''), ?1) = ?2
+             ORDER BY timestamp_ms ASC
+             LIMIT ?3",
+        )?;
+        for (sid, opt_bf) in sources {
+            let mut records = Vec::new();
+            for row in rec_stmt.query_map(params![default_source_id, &sid, limit_per_source as i64], |r| {
+                r.get::<_, String>(0)
+            })? {
+                if let Ok(rec) = serde_json::from_str::<IngestRecord>(&row?) {
+                    records.push(rec);
+                }
+            }
+            if !records.is_empty() {
+                out.push((sid, opt_bf, records));
+            }
+        }
+        Ok(out)
+    }
+
+    // ---------- Local 32 MB LRU Cache for Cold PSTA v1 Archive Blobs ----------
+
+    pub fn get_cached_psta_blob(
+        &self,
+        manifest_id: &str,
+        expected_sha256_hex: &str,
+        now_ms: i64,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let row: Option<(String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT sha256_hex, data FROM cached_psta_blobs WHERE manifest_id = ?1",
+                [manifest_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((sha, data)) = row else {
+            return Ok(None);
+        };
+        if !expected_sha256_hex.trim().is_empty()
+            && !sha.eq_ignore_ascii_case(expected_sha256_hex.trim())
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM cached_psta_blobs WHERE manifest_id = ?1",
+                [manifest_id],
+            );
+            return Ok(None);
+        }
+        let _ = self.conn.execute(
+            "UPDATE cached_psta_blobs SET last_accessed_at = ?1 WHERE manifest_id = ?2",
+            params![now_ms, manifest_id],
+        );
+        Ok(Some(data))
+    }
+
+    pub fn put_cached_psta_blob(
+        &self,
+        manifest_id: &str,
+        sha256_hex: &str,
+        data: &[u8],
+        now_ms: i64,
+    ) -> rusqlite::Result<()> {
+        if data.len() as i64 > MAX_CACHED_PSTA_BYTES / 2 {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO cached_psta_blobs (manifest_id, sha256_hex, byte_size, last_accessed_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(manifest_id) DO UPDATE SET
+               sha256_hex = excluded.sha256_hex,
+               byte_size = excluded.byte_size,
+               last_accessed_at = excluded.last_accessed_at,
+               data = excluded.data",
+            params![
+                manifest_id,
+                sha256_hex.trim().to_ascii_lowercase(),
+                data.len() as i64,
+                now_ms,
+                data
+            ],
+        )?;
+
+        let mut total_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(byte_size), 0) FROM cached_psta_blobs",
+            [],
+            |r| r.get(0),
+        )?;
+        if total_bytes > MAX_CACHED_PSTA_BYTES {
+            let victims: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT manifest_id, byte_size FROM cached_psta_blobs
+                     WHERE manifest_id != ?1
+                     ORDER BY last_accessed_at ASC",
+                )?;
+                let iter = stmt.query_map([manifest_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            };
+            for (vid, sz) in victims {
+                if total_bytes <= MAX_CACHED_PSTA_BYTES {
+                    break;
+                }
+                tx.execute(
+                    "DELETE FROM cached_psta_blobs WHERE manifest_id = ?1",
+                    [&vid],
+                )?;
+                total_bytes -= sz;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---------- Local Native Messaging Browser Sources & Live Web Sessions ----------

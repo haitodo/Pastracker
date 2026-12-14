@@ -302,6 +302,7 @@ export interface LocalSystemStatus {
 export interface CloudArchiveStatus {
   r2_enabled: boolean;
   hot_retention_days: number;
+  d1_size_bytes?: number;
   d1_hot_counts: {
     app_session: number;
     web_session: number;
@@ -314,6 +315,11 @@ export interface CloudArchiveStatus {
   r2_compressed_bytes: number;
   r2_oldest_ym: string | null;
   r2_newest_ym: string | null;
+  r2_oldest_day?: string | null;
+  r2_newest_day?: string | null;
+  r2_hard_cap_bytes?: number;
+  r2_cap_reached?: boolean;
+  r2_cap_reason?: string | null;
 }
 
 export interface CloudArchiveRunResult {
@@ -321,6 +327,96 @@ export interface CloudArchiveRunResult {
   hot_retention_days: number;
   archived_partitions: number;
   archived_records: number;
+  gc_deleted_pages?: number;
+  gc_deleted_titles?: number;
+  pruned_batches?: number;
+  r2_cap_reached?: boolean;
+  r2_cap_reason?: string | null;
+}
+
+// ---------- Cloudflare Official GraphQL Free Tier Usage Monitor ----------
+
+export type CfQuotaStatusLevel = "ok" | "notice" | "warning" | "critical";
+
+export interface CloudflareMonitorConfig {
+  account_id: string;
+  has_api_token: boolean;
+  d1_database_id?: string | null;
+  r2_bucket_name?: string | null;
+  worker_script_name?: string | null;
+  billable_enabled: boolean;
+}
+
+export interface CloudflareQuotaMetric {
+  id: string;
+  service: "D1" | "R2" | "Workers" | string;
+  label: string;
+  unit: "rows" | "bytes" | "ops" | "requests" | string;
+  reset_cycle: "daily_utc" | "monthly_utc" | "none" | string;
+  account_used: number;
+  pastracker_used: number;
+  free_limit: number;
+  usage_pct: number;
+  pastracker_pct: number;
+  projected_end_used?: number | null;
+  projected_end_pct?: number | null;
+  estimated_hours_to_limit?: number | null;
+  overage_policy: "hard_stop" | "payg_guarded" | string;
+  estimated_overage_usd: number;
+  status: CfQuotaStatusLevel;
+}
+
+export interface CfWorkersCpuMetric {
+  script_name: string | null;
+  cpu_p50_ms: number;
+  cpu_p99_ms: number;
+  cpu_limit_ms: number;
+  errors_today: number;
+  subrequests_today: number;
+  status: CfQuotaStatusLevel;
+}
+
+export interface CfDailyUsagePoint {
+  date: string;
+  d1_rows_read: number;
+  d1_rows_written: number;
+  pastracker_rows_read: number;
+  pastracker_rows_written: number;
+  d1_storage_bytes: number;
+  r2_storage_bytes: number;
+}
+
+export interface CfBillableSummary {
+  fetched_at: number;
+  current_period_usd: number;
+  item_count: number;
+  period_start?: string | null;
+  period_end?: string | null;
+}
+
+export interface CfQuotaAlert {
+  level: CfQuotaStatusLevel;
+  metric_id: string;
+  title: string;
+  message: string;
+}
+
+export interface CloudflareUsageReport {
+  source: "graphql" | "worker_ledger_only" | "unconfigured" | string;
+  configured: boolean;
+  account_id_masked?: string | null;
+  fetched_at?: number | null;
+  is_cached: boolean;
+  overall_status: CfQuotaStatusLevel;
+  next_daily_reset_at: number;
+  next_monthly_reset_at: number;
+  metrics: CloudflareQuotaMetric[];
+  workers_cpu?: CfWorkersCpuMetric | null;
+  daily_history_30d: CfDailyUsagePoint[];
+  billable?: CfBillableSummary | null;
+  cloud_storage?: CloudArchiveStatus | null;
+  alerts: CfQuotaAlert[];
+  warnings: string[];
 }
 
 export type HistorySearchKind = "all" | "web" | "app";
@@ -380,7 +476,21 @@ export function formatDurationCompact(sec: number): string {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** Format bytes using Cloudflare's decimal billing units (1 MB = 10^6 B, 1 GB = 10^9 B). */
+export function formatCloudflareBytes(bytes: number): string {
+  if (bytes < 1_000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1_000).toFixed(1)} KB`;
+  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+}
+
+export function formatQuotaValue(value: number, unit: string): string {
+  if (unit === "bytes") return formatCloudflareBytes(value);
+  return Math.round(value).toLocaleString("ja-JP");
 }
 
 export function formatTimestampJa(ts: number | null | undefined): string {

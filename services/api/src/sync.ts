@@ -1,30 +1,39 @@
 import {
+  type ColdManifestDescriptor,
   type EncryptedAppTitleSearchItem,
   coalesceEncryptedAppTitleItems,
-  queryArchivedAppTitles,
-  queryArchivedWebVisits,
+  findMatchingColdManifests,
+  getArchiveStatus,
+  queryArchivedPstaPartitions,
 } from "./r2_archive";
 import {
   type Bloom256,
   type Env,
+  PARTITION_BF_MASK,
   allocateMetaSequenceBlock,
   base64UrlToBytes,
   blobToBytes,
   bytesToBase64Url,
   bytesToHex,
+  chunkArray,
+  decodeIdBlob,
   hexToBytes,
   jsonResponse,
 } from "./types";
 
 /**
- * Zero-knowledge pinpoint delta pull (`GET /v1/sync/pull`):
+ * Zero-knowledge pinpoint delta pull (`GET /v1/sync/pull` & `GET /v2/sync/pull`):
  *   1. `ingest_batches(batch_seq, source_no, min_ts, max_ts)` exact clustered PK window seek
- *   2. Monotonic `meta_seq` cursor across encrypted `categories`, `apps`, and `domains`
- *   3. Unresolved `health_alerts` piggybacked in the same single RTT
+ *   2. Optional `min_ts` fast-forward for cold-start new devices (skips >31d batches already outside local cache)
+ *   3. Monotonic `meta_seq` cursor across encrypted `categories`, `apps`, and `domains`
+ *   4. Unresolved `health_alerts` (+ optional `cloud_storage` summary when `include_storage=1`)
  */
 export async function handleSyncPull(req: Request, env: Env): Promise<Response> {
   const u = new URL(req.url);
   const sinceBatchSeq = Number(u.searchParams.get("since_batch_seq") ?? "0");
+  const minTsFilter = Number(u.searchParams.get("min_ts") ?? "0");
+  const includeStorage = u.searchParams.get("include_storage") === "1";
+
   const excludedSourceIds = new Set<string>();
   for (const single of u.searchParams.getAll("exclude_source_id")) {
     const t = single.trim();
@@ -43,11 +52,11 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
      FROM ingest_batches b
      JOIN sources s ON s.source_no = b.source_no
      JOIN devices d ON d.device_id = s.device_id
-     WHERE b.batch_seq > ?1
+     WHERE b.batch_seq > ?1 AND (?2 <= 0 OR b.max_ts >= ?2)
      ORDER BY b.batch_seq ASC
      LIMIT 101`,
   )
-    .bind(sinceBatchSeq)
+    .bind(sinceBatchSeq, minTsFilter)
     .all<{
       batch_seq: number;
       source_no: number;
@@ -62,6 +71,14 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
   const pageBatches = hasMoreBatches ? batchRows.results.slice(0, 100) : batchRows.results;
 
   let latestBatchSeq = sinceBatchSeq;
+  if (pageBatches.length === 0 && minTsFilter > 0) {
+    const headRow = await env.DB.prepare(`SELECT COALESCE(MAX(batch_seq), 0) AS max_seq FROM ingest_batches`)
+      .first<{ max_seq: number }>();
+    if (headRow && headRow.max_seq > latestBatchSeq) {
+      latestBatchSeq = headRow.max_seq;
+    }
+  }
+
   const windowsBySource = new Map<
     number,
     {
@@ -76,6 +93,9 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
   for (const row of pageBatches) {
     latestBatchSeq = Math.max(latestBatchSeq, row.batch_seq);
     if (excludedSourceIds.has(row.source_id)) continue;
+    const effMin = minTsFilter > 0 ? Math.max(row.min_ts, minTsFilter) : row.min_ts;
+    if (effMin > row.max_ts) continue;
+
     const prev = windowsBySource.get(row.source_no);
     const btagBytes = blobToBytes(row.browser_tag);
     const btagHex = btagBytes ? bytesToHex(btagBytes) : null;
@@ -84,11 +104,11 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         source_id: row.source_id,
         os: row.os,
         browser_tag: btagHex,
-        min_ts: row.min_ts,
+        min_ts: effMin,
         max_ts: row.max_ts,
       });
     } else {
-      prev.min_ts = Math.min(prev.min_ts, row.min_ts);
+      prev.min_ts = Math.min(prev.min_ts, effMin);
       prev.max_ts = Math.max(prev.max_ts, row.max_ts);
     }
   }
@@ -152,7 +172,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         browser_tag: btag ? bytesToHex(btag) : win.browser_tag,
         record: {
           kind: "app_session",
-          record_id: String(r.record_id),
+          record_id: decodeIdBlob(r.record_id),
           app_tag: bytesToHex(appTag),
           browser_tag: btag ? bytesToHex(btag) : undefined,
           enc_app_meta: encIngMeta ? bytesToBase64Url(encIngMeta) : undefined,
@@ -179,7 +199,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         browser_tag: win.browser_tag,
         record: {
           kind: "web_session",
-          record_id: String(r.record_id),
+          record_id: decodeIdBlob(r.record_id),
           browser_tag: win.browser_tag ?? undefined,
           url_tag: bytesToHex(utag),
           domain_tag: bytesToHex(dtag),
@@ -205,7 +225,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         browser_tag: win.browser_tag,
         record: {
           kind: "web_visit",
-          record_id: String(r.record_id),
+          record_id: decodeIdBlob(r.record_id),
           url_tag: bytesToHex(utag),
           domain_tag: bytesToHex(dtag),
           enc_url: bytesToBase64Url(encUrl),
@@ -222,7 +242,11 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         source_id: win.source_id,
         os: win.os,
         browser_tag: win.browser_tag,
-        record: { kind: "device_state", ...r },
+        record: {
+          kind: "device_state",
+          ...r,
+          record_id: decodeIdBlob(r.record_id),
+        },
       });
     }
     for (const r of gapRes.results as Record<string, unknown>[]) {
@@ -230,7 +254,11 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
         source_id: win.source_id,
         os: win.os,
         browser_tag: win.browser_tag,
-        record: { kind: "collection_gap", ...r },
+        record: {
+          kind: "collection_gap",
+          ...r,
+          record_id: decodeIdBlob(r.record_id),
+        },
       });
     }
   }
@@ -317,7 +345,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     ];
   });
 
-  return jsonResponse({
+  const payload: Record<string, unknown> = {
     latest_batch_seq: latestBatchSeq,
     has_more_batches: hasMoreBatches,
     latest_meta_seq: latestMetaSeq,
@@ -326,7 +354,13 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     domains_meta: domainsMeta,
     categories: categoriesMeta,
     health_alerts: alertsRes.results,
-  });
+  };
+
+  if (includeStorage) {
+    payload.cloud_storage = await getArchiveStatus(env);
+  }
+
+  return jsonResponse(payload);
 }
 
 interface EncryptedMetaPushBody {
@@ -354,13 +388,6 @@ interface EncryptedMetaPushBody {
   }>;
 }
 
-/**
- * Zero-knowledge deterministic multi-device metadata sync push (`POST /v1/sync/push-meta`):
- * Resolves offline concurrent edits across Windows PC and Android 17 via:
- *   - Category priority and a separate clock for explicit app names / resets
- *   - Hybrid Logical Timestamp LWW (`excluded.updated_at >= existing.updated_at`)
- *   - Server-assigned monotonic `meta_seq`
- */
 export async function handleSyncPushMeta(req: Request, env: Env): Promise<Response> {
   const body = (await req.json().catch(() => null)) as EncryptedMetaPushBody | null;
   if (!body) {
@@ -520,72 +547,12 @@ function parseBloomQueryParams(u: URL): {
   if (pbitsRaw) {
     for (const part of pbitsRaw.split(",")) {
       const n = Number(part.trim());
-      if (Number.isFinite(n) && n >= 0 && n < 16384) {
-        qPbits.push(n & 0x3fff);
+      if (Number.isFinite(n) && n >= 0 && n <= PARTITION_BF_MASK) {
+        qPbits.push(n & PARTITION_BF_MASK);
       }
     }
   }
   return { qBf, hasBfMask, qPbits };
-}
-
-function buildD1WebVisitsSearchStmt(
-  db: D1Database,
-  sourceNos: readonly number[],
-  fromMs: number,
-  toMs: number,
-  originKind: number | null,
-  domainTagBlob: Uint8Array | null,
-  qBf: Bloom256,
-  hasBfMask: boolean,
-  limit: number,
-): D1PreparedStatement {
-  const binds: unknown[] = [fromMs, toMs, originKind];
-  const whereParts: string[] = [
-    `wv.visited_at >= ?1 AND wv.visited_at < ?2`,
-    `(?3 IS NULL OR wv.origin_kind = ?3)`,
-  ];
-
-  // Dictionary-first subquery optimization: when filtering by Bloom Filter or domain_tag,
-  // resolve matching `page_id`s from the small `web_pages` dictionary first so SQLite seeks
-  // `idx_web_visits_page_time(page_id, visited_at)` directly instead of scanning all hot visits!
-  if (hasBfMask || domainTagBlob) {
-    const subParts: string[] = [];
-    if (domainTagBlob) {
-      binds.push(domainTagBlob);
-      subParts.push(`wp2.domain_tag = ?${binds.length}`);
-    }
-    for (let k = 0; k < 8; k++) {
-      const mask = qBf[k]!;
-      if (mask !== 0) {
-        binds.push(mask);
-        const idx = binds.length;
-        subParts.push(`(wp2.bf${k} & ?${idx}) = ?${idx}`);
-      }
-    }
-    whereParts.unshift(
-      `wv.page_id IN (SELECT wp2.page_id FROM web_pages wp2 WHERE ${subParts.join(" AND ")})`,
-    );
-  } else {
-    const srcPh = sourceNos.map((sno) => {
-      binds.push(sno);
-      return `?${binds.length}`;
-    });
-    whereParts.unshift(`wv.source_no IN (${srcPh.join(",")})`);
-  }
-
-  binds.push(limit);
-  const limitIdx = binds.length;
-  const sql = `
-    SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
-           COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-           wv.visited_at, wv.origin_kind
-    FROM web_visits wv
-    JOIN web_pages wp ON wp.page_id = wv.page_id
-    JOIN sources s ON s.source_no = wv.source_no
-    WHERE ${whereParts.join(" AND ")}
-    ORDER BY wv.visited_at DESC
-    LIMIT ?${limitIdx}`;
-  return db.prepare(sql).bind(...binds);
 }
 
 function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): EncryptedVisitSearchItem[] {
@@ -597,7 +564,7 @@ function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): Encrypt
     if (!utag || !dtag || !encUrl) continue;
     const encTitle = blobToBytes(r.enc_title);
     out.push({
-      record_id: String(r.record_id),
+      record_id: decodeIdBlob(r.record_id),
       source_id: String(r.source_id),
       url_tag: bytesToHex(utag),
       domain_tag: bytesToHex(dtag),
@@ -608,60 +575,6 @@ function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): Encrypt
     });
   }
   return out;
-}
-
-function buildD1AppTitlesSearchStmt(
-  db: D1Database,
-  sourceNos: readonly number[],
-  fromMs: number,
-  toMs: number,
-  qBf: Bloom256,
-  hasBfMask: boolean,
-  rawScanCap: number,
-): D1PreparedStatement {
-  const binds: unknown[] = [fromMs - 86_400_000, toMs, fromMs];
-  const srcPh = sourceNos.map((sno) => {
-    binds.push(sno);
-    return `?${binds.length}`;
-  });
-  const whereParts: string[] = [
-    `a.source_no IN (${srcPh.join(",")})`,
-    `a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3`,
-    `a.title_id IS NOT NULL`,
-  ];
-
-  // Dictionary-first ephemeral integer set filter: scans `app_titles` once rather than joining per session row
-  if (hasBfMask) {
-    const subParts: string[] = [];
-    for (let k = 0; k < 8; k++) {
-      const mask = qBf[k]!;
-      if (mask !== 0) {
-        binds.push(mask);
-        const idx = binds.length;
-        subParts.push(`(at2.bf${k} & ?${idx}) = ?${idx}`);
-      }
-    }
-    whereParts.push(
-      `a.title_id IN (SELECT at2.title_id FROM app_titles at2 WHERE ${subParts.join(" AND ")})`,
-    );
-  }
-
-  binds.push(rawScanCap);
-  const limitIdx = binds.length;
-  const sql = `
-    SELECT a.record_id, s.source_id, d.os,
-           ap.app_tag, ap.enc_ingest_meta,
-           at.title_tag, at.enc_title AS enc_window_title,
-           a.start_at, a.end_at
-    FROM app_sessions a
-    JOIN app_titles at ON at.title_id = a.title_id
-    JOIN apps ap ON ap.app_id = a.app_id
-    JOIN sources s ON s.source_no = a.source_no
-    JOIN devices d ON d.device_id = s.device_id
-    WHERE ${whereParts.join(" AND ")}
-    ORDER BY a.start_at DESC
-    LIMIT ?${limitIdx}`;
-  return db.prepare(sql).bind(...binds);
 }
 
 function decodeD1AppTitleRows(
@@ -677,7 +590,7 @@ function decodeD1AppTitleRows(
     const sAt = Number(r.start_at);
     const eAt = Number(r.end_at);
     out.push({
-      record_id: String(r.record_id),
+      record_id: decodeIdBlob(r.record_id),
       source_id: String(r.source_id),
       os: String(r.os),
       app_tag: bytesToHex(atag),
@@ -693,9 +606,14 @@ function decodeD1AppTitleRows(
 }
 
 /**
- * Unified Zero-Knowledge History Search (`GET /v1/history/search`):
- * Searches both Web visits (`web_visits` + `web_pages`) and PC App window titles (`app_sessions` + `app_titles`)
- * across D1 hot storage (single-RTT `env.DB.batch`) and R2 dictionary-deduplicated cold partitions.
+ * Two-Stage Zero-Knowledge History Search (`GET /v1/history/search` & `GET /v2/history/search`):
+ *   - Stage 1: Resolves matching dictionary IDs (`web_pages` + `app_titles`) first.
+ *     If 0 IDs match, skips querying the large fact table (`web_visits` / `app_sessions`) completely!
+ *   - Stage 2: Seeks `idx_web_visits_page_time(page_id, visited_at)` and partial index
+ *     `idx_app_sessions_title_time(title_id, start_at) WHERE title_id IS NOT NULL` (0 full scans!).
+ *   - Cold Tier: Filters `archive_manifests` by 4 KB `partition_bf`. When `stream_blobs=1`, returns
+ *     `matched_manifests` so native Rust streams & caches raw `PSTA v1` blobs with 0 ms Worker CPU.
+ *     When `skip_r2=1` (e.g. empty query tab switch), skips cold R2 reads entirely.
  */
 export async function handleSearchHistory(req: Request, env: Env): Promise<Response> {
   const u = new URL(req.url);
@@ -707,6 +625,8 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   const originParam = u.searchParams.get("origin_kind");
   const originKind = originParam !== null && originParam !== "" ? Number(originParam) : null;
   const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit") ?? "120")));
+  const streamBlobs = u.searchParams.get("stream_blobs") === "1";
+  const skipR2 = u.searchParams.get("skip_r2") === "1";
   const { qBf, hasBfMask, qPbits } = parseBloomQueryParams(u);
 
   const includeWeb = kindParam !== "app";
@@ -723,73 +643,231 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   let d1AppRaw: EncryptedAppTitleSearchItem[] = [];
 
   if (sourceNos.length > 0 && (includeWeb || includeApp)) {
-    const stmts: D1PreparedStatement[] = [];
-    if (includeWeb) {
-      stmts.push(
-        buildD1WebVisitsSearchStmt(
-          env.DB,
-          sourceNos,
-          fromMs,
-          toMs,
-          originKind,
-          domainTagBlob,
-          qBf,
-          hasBfMask,
-          limit,
+    const filterWebByDict = includeWeb && (hasBfMask || domainTagBlob !== null);
+    const filterAppByDict = includeApp && hasBfMask;
+
+    // Stage 1: Dictionary pre-resolution
+    const dictStmts: D1PreparedStatement[] = [];
+    if (filterWebByDict) {
+      const binds: unknown[] = [];
+      const parts: string[] = [];
+      if (domainTagBlob) {
+        binds.push(domainTagBlob);
+        parts.push(`domain_tag = ?${binds.length}`);
+      }
+      for (let k = 0; k < 8; k++) {
+        const mask = qBf[k]!;
+        if (mask !== 0) {
+          binds.push(mask);
+          parts.push(`(bf${k} & ?${binds.length}) = ?${binds.length}`);
+        }
+      }
+      dictStmts.push(
+        env.DB.prepare(`SELECT page_id FROM web_pages WHERE ${parts.join(" AND ")} LIMIT 1500`).bind(
+          ...binds,
         ),
       );
     }
-    if (includeApp) {
-      stmts.push(
-        buildD1AppTitlesSearchStmt(
-          env.DB,
-          sourceNos,
-          fromMs,
-          toMs,
-          qBf,
-          hasBfMask,
-          rawAppScanCap,
+    if (filterAppByDict) {
+      const binds: unknown[] = [];
+      const parts: string[] = [];
+      for (let k = 0; k < 8; k++) {
+        const mask = qBf[k]!;
+        if (mask !== 0) {
+          binds.push(mask);
+          parts.push(`(bf${k} & ?${binds.length}) = ?${binds.length}`);
+        }
+      }
+      dictStmts.push(
+        env.DB.prepare(`SELECT title_id FROM app_titles WHERE ${parts.join(" AND ")} LIMIT 1500`).bind(
+          ...binds,
         ),
       );
     }
 
-    const batchRes = await env.DB.batch(stmts);
-    let cursor = 0;
-    if (includeWeb) {
-      d1WebItems = decodeD1WebVisitRows(
-        (batchRes[cursor++]?.results ?? []) as Record<string, unknown>[],
-      );
+    let matchedPageIds: number[] | null = null;
+    let matchedTitleIds: number[] | null = null;
+    if (dictStmts.length > 0) {
+      const dictRes = await env.DB.batch(dictStmts);
+      let dIdx = 0;
+      if (filterWebByDict) {
+        matchedPageIds = (dictRes[dIdx++]!.results as Array<{ page_id: number }>).map(
+          (r) => r.page_id,
+        );
+      }
+      if (filterAppByDict) {
+        matchedTitleIds = (dictRes[dIdx++]!.results as Array<{ title_id: number }>).map(
+          (r) => r.title_id,
+        );
+      }
     }
+
+    // Stage 2: Pinpoint index seek on fact tables (short-circuits immediately if 0 dictionary hits!)
+    const factStmts: Array<{ kind: "web" | "app"; stmt: D1PreparedStatement }> = [];
+
+    if (includeWeb) {
+      if (matchedPageIds !== null) {
+        for (const idChunk of chunkArray(matchedPageIds, 90)) {
+          const binds: unknown[] = [fromMs, toMs, originKind];
+          const idPh = idChunk.map((pid) => {
+            binds.push(pid);
+            return `?${binds.length}`;
+          });
+          binds.push(limit);
+          factStmts.push({
+            kind: "web",
+            stmt: env.DB.prepare(
+              `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
+                      COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
+                      wv.visited_at, wv.origin_kind
+               FROM web_visits wv
+               JOIN web_pages wp ON wp.page_id = wv.page_id
+               JOIN sources s ON s.source_no = wv.source_no
+               WHERE wv.page_id IN (${idPh.join(",")})
+                 AND wv.visited_at >= ?1 AND wv.visited_at < ?2
+                 AND (?3 IS NULL OR wv.origin_kind = ?3)
+               ORDER BY wv.visited_at DESC
+               LIMIT ?${binds.length}`,
+            ).bind(...binds),
+          });
+        }
+      } else {
+        const binds: unknown[] = [fromMs, toMs, originKind];
+        const srcPh = sourceNos.map((sno) => {
+          binds.push(sno);
+          return `?${binds.length}`;
+        });
+        binds.push(limit);
+        factStmts.push({
+          kind: "web",
+          stmt: env.DB.prepare(
+            `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
+                    COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
+                    wv.visited_at, wv.origin_kind
+             FROM web_visits wv
+             JOIN web_pages wp ON wp.page_id = wv.page_id
+             JOIN sources s ON s.source_no = wv.source_no
+             WHERE wv.source_no IN (${srcPh.join(",")})
+               AND wv.visited_at >= ?1 AND wv.visited_at < ?2
+               AND (?3 IS NULL OR wv.origin_kind = ?3)
+             ORDER BY wv.visited_at DESC
+             LIMIT ?${binds.length}`,
+          ).bind(...binds),
+        });
+      }
+    }
+
     if (includeApp) {
-      d1AppRaw = decodeD1AppTitleRows(
-        (batchRes[cursor++]?.results ?? []) as Record<string, unknown>[],
-      );
+      if (matchedTitleIds !== null) {
+        // Uses `idx_app_sessions_title_time(title_id, start_at) WHERE title_id IS NOT NULL`!
+        for (const idChunk of chunkArray(matchedTitleIds, 90)) {
+          const binds: unknown[] = [fromMs - 86_400_000, toMs, fromMs];
+          const idPh = idChunk.map((tid) => {
+            binds.push(tid);
+            return `?${binds.length}`;
+          });
+          binds.push(rawAppScanCap);
+          factStmts.push({
+            kind: "app",
+            stmt: env.DB.prepare(
+              `SELECT a.record_id, s.source_id, d.os,
+                      ap.app_tag, ap.enc_ingest_meta,
+                      at.title_tag, at.enc_title AS enc_window_title,
+                      a.start_at, a.end_at
+               FROM app_sessions a
+               JOIN app_titles at ON at.title_id = a.title_id
+               JOIN apps ap ON ap.app_id = a.app_id
+               JOIN sources s ON s.source_no = a.source_no
+               JOIN devices d ON d.device_id = s.device_id
+               WHERE a.title_id IS NOT NULL
+                 AND a.title_id IN (${idPh.join(",")})
+                 AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
+               ORDER BY a.start_at DESC
+               LIMIT ?${binds.length}`,
+            ).bind(...binds),
+          });
+        }
+      } else {
+        const binds: unknown[] = [fromMs - 86_400_000, toMs, fromMs];
+        const srcPh = sourceNos.map((sno) => {
+          binds.push(sno);
+          return `?${binds.length}`;
+        });
+        binds.push(rawAppScanCap);
+        factStmts.push({
+          kind: "app",
+          stmt: env.DB.prepare(
+            `SELECT a.record_id, s.source_id, d.os,
+                    ap.app_tag, ap.enc_ingest_meta,
+                    at.title_tag, at.enc_title AS enc_window_title,
+                    a.start_at, a.end_at
+             FROM app_sessions a
+             JOIN app_titles at ON at.title_id = a.title_id
+             JOIN apps ap ON ap.app_id = a.app_id
+             JOIN sources s ON s.source_no = a.source_no
+             JOIN devices d ON d.device_id = s.device_id
+             WHERE a.source_no IN (${srcPh.join(",")})
+               AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
+               AND a.title_id IS NOT NULL
+             ORDER BY a.start_at DESC
+             LIMIT ?${binds.length}`,
+          ).bind(...binds),
+        });
+      }
+    }
+
+    if (factStmts.length > 0) {
+      const factRes = await env.DB.batch(factStmts.map((f) => f.stmt));
+      for (let i = 0; i < factStmts.length; i++) {
+        const rows = (factRes[i]?.results ?? []) as Record<string, unknown>[];
+        if (factStmts[i]!.kind === "web") {
+          d1WebItems.push(...decodeD1WebVisitRows(rows));
+        } else {
+          d1AppRaw.push(...decodeD1AppTitleRows(rows));
+        }
+      }
+      if (d1WebItems.length > limit) {
+        d1WebItems.sort((a, b) => b.visited_at - a.visited_at);
+        d1WebItems = d1WebItems.slice(0, limit);
+      }
     }
   }
 
-  const [r2WebRes, r2AppRes] = await Promise.all([
-    includeWeb
-      ? queryArchivedWebVisits(
-          env,
-          fromMs,
-          toMs,
-          domainTagBlob ? bytesToHex(domainTagBlob) : "",
-          qBf,
-          qPbits,
-          originKind,
-          limit,
-        )
-      : Promise.resolve({ items: [] as EncryptedVisitSearchItem[], partitionsScanned: 0 }),
-    includeApp
-      ? queryArchivedAppTitles(env, fromMs, toMs, qBf, qPbits, limit)
-      : Promise.resolve({ items: [] as EncryptedAppTitleSearchItem[], partitionsScanned: 0 }),
-  ]);
+  // Cold R2 tier resolution
+  const matchedCold = skipR2
+    ? []
+    : await findMatchingColdManifests(env, fromMs, toMs, qPbits);
+
+  if (streamBlobs) {
+    // Zero-Worker-CPU mode: return hot D1 hits + pruned cold manifest descriptors for client-side Rust PSTA streaming
+    const descriptors: ColdManifestDescriptor[] = matchedCold.map(
+      ({ r2_object_key: _key, ...desc }) => desc,
+    );
+    return jsonResponse({
+      web_items: d1WebItems,
+      app_items: includeApp ? coalesceEncryptedAppTitleItems(d1AppRaw).slice(0, limit) : [],
+      r2_partitions_scanned: 0,
+      matched_manifests: descriptors,
+    });
+  }
+
+  const r2Res = await queryArchivedPstaPartitions(env, matchedCold, {
+    fromMs,
+    toMs,
+    includeWeb,
+    includeApp,
+    domainTagHexFilter: domainTagBlob ? bytesToHex(domainTagBlob) : "",
+    queryBf: qBf,
+    originKindFilter: originKind,
+    limit,
+    rawAppScanCap,
+  });
 
   let mergedWeb = d1WebItems;
-  if (r2WebRes.items.length > 0) {
+  if (r2Res.webItems.length > 0) {
     const byId = new Map<string, EncryptedVisitSearchItem>();
     for (const item of d1WebItems) byId.set(item.record_id, item);
-    for (const item of r2WebRes.items) {
+    for (const item of r2Res.webItems) {
       if (!byId.has(item.record_id)) byId.set(item.record_id, item);
     }
     mergedWeb = Array.from(byId.values())
@@ -799,7 +877,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
 
   const appById = new Map<string, EncryptedAppTitleSearchItem>();
   for (const item of d1AppRaw) appById.set(item.record_id, item);
-  for (const item of r2AppRes.items) {
+  for (const item of r2Res.appItems) {
     if (!appById.has(item.record_id)) appById.set(item.record_id, item);
   }
   const mergedApp = includeApp
@@ -809,6 +887,6 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   return jsonResponse({
     web_items: mergedWeb,
     app_items: mergedApp,
-    r2_partitions_scanned: r2WebRes.partitionsScanned + r2AppRes.partitionsScanned,
+    r2_partitions_scanned: r2Res.partitionsScanned,
   });
 }

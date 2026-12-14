@@ -197,6 +197,7 @@ fn manual_category_survives_a_newer_remote_preset() {
         }],
         categories: Vec::new(),
         health_alerts: Vec::new(),
+        cloud_storage: None,
     };
     let delta_json = serde_json::to_string(&delta).unwrap();
 

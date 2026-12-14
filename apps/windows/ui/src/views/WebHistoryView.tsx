@@ -26,40 +26,48 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
   const [r2PartitionsScanned, setR2PartitionsScanned] = useState(0);
   const [loading, setLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [immediateSeq, setImmediateSeq] = useState(0);
+
+  // Local SQLite retains 30 days across all synced devices; only >30d / All-Time needs Cloud D1+R2!
+  const useCloud = days === 0 || days > 30;
 
   useEffect(() => {
     let cancelled = false;
-    const timer = setTimeout(() => {
-      setLoading(true);
-      const useCloud = days === 0 || days > 30 || domainFilter !== null;
-      searchUnifiedHistory({
-        query,
-        kind: kindFilter,
-        domain: domainFilter,
-        days: days === 0 ? null : days,
-        originKind: kindFilter === "app" ? null : originFilter,
-        dayCutoffHour,
-        useCloud,
-      })
-        .then((res) => {
-          if (cancelled) return;
-          setItems(res.items);
-          setR2PartitionsScanned(res.r2_partitions_scanned);
+    // Local SQLite is <2ms so 120ms feels instant; Cloud search uses 700ms debounce (0ms on Enter) to protect D1 rows_read
+    const debounceMs = !useCloud ? 120 : query.trim().length > 0 ? 700 : 120;
+    const timer = setTimeout(
+      () => {
+        setLoading(true);
+        searchUnifiedHistory({
+          query,
+          kind: kindFilter,
+          domain: domainFilter,
+          days: days === 0 ? null : days,
+          originKind: kindFilter === "app" ? null : originFilter,
+          dayCutoffHour,
+          useCloud,
         })
-        .catch(() => {
-          if (cancelled) return;
-          setItems([]);
-          setR2PartitionsScanned(0);
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, 140);
+          .then((res) => {
+            if (cancelled) return;
+            setItems(res.items);
+            setR2PartitionsScanned(res.r2_partitions_scanned);
+          })
+          .catch(() => {
+            if (cancelled) return;
+            setItems([]);
+            setR2PartitionsScanned(0);
+          })
+          .finally(() => {
+            if (!cancelled) setLoading(false);
+          });
+      },
+      immediateSeq > 0 ? 0 : debounceMs,
+    );
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, kindFilter, domainFilter, days, originFilter, dayCutoffHour]);
+  }, [query, kindFilter, domainFilter, days, originFilter, dayCutoffHour, useCloud, immediateSeq]);
 
   const handleCopyText = async (recordId: string, text: string) => {
     const ok = await copyTextToClipboard(text);
@@ -88,7 +96,15 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
             aria-label="履歴を検索"
             placeholder="タイトル・URL・アプリ名を検索（いつ頃見ていたか調べる・ページの再訪問）"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setImmediateSeq(0);
+              setQuery(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                setImmediateSeq((n) => n + 1);
+              }
+            }}
           />
           {domainFilter && (
             <button

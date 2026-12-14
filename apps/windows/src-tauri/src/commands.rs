@@ -10,14 +10,18 @@ use pastracker_core::analytics::{
     compute_apps_sites_view_with_live, compute_entity_detail_for_period, logical_date_for_utc,
     parse_tz, search_unified_history,
 };
+use pastracker_core::cf_analytics::{
+    CloudflareMonitorConfig, CloudflareUsageReport, load_cached_usage_report, load_monitor_config,
+    save_monitor_config,
+};
 use pastracker_core::id::new_uuid_v4;
 use pastracker_core::models::*;
 use pastracker_core::privacy::SanitizedWebResult;
 use pastracker_core::timeline_blocks::{compute_timeline_day_view, compute_week_timeline_view};
 use pastracker_core::{E2eeKeyring, LocalStore};
 use pastracker_win_collector::credentials::{
-    delete_secret, load_or_init_e2ee_keyring, load_secret, save_secret, CRED_APP_SYNC_TOKEN_KEY,
-    CRED_E2EE_MASTER_KEY, CRED_INGEST_TOKEN_KEY,
+    CRED_APP_SYNC_TOKEN_KEY, CRED_CF_ANALYTICS_TOKEN_KEY, CRED_E2EE_MASTER_KEY,
+    CRED_INGEST_TOKEN_KEY, delete_secret, load_or_init_e2ee_keyring, load_secret, save_secret,
 };
 use pastracker_win_collector::native_messaging::{
     get_native_messaging_status, register_native_messaging_host, unregister_native_messaging_host,
@@ -867,4 +871,84 @@ pub fn cmd_set_window_theme(window: tauri::WebviewWindow, theme: String) -> Resu
     };
     let _ = window.set_background_color(Some(bg));
     Ok(())
+}
+
+#[tauri::command]
+pub fn cmd_get_cloudflare_monitor_config(
+    state: State<'_, AppState>,
+) -> Result<CloudflareMonitorConfig, String> {
+    let has_tok = load_secret(CRED_CF_ANALYTICS_TOKEN_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty());
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    Ok(load_monitor_config(&store, has_tok))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn cmd_save_cloudflare_monitor_config(
+    state: State<'_, AppState>,
+    account_id: String,
+    api_token: Option<String>,
+    d1_database_id: Option<String>,
+    r2_bucket_name: Option<String>,
+    worker_script_name: Option<String>,
+    billable_enabled: bool,
+) -> Result<CloudflareMonitorConfig, String> {
+    if let Some(tok) = api_token {
+        let trimmed = tok.trim();
+        if trimmed == "__CLEAR__" {
+            delete_secret(CRED_CF_ANALYTICS_TOKEN_KEY)?;
+        } else if !trimmed.is_empty() {
+            save_secret(CRED_CF_ANALYTICS_TOKEN_KEY, trimmed)?;
+        }
+    }
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    save_monitor_config(
+        &store,
+        &account_id,
+        d1_database_id.as_deref(),
+        r2_bucket_name.as_deref(),
+        worker_script_name.as_deref(),
+        billable_enabled,
+    )?;
+    let has_tok = load_secret(CRED_CF_ANALYTICS_TOKEN_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty());
+    Ok(load_monitor_config(&store, has_tok))
+}
+
+#[tauri::command]
+pub fn cmd_get_cached_cloudflare_usage_report(
+    state: State<'_, AppState>,
+) -> Result<CloudflareUsageReport, String> {
+    let has_tok = load_secret(CRED_CF_ANALYTICS_TOKEN_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty());
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    let cfg = load_monitor_config(&store, has_tok);
+    Ok(load_cached_usage_report(&store, &cfg, now_utc_ms()))
+}
+
+#[tauri::command]
+pub async fn cmd_get_cloudflare_usage_report(
+    state: State<'_, AppState>,
+    force_refresh: bool,
+) -> Result<CloudflareUsageReport, String> {
+    let cloud = state.cloud.clone();
+    tauri::async_runtime::spawn_blocking(move || cloud.get_cloudflare_usage_report(force_refresh))
+        .await
+        .map_err(|e| e.to_string())?
 }

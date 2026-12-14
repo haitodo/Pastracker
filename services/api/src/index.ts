@@ -3,6 +3,8 @@ import {
   handleArchiveStatus,
   handleCreateSource,
   handleExport,
+  handleGetArchiveBlob,
+  handleListArchiveManifests,
   handleListSources,
   handlePatchMeta,
 } from "./admin";
@@ -12,17 +14,26 @@ import { handleIngest } from "./ingest";
 import { handleSearchHistory, handleSyncPull, handleSyncPushMeta } from "./sync";
 import { type Env, jsonResponse } from "./types";
 
+function normalizeApiPath(pathname: string): string {
+  if (pathname.startsWith("/v2/")) {
+    return "/v1/" + pathname.slice(4);
+  }
+  return pathname;
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const u = new URL(req.url);
-    const path = u.pathname;
+    const path = normalizeApiPath(u.pathname);
     const method = req.method;
 
     if (method === "GET" && path === "/health") {
       return jsonResponse({
         ok: true,
         service: "pastracker-api",
+        version: "3.1",
         e2ee: true,
+        archive_format: "psta_v1",
         r2_enabled: Boolean(env.ARCHIVE_BUCKET),
       });
     }
@@ -48,6 +59,14 @@ export default {
     if (method === "PATCH" && path === "/v1/meta/app") return handlePatchMeta(req, env, "app");
     if (method === "PATCH" && path === "/v1/meta/domain") return handlePatchMeta(req, env, "domain");
     if (method === "POST" && path === "/v1/export") return handleExport(req, env);
+    if (method === "GET" && path === "/v1/archive/manifests") {
+      return handleListArchiveManifests(req, env);
+    }
+    if (method === "GET" && path.startsWith("/v1/archive/blob/")) {
+      const manifestId = decodeURIComponent(path.slice("/v1/archive/blob/".length));
+      if (!manifestId) return jsonResponse({ error: "MISSING_MANIFEST_ID" }, 400);
+      return handleGetArchiveBlob(manifestId, env);
+    }
     if (method === "GET" && path === "/v1/admin/archive/status") return handleArchiveStatus(env);
     if (method === "POST" && path === "/v1/admin/archive/run") return handleArchiveRun(req, env);
 

@@ -1,14 +1,12 @@
--- Pastracker Cloudflare D1 Schema (v2.0 Zero-Knowledge E2EE)
--- Unified across Windows PC, Browser MV3 Extension, Android OS 17, and Cloudflare R2 Cold Storage:
---   1. End-to-End Encrypted (AES-256-GCM-SIV) zero-knowledge dictionary deduplication:
---      Zero plaintext URLs, page titles, window titles, domains, app keys/names, or categories on D1/R2
---   2. Two-tier Keyed Bloom Filters: 256-bit row filter (bf0..bf7) on D1 dictionaries + 2KB (16,384-bit)
---      monthly partition filter (partition_bf) on archive_manifests to skip >95% of R2 cold GETs
---   3. WITHOUT ROWID clustered primary keys (1 row written per interval, zero secondary index bloat)
---   4. 24-hour max interval invariant + Upsert-Supersede session semantics
---   5. Dual timestamping: client HLC `updated_at` + server monotonic `meta_seq`
-
-PRAGMA foreign_keys = ON;
+-- Pastracker Cloudflare D1 Schema (v3.1 Clean-Slate Free-Tier Optimized Zero-Knowledge E2EE)
+-- Key architectural invariants:
+--   1. Zero-Knowledge E2EE (AES-256-GCM-SIV): zero plaintext URLs, titles, domains, app keys/names, or categories
+--   2. Zero SQL Foreign-Key declarations on high-volume fact tables (eliminates D1 O(N*M) FK cascade full-table scans)
+--   3. Binary BLOB(16) UUID primary keys on all fact/batch/manifest tables (~30% smaller clustered B-trees)
+--   4. 7-day lazy-touched `last_seen_day` indexes on `web_pages` & `app_titles` for O(1) bounded orphan GC
+--   5. Partial title index on `app_sessions(title_id, start_at) WHERE title_id IS NOT NULL` for pinpoint title search
+--   6. Unified UTC-daily `PSTA v1` binary R2 archive manifests with 4 KB (32,768-bit) partition Bloom filters
+--   7. Single-row `cloud_storage_state` ledger eliminating `SELECT COUNT(*)` full-table scans
 
 CREATE TABLE sync_sequences (
   seq_key TEXT PRIMARY KEY,
@@ -16,6 +14,19 @@ CREATE TABLE sync_sequences (
 ) WITHOUT ROWID;
 
 INSERT INTO sync_sequences (seq_key, seq_val) VALUES ('meta_seq', 0);
+
+CREATE TABLE cloud_storage_state (
+  id                  INTEGER PRIMARY KEY CHECK (id = 1),
+  d1_size_bytes       INTEGER NOT NULL DEFAULT 0,
+  hot_app_sessions    INTEGER NOT NULL DEFAULT 0,
+  hot_web_sessions    INTEGER NOT NULL DEFAULT 0,
+  hot_web_visits      INTEGER NOT NULL DEFAULT 0,
+  hot_device_states   INTEGER NOT NULL DEFAULT 0,
+  hot_collection_gaps INTEGER NOT NULL DEFAULT 0,
+  updated_at          INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO cloud_storage_state (id, d1_size_bytes, updated_at) VALUES (1, 0, 0);
 
 CREATE TABLE devices (
   device_id     TEXT PRIMARY KEY,
@@ -25,12 +36,12 @@ CREATE TABLE devices (
   device_type   TEXT NOT NULL CHECK (device_type IN ('desktop', 'mobile')),
   registered_at INTEGER NOT NULL,
   last_seen_at  INTEGER NOT NULL
-);
+) WITHOUT ROWID;
 
 CREATE TABLE sources (
   source_no       INTEGER PRIMARY KEY,
   source_id       TEXT NOT NULL UNIQUE,
-  device_id       TEXT NOT NULL REFERENCES devices(device_id),
+  device_id       TEXT NOT NULL,
   source_type     TEXT NOT NULL CHECK (source_type IN ('windows_os', 'browser_ext', 'android_usage')),
   name            TEXT NOT NULL,
   profile_id      TEXT NULL,
@@ -45,7 +56,7 @@ CREATE INDEX idx_sources_device ON sources(device_id);
 CREATE TABLE api_credentials (
   token_id     TEXT PRIMARY KEY,
   scope        TEXT NOT NULL CHECK (scope IN ('ingest', 'app_sync')),
-  source_no    INTEGER NULL REFERENCES sources(source_no),
+  source_no    INTEGER NULL,
   secret_hash  TEXT NOT NULL,
   created_at   INTEGER NOT NULL,
   last_used_at INTEGER NULL,
@@ -86,58 +97,63 @@ CREATE TABLE domains (
 CREATE INDEX idx_domains_seq ON domains(meta_seq);
 
 CREATE TABLE app_titles (
-  title_id  INTEGER PRIMARY KEY,
-  title_tag BLOB NOT NULL UNIQUE,
-  app_id    INTEGER NOT NULL REFERENCES apps(app_id),
-  enc_title BLOB NOT NULL,
-  bf0       INTEGER NOT NULL DEFAULT 0,
-  bf1       INTEGER NOT NULL DEFAULT 0,
-  bf2       INTEGER NOT NULL DEFAULT 0,
-  bf3       INTEGER NOT NULL DEFAULT 0,
-  bf4       INTEGER NOT NULL DEFAULT 0,
-  bf5       INTEGER NOT NULL DEFAULT 0,
-  bf6       INTEGER NOT NULL DEFAULT 0,
-  bf7       INTEGER NOT NULL DEFAULT 0,
-  pbits     BLOB NULL
+  title_id      INTEGER PRIMARY KEY,
+  title_tag     BLOB NOT NULL UNIQUE,
+  app_id        INTEGER NOT NULL,
+  enc_title     BLOB NOT NULL,
+  bf0           INTEGER NOT NULL DEFAULT 0,
+  bf1           INTEGER NOT NULL DEFAULT 0,
+  bf2           INTEGER NOT NULL DEFAULT 0,
+  bf3           INTEGER NOT NULL DEFAULT 0,
+  bf4           INTEGER NOT NULL DEFAULT 0,
+  bf5           INTEGER NOT NULL DEFAULT 0,
+  bf6           INTEGER NOT NULL DEFAULT 0,
+  bf7           INTEGER NOT NULL DEFAULT 0,
+  pbits         BLOB NULL,
+  last_seen_day INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_app_titles_last_day ON app_titles(last_seen_day);
 
 CREATE TABLE web_pages (
-  page_id    INTEGER PRIMARY KEY,
-  url_tag    BLOB NOT NULL UNIQUE,
-  domain_tag BLOB NOT NULL,
-  enc_url    BLOB NOT NULL,
-  enc_title  BLOB NULL,
-  bf0        INTEGER NOT NULL DEFAULT 0,
-  bf1        INTEGER NOT NULL DEFAULT 0,
-  bf2        INTEGER NOT NULL DEFAULT 0,
-  bf3        INTEGER NOT NULL DEFAULT 0,
-  bf4        INTEGER NOT NULL DEFAULT 0,
-  bf5        INTEGER NOT NULL DEFAULT 0,
-  bf6        INTEGER NOT NULL DEFAULT 0,
-  bf7        INTEGER NOT NULL DEFAULT 0,
-  pbits      BLOB NULL
+  page_id       INTEGER PRIMARY KEY,
+  url_tag       BLOB NOT NULL UNIQUE,
+  domain_tag    BLOB NOT NULL,
+  enc_url       BLOB NOT NULL,
+  enc_title     BLOB NULL,
+  bf0           INTEGER NOT NULL DEFAULT 0,
+  bf1           INTEGER NOT NULL DEFAULT 0,
+  bf2           INTEGER NOT NULL DEFAULT 0,
+  bf3           INTEGER NOT NULL DEFAULT 0,
+  bf4           INTEGER NOT NULL DEFAULT 0,
+  bf5           INTEGER NOT NULL DEFAULT 0,
+  bf6           INTEGER NOT NULL DEFAULT 0,
+  bf7           INTEGER NOT NULL DEFAULT 0,
+  pbits         BLOB NULL,
+  last_seen_day INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_web_pages_domain_tag ON web_pages(domain_tag);
+CREATE INDEX idx_web_pages_last_day ON web_pages(last_seen_day);
 
 CREATE TABLE app_sessions (
-  source_no    INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no    INTEGER NOT NULL,
   start_at     INTEGER NOT NULL,
-  record_id    TEXT NOT NULL,
+  record_id    BLOB NOT NULL,
   end_at       INTEGER NOT NULL,
-  app_id       INTEGER NOT NULL REFERENCES apps(app_id),
-  title_id     INTEGER NULL REFERENCES app_titles(title_id),
+  app_id       INTEGER NOT NULL,
+  title_id     INTEGER NULL,
   quality      INTEGER NOT NULL DEFAULT 0 CHECK (quality IN (0, 1, 2)),
   is_continued INTEGER NOT NULL DEFAULT 0 CHECK (is_continued IN (0, 1)),
   PRIMARY KEY (source_no, start_at, record_id),
   CHECK (end_at > start_at AND end_at - start_at <= 86400000)
 ) WITHOUT ROWID;
+CREATE INDEX idx_app_sessions_title_time ON app_sessions(title_id, start_at) WHERE title_id IS NOT NULL;
 
 CREATE TABLE web_sessions (
-  source_no    INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no    INTEGER NOT NULL,
   start_at     INTEGER NOT NULL,
-  record_id    TEXT NOT NULL,
+  record_id    BLOB NOT NULL,
   end_at       INTEGER NOT NULL,
-  page_id      INTEGER NOT NULL REFERENCES web_pages(page_id),
+  page_id      INTEGER NOT NULL,
   enc_title    BLOB NULL,
   quality      INTEGER NOT NULL DEFAULT 0 CHECK (quality IN (0, 1, 2)),
   is_continued INTEGER NOT NULL DEFAULT 0 CHECK (is_continued IN (0, 1)),
@@ -146,10 +162,10 @@ CREATE TABLE web_sessions (
 ) WITHOUT ROWID;
 
 CREATE TABLE web_visits (
-  source_no       INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no       INTEGER NOT NULL,
   visited_at      INTEGER NOT NULL,
-  record_id       TEXT NOT NULL,
-  page_id         INTEGER NOT NULL REFERENCES web_pages(page_id),
+  record_id       BLOB NOT NULL,
+  page_id         INTEGER NOT NULL,
   enc_title       BLOB NULL,
   origin_kind     INTEGER NOT NULL DEFAULT 0 CHECK (origin_kind IN (0, 1, 2)),
   origin_visit_id TEXT NULL,
@@ -158,9 +174,9 @@ CREATE TABLE web_visits (
 CREATE INDEX idx_web_visits_page_time ON web_visits(page_id, visited_at);
 
 CREATE TABLE device_states (
-  source_no    INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no    INTEGER NOT NULL,
   start_at     INTEGER NOT NULL,
-  record_id    TEXT NOT NULL,
+  record_id    BLOB NOT NULL,
   end_at       INTEGER NOT NULL,
   state_kind   TEXT NOT NULL,
   state        TEXT NOT NULL,
@@ -171,9 +187,9 @@ CREATE TABLE device_states (
 ) WITHOUT ROWID;
 
 CREATE TABLE collection_gaps (
-  source_no    INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no    INTEGER NOT NULL,
   start_at     INTEGER NOT NULL,
-  record_id    TEXT NOT NULL,
+  record_id    BLOB NOT NULL,
   end_at       INTEGER NOT NULL,
   stream_kind  TEXT NOT NULL,
   reason       TEXT NOT NULL,
@@ -185,8 +201,8 @@ CREATE TABLE collection_gaps (
 
 CREATE TABLE ingest_batches (
   batch_seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-  batch_id       TEXT NOT NULL UNIQUE,
-  source_no      INTEGER NOT NULL REFERENCES sources(source_no),
+  batch_id       BLOB NOT NULL UNIQUE,
+  source_no      INTEGER NOT NULL,
   min_ts         INTEGER NOT NULL,
   max_ts         INTEGER NOT NULL,
   payload_hash   TEXT NOT NULL,
@@ -194,9 +210,10 @@ CREATE TABLE ingest_batches (
   accepted_count INTEGER NOT NULL,
   rejected_count INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_ingest_batches_committed ON ingest_batches(committed_at);
 
 CREATE TABLE source_coverage (
-  source_no   INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no   INTEGER NOT NULL,
   stream_kind TEXT NOT NULL,
   through_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL,
@@ -205,8 +222,9 @@ CREATE TABLE source_coverage (
 ) WITHOUT ROWID;
 
 CREATE TABLE archive_manifests (
-  manifest_id     TEXT PRIMARY KEY,
-  stream_kind     TEXT NOT NULL CHECK (stream_kind IN ('app_session', 'web_session', 'web_visit', 'device_state', 'collection_gap')),
+  manifest_id     BLOB PRIMARY KEY,
+  stream_kind     TEXT NOT NULL CHECK (stream_kind IN ('unified_psta', 'app_session', 'web_session', 'web_visit', 'device_state', 'collection_gap')),
+  partition_day   TEXT NOT NULL,
   partition_ym    TEXT NOT NULL,
   r2_object_key   TEXT NOT NULL,
   schema_ver      INTEGER NOT NULL,
@@ -219,13 +237,13 @@ CREATE TABLE archive_manifests (
   status          TEXT NOT NULL CHECK (status IN ('active', 'superseded')),
   created_at      INTEGER NOT NULL,
   compacted_at    INTEGER NULL
-);
-CREATE INDEX idx_archive_lookup ON archive_manifests(stream_kind, status, min_start_at, max_end_at);
-CREATE INDEX idx_archive_ym ON archive_manifests(partition_ym, stream_kind, status);
+) WITHOUT ROWID;
+CREATE INDEX idx_archive_active_time ON archive_manifests(status, min_start_at, max_end_at);
+CREATE INDEX idx_archive_day ON archive_manifests(partition_day, status);
 
 CREATE TABLE health_alerts (
   alert_key        TEXT PRIMARY KEY,
-  source_no        INTEGER NOT NULL REFERENCES sources(source_no),
+  source_no        INTEGER NOT NULL,
   severity         TEXT NOT NULL,
   first_fired_at   INTEGER NOT NULL,
   last_notified_at INTEGER NOT NULL,

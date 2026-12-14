@@ -5,6 +5,8 @@ import type {
   CategoryRole,
   CloudArchiveRunResult,
   CloudArchiveStatus,
+  CloudflareMonitorConfig,
+  CloudflareUsageReport,
   DetailPeriod,
   DeviceScope,
   EntityDetailViewModel,
@@ -266,6 +268,40 @@ export async function runCloudArchive(
 ): Promise<CloudArchiveRunResult> {
   return invoke<CloudArchiveRunResult>("cmd_run_cloud_archive", {
     hotRetentionDays: hotRetentionDays ?? null,
+  });
+}
+
+export async function getCloudflareMonitorConfig(): Promise<CloudflareMonitorConfig> {
+  return invoke<CloudflareMonitorConfig>("cmd_get_cloudflare_monitor_config");
+}
+
+export async function saveCloudflareMonitorConfig(params: {
+  accountId: string;
+  apiToken?: string | null;
+  d1DatabaseId?: string | null;
+  r2BucketName?: string | null;
+  workerScriptName?: string | null;
+  billableEnabled: boolean;
+}): Promise<CloudflareMonitorConfig> {
+  return invoke<CloudflareMonitorConfig>("cmd_save_cloudflare_monitor_config", {
+    accountId: params.accountId,
+    apiToken: params.apiToken ?? null,
+    d1DatabaseId: params.d1DatabaseId ?? null,
+    r2BucketName: params.r2BucketName ?? null,
+    workerScriptName: params.workerScriptName ?? null,
+    billableEnabled: params.billableEnabled,
+  });
+}
+
+export async function getCachedCloudflareUsageReport(): Promise<CloudflareUsageReport> {
+  return invoke<CloudflareUsageReport>("cmd_get_cached_cloudflare_usage_report");
+}
+
+export async function getCloudflareUsageReport(
+  forceRefresh = false,
+): Promise<CloudflareUsageReport> {
+  return invoke<CloudflareUsageReport>("cmd_get_cloudflare_usage_report", {
+    forceRefresh,
   });
 }
 

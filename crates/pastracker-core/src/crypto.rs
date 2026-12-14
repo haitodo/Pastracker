@@ -11,8 +11,8 @@
 //! - Encrypted search:
 //!   1. Row-level 256-bit Keyed Bloom Filter (`[u32; 8]`, 32 bytes) with minimum-density noise
 //!      padding (`MIN_BF256_BITS = 40`).
-//!   2. Monthly R2 partition-level 16,384-bit (2 KB) summary Bloom Filter bit indices (`pbits`)
-//!      with noise padding (`MIN_PBITS_COUNT = 48`) for >99% cold partition pruning without R2 GETs.
+//!   2. Daily R2 partition-level 32,768-bit (4 KB) summary Bloom Filter bit indices (`pbits`,
+//!      padded once per partition rather than per row) for >99% cold partition pruning without R2 GETs.
 
 use aes_gcm_siv::aead::{Aead, KeyInit, Payload};
 use aes_gcm_siv::{Aes256GcmSiv, Nonce};
@@ -29,8 +29,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const MASTER_KEY_PREFIX: &str = "pst_e2ee_";
 pub const MIN_BF256_BITS: u32 = 40;
-pub const MIN_PBITS_COUNT: usize = 48;
-pub const PARTITION_BF_BYTES: usize = 2048; // 16,384 bits
+pub const PARTITION_BF_BYTES: usize = 4096; // 32,768 bits (4 KB)
+pub const PARTITION_BF_MASK: u16 = 0x7fff;
 
 #[derive(Clone)]
 pub struct E2eeKeyring {
@@ -229,7 +229,9 @@ impl E2eeKeyring {
     // ---------- Two-Tier Keyed Bloom Filter ----------
 
     /// Compute padded 256-bit row Bloom Filter (`[u32; 8]`) and Base64url-encoded `u16` LE
-    /// partition bit indices (`0..16384`) for an indexed page or window title.
+    /// partition bit indices (`0..32768`) for an indexed page or window title.
+    /// Note: partition Bloom Filters are padded once per daily partition on the Worker rather
+    /// than padding 48 fake bits per row (which previously saturated partition BFs).
     pub fn compute_index_bloom(
         &self,
         texts: &[&str],
@@ -237,7 +239,7 @@ impl E2eeKeyring {
     ) -> ([u32; 8], String) {
         let tokens = extract_search_tokens(texts);
         let mut bf = [0u32; 8];
-        let mut pbits: Vec<u16> = Vec::with_capacity(tokens.len() * 3 + MIN_PBITS_COUNT);
+        let mut pbits: Vec<u16> = Vec::with_capacity(tokens.len() * 3);
 
         for tok in &tokens {
             let mac = hmac_sha256(&self.k_bf, tok.as_bytes());
@@ -245,9 +247,9 @@ impl E2eeKeyring {
                 let bit = mac[byte_idx] as usize;
                 bf[bit >> 5] |= 1u32 << (bit & 31);
             }
-            let p0 = u16::from_le_bytes([mac[3], mac[4]]) & 0x3fff;
-            let p1 = u16::from_le_bytes([mac[5], mac[6]]) & 0x3fff;
-            let p2 = u16::from_le_bytes([mac[7], mac[8]]) & 0x3fff;
+            let p0 = u16::from_le_bytes([mac[3], mac[4]]) & PARTITION_BF_MASK;
+            let p1 = u16::from_le_bytes([mac[5], mac[6]]) & PARTITION_BF_MASK;
+            let p2 = u16::from_le_bytes([mac[7], mac[8]]) & PARTITION_BF_MASK;
             pbits.push(p0);
             pbits.push(p1);
             pbits.push(p2);
@@ -270,23 +272,6 @@ impl E2eeKeyring {
 
         pbits.sort_unstable();
         pbits.dedup();
-
-        // Minimum-density noise padding for monthly partition indices
-        let mut pctr = 0u32;
-        while pbits.len() < MIN_PBITS_COUNT && pctr < 16 {
-            let msg = format!("pbits:{pad_context}:{pctr}");
-            let pad_mac = hmac_sha256(&self.k_pad, msg.as_bytes());
-            for pair in pad_mac.chunks_exact(2) {
-                let idx = u16::from_le_bytes([pair[0], pair[1]]) & 0x3fff;
-                if let Err(pos) = pbits.binary_search(&idx) {
-                    pbits.insert(pos, idx);
-                    if pbits.len() >= MIN_PBITS_COUNT {
-                        break;
-                    }
-                }
-            }
-            pctr += 1;
-        }
 
         let mut raw_le = Vec::with_capacity(pbits.len() * 2);
         for idx in pbits {
@@ -319,9 +304,9 @@ impl E2eeKeyring {
                 let bit = mac[byte_idx] as usize;
                 bf[bit >> 5] |= 1u32 << (bit & 31);
             }
-            pbits.push(u16::from_le_bytes([mac[3], mac[4]]) & 0x3fff);
-            pbits.push(u16::from_le_bytes([mac[5], mac[6]]) & 0x3fff);
-            pbits.push(u16::from_le_bytes([mac[7], mac[8]]) & 0x3fff);
+            pbits.push(u16::from_le_bytes([mac[3], mac[4]]) & PARTITION_BF_MASK);
+            pbits.push(u16::from_le_bytes([mac[5], mac[6]]) & PARTITION_BF_MASK);
+            pbits.push(u16::from_le_bytes([mac[7], mac[8]]) & PARTITION_BF_MASK);
         }
         pbits.sort_unstable();
         pbits.dedup();
@@ -692,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             pbits_b64,
-            "lgDgAM0BcAPFA1sFhwbvBhgHPgfzCH0MEg4bD6UPYBFzEjETSRPPE30UzxQGFcoWbxc1G0AcwBzEHGMduR0gHlYe3B7xH3wgmiBnIeciQCSTJMEk2iQjJd8lJCZXJ-Qnbyk5Kksq-CqiK-MrESyvLNAsEy2aLYsu2S7dLosvBTDZMOQy4DMiNIE0wzTINTM3wDd2OLA4yDgBOeQ5XTp_OpA7TjxbPPU8xj3LPRc-pD7YPq8_"
+            "cAPFA1sFGAc-B30MEg5gEX0UBhXKFjUbxBxjHbkdIB5WHtwe8R98IGchQCSTJCMl3yXkJ28p-CqLLwUw2TDkMoE0wzTINcA3ATnkOV06kDtbPPU8yz0XPtg-rz-WQOBAzUGHRu9G80gbT6VPc1IxU0lTz1PPVG9XQFzAXJpg52LBZNpkJGZXZzlqS2qia-NrEWyvbNBsE22abYtu2W7dbuBzInQzd3Z4sHjIeH96TnzGfaR-"
         );
     }
 }

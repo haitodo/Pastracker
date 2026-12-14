@@ -5,8 +5,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 
 export const MASTER_KEY_PREFIX = "pst_e2ee_";
 export const MIN_BF256_BITS = 40;
-export const MIN_PBITS_COUNT = 48;
-export const PARTITION_BF_BYTES = 2048; // 16,384 bits
+export const PARTITION_BF_BYTES = 4096; // 32,768 bits (4 KB)
+export const PARTITION_BF_MASK = 0x7fff;
 
 export type Bloom256 = [number, number, number, number, number, number, number, number];
 
@@ -284,9 +284,9 @@ export class E2eeKeyring {
         const bit = mac[byteIdx]!;
         bfArr[bit >> 5]! |= 1 << (bit & 31);
       }
-      pset.add((mac[3]! | (mac[4]! << 8)) & 0x3fff);
-      pset.add((mac[5]! | (mac[6]! << 8)) & 0x3fff);
-      pset.add((mac[7]! | (mac[8]! << 8)) & 0x3fff);
+      pset.add((mac[3]! | (mac[4]! << 8)) & PARTITION_BF_MASK);
+      pset.add((mac[5]! | (mac[6]! << 8)) & PARTITION_BF_MASK);
+      pset.add((mac[7]! | (mac[8]! << 8)) & PARTITION_BF_MASK);
     }
 
     let ctr = 0;
@@ -300,23 +300,12 @@ export class E2eeKeyring {
       ctr++;
     }
 
-    let pctr = 0;
-    while (pset.size < MIN_PBITS_COUNT && pctr < 16) {
-      const padMac = hmac(sha256, this.kPad, utf8(`pbits:${padContext}:${pctr}`));
-      for (let i = 0; i + 1 < padMac.length; i += 2) {
-        const idx = (padMac[i]! | (padMac[i + 1]! << 8)) & 0x3fff;
-        pset.add(idx);
-        if (pset.size >= MIN_PBITS_COUNT) break;
-      }
-      pctr++;
-    }
-
     const sortedPbits = Array.from(pset).sort((a, b) => a - b);
     const rawLe = new Uint8Array(sortedPbits.length * 2);
     for (let i = 0; i < sortedPbits.length; i++) {
       const v = sortedPbits[i]!;
       rawLe[i * 2] = v & 0xff;
-      rawLe[i * 2 + 1] = (v >> 8) & 0x3f;
+      rawLe[i * 2 + 1] = (v >> 8) & 0x7f;
     }
 
     const bf = Array.from(bfArr) as Bloom256;
@@ -343,9 +332,9 @@ export class E2eeKeyring {
         const bit = mac[byteIdx]!;
         bfArr[bit >> 5]! |= 1 << (bit & 31);
       }
-      pset.add((mac[3]! | (mac[4]! << 8)) & 0x3fff);
-      pset.add((mac[5]! | (mac[6]! << 8)) & 0x3fff);
-      pset.add((mac[7]! | (mac[8]! << 8)) & 0x3fff);
+      pset.add((mac[3]! | (mac[4]! << 8)) & PARTITION_BF_MASK);
+      pset.add((mac[5]! | (mac[6]! << 8)) & PARTITION_BF_MASK);
+      pset.add((mac[7]! | (mac[8]! << 8)) & PARTITION_BF_MASK);
     }
 
     return {

@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   dryRunSanitizeWeb,
-  exportNdjson,
   generateE2eeMasterKey,
-  getCloudArchiveStatus,
   getE2eeMasterKey,
   getSystemStatus,
   registerLogonTask,
-  runCloudArchive,
   saveSettings,
   triggerSyncNow,
 } from "../api";
 import { BrowserIntegration } from "../components/BrowserIntegration";
+import { CloudflareFreeTierMonitor } from "../components/CloudflareFreeTierMonitor";
 import { NavTabIcon } from "../components/NavIcons";
 import {
   clampSidebarConfigWidth,
@@ -23,9 +21,7 @@ import {
 } from "../sidebarLayout";
 import {
   copyTextToClipboard,
-  formatBytes,
   formatTimestampJa,
-  type CloudArchiveStatus,
   type LocalSystemStatus,
   type RemoteHealthAlert,
   type SanitizedWebResult,
@@ -183,12 +179,6 @@ export function SettingsView({
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const [archiveStatus, setArchiveStatus] = useState<CloudArchiveStatus | null>(null);
-  const [archiveMsg, setArchiveMsg] = useState<string | null>(null);
-  const [archiveBusy, setArchiveBusy] = useState(false);
-
-  const [exportMsg, setExportMsg] = useState<string | null>(null);
-
   const [dryUrl, setDryUrl] = useState(
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&utm_source=x&access_token=secret123",
   );
@@ -204,11 +194,6 @@ export function SettingsView({
       setStatus(s);
       setEndpoint((prev) => (prev ? prev : s.ingest_endpoint));
       onSyncedRef.current?.(s.health_alerts ?? []);
-      if (s.has_app_sync_token && s.ingest_endpoint) {
-        getCloudArchiveStatus()
-          .then(setArchiveStatus)
-          .catch(() => {});
-      }
     } catch {
       // ignore outside Tauri
     }
@@ -292,55 +277,6 @@ export function SettingsView({
       setSaveMsg(`同期エラー: ${String(e)}`);
     } finally {
       setSyncing(false);
-    }
-  };
-
-  const handleRefreshArchive = async () => {
-    setArchiveBusy(true);
-    try {
-      const st = await getCloudArchiveStatus();
-      setArchiveStatus(st);
-      setArchiveMsg(null);
-    } catch (e) {
-      setArchiveMsg(String(e));
-    } finally {
-      setArchiveBusy(false);
-    }
-  };
-
-  const handleRunArchive = async () => {
-    setArchiveBusy(true);
-    try {
-      const res = await runCloudArchive();
-      setArchiveMsg(
-        `R2 アーカイブ完了: ${res.archived_partitions}パーティション (${res.archived_records}件) 移管`,
-      );
-      const st = await getCloudArchiveStatus();
-      setArchiveStatus(st);
-    } catch (e) {
-      setArchiveMsg(`アーカイブエラー: ${String(e)}`);
-    } finally {
-      setArchiveBusy(false);
-    }
-  };
-
-  const handleExport = async (target: "local" | "cloud") => {
-    setExportMsg("エクスポート生成中...");
-    try {
-      const res = await exportNdjson(target, target === "local" ? 30 : null);
-      const blob = new Blob([res.ndjson], { type: "application/x-ndjson;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      const stamp = new Date().toISOString().slice(0, 10);
-      a.href = url;
-      a.download = `pastracker-${res.source}-${stamp}.ndjson`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setExportMsg(`${res.record_count}件のレコードを NDJSON ファイルとして出力しました。`);
-    } catch (e) {
-      setExportMsg(`エクスポート失敗: ${String(e)}`);
     }
   };
 
@@ -711,95 +647,7 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="card">
-          <h2 className="section-title">Cloudflare D1 / R2 長期保管・データ出力</h2>
-          <p className="settings-description">
-            直近90日分は D1（高速 SQL 層）に保持し、それ以前の履歴は月次 Gzipped NDJSON（SHA-256
-            検証付き）として R2 に自動移管して長期保管します。
-          </p>
-
-          {archiveStatus && (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "1fr 1fr",
-                gap: 8,
-                marginBottom: 10,
-              }}
-            >
-              <div className="inspector-kpi-box">
-                <div className="kicker">
-                  D1 ホット層（直近 {archiveStatus.hot_retention_days}日）
-                </div>
-                <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
-                  App {archiveStatus.d1_hot_counts.app_session} · Web{" "}
-                  {archiveStatus.d1_hot_counts.web_session} · Visit{" "}
-                  {archiveStatus.d1_hot_counts.web_visit}
-                </div>
-              </div>
-              <div className="inspector-kpi-box">
-                <div className="kicker">
-                  R2 コールド層
-                  {archiveStatus.r2_oldest_ym
-                    ? ` (${archiveStatus.r2_oldest_ym}〜${archiveStatus.r2_newest_ym ?? ""})`
-                    : ""}
-                </div>
-                <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
-                  {archiveStatus.r2_enabled
-                    ? `${archiveStatus.r2_active_manifests}分割 · ${archiveStatus.r2_total_records}件 (${formatBytes(archiveStatus.r2_compressed_bytes)})`
-                    : "R2 バケット未バインド"}
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={archiveBusy}
-              onClick={() => void handleRefreshArchive()}
-            >
-              保管状況を更新
-            </button>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={archiveBusy}
-              onClick={() => void handleRunArchive()}
-            >
-              {archiveBusy ? "処理中..." : "R2 アーカイブを実行"}
-            </button>
-          </div>
-          {archiveMsg && (
-            <div style={{ fontSize: 11.5, color: "var(--stamp-text)", marginBottom: 10 }}>
-              {archiveMsg}
-            </div>
-          )}
-
-          <h3 className="settings-label">NDJSON データエクスポート</h3>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => void handleExport("local")}
-            >
-              ローカル履歴を出力 (30日)
-            </button>
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => void handleExport("cloud")}
-            >
-              クラウド全期間を出力 (D1 + R2)
-            </button>
-          </div>
-          {exportMsg && (
-            <div style={{ fontSize: 11.5, color: "var(--stamp-text)", marginTop: 6 }}>
-              {exportMsg}
-            </div>
-          )}
-        </div>
+        <CloudflareFreeTierMonitor />
       </div>
 
       {/* 4. 診断・テストツール（普段は折りたたんで視界をすっきり保つ） */}
