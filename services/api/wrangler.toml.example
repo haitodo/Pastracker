@@ -1,4 +1,4 @@
-# Copy this file to `api/wrangler.toml` (ignored by git) and fill in your own
+# Copy this file to `services/api/wrangler.toml` (ignored by git) and fill in your own
 # Cloudflare D1 database_id, R2 bucket name, and optional custom route/domain.
 # NEVER commit real database_id, account_id, custom domains, or secrets.
 # For production secrets (`TOKEN_PEPPER`, `CF_ACCESS_AUD`, etc.), use `wrangler secret put`.
@@ -12,7 +12,7 @@ workers_dev = false
 binding = "DB"
 database_name = "pastracker-db"
 database_id = "00000000-0000-0000-0000-000000000000"
-migrations_dir = "../migrations"
+migrations_dir = "migrations"
 
 [[r2_buckets]]
 binding = "ARCHIVE_BUCKET"

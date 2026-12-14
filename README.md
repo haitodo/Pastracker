@@ -1,5 +1,50 @@
 # Pastracker
 
+## フォルダ構成
+
+| フォルダ | 内容 |
+|---|---|
+| [apps/windows/](apps/windows/) | Windows アプリ。画面は [ui/](apps/windows/ui/)、Tauri ホストは [src-tauri/](apps/windows/src-tauri/) |
+| [apps/android/](apps/android/) | Android アプリと Gradle プロジェクト |
+| [apps/browser-extension/](apps/browser-extension/) | Chrome・Edge 向け拡張機能。編集するファイルは [src/](apps/browser-extension/src/) |
+| [services/api/](services/api/) | Cloudflare Workers の API と [D1 マイグレーション](services/api/migrations/) |
+| [crates/](crates/) | Rust の共通処理、OS 連携、Native Messaging ホスト |
+| [packages/](packages/) | 拡張機能と API が共有する TypeScript ライブラリ |
+| [contracts/](contracts/) | JSON Schema、プライバシールール、Rust と TypeScript 共通のテストデータ |
+| [assets/logo/](assets/logo/) | ロゴの元画像 |
+| [docs/](docs/) | [設計書](docs/personal-activity-logger-design-v0.1.md) |
+
+## 開発の準備
+
+以下のコマンドはリポジトリ直下から実行します。Windows 版の UI、拡張機能、API の依存関係は `pnpm install --frozen-lockfile` でまとめてインストールできます。フォルダ構成の変更を取り込んだときも再実行してください。
+
+### ブラウザ拡張機能
+
+既存の拡張機能 ID を引き継ぐ場合は、ビルド前に従来の署名鍵が `apps/browser-extension/.keys/extension.pem` にあることを確認してください。鍵は Git 管理外で、存在しない場合はビルド時に新規生成されます。
+
+1. `pnpm build:browser` を実行します。開発用フォルダと配布用の ZIP・CRX が `apps/browser-extension/dist/` に生成されます。
+2. `chrome://extensions` または `edge://extensions` で開発者モードを有効にします。
+3. 「パッケージ化されていない拡張機能を読み込む」で **`apps/browser-extension/dist/unpacked/`** を指定します。以前の場所から読み込んでいた場合も、このフォルダを指定し直します。
+
+Windows 版との連携に使う拡張機能 ID は `apps/browser-extension/dist/extension-id.txt` にあります。
+
+### Windows アプリ
+
+Rust と Tauri v2 のビルド環境を用意し、UI をビルドしてから Windows アプリとブラウザ連携用のホストをビルドします。
+
+```powershell
+pnpm build:ui
+cargo build --locked --release --target-dir target -p pastracker-windows-tauri -p pastracker-nmhost
+```
+
+実行ファイルは `target/release/pastracker-windows-tauri.exe` と `target/release/pastracker-nmhost.exe` です。
+
+### API のローカル開発
+
+1. [services/api/wrangler.toml.example](services/api/wrangler.toml.example) と [services/api/.dev.vars.example](services/api/.dev.vars.example) を同じフォルダ内の `wrangler.toml` と `.dev.vars` にそれぞれコピーし、設定値を入力します。既存の設定を移す場合は、`wrangler.toml` の D1 設定を `migrations_dir = "migrations"` に更新します。
+2. `pnpm --filter @pastracker/api migrate:local` でローカルの D1 に SQL を適用します。
+3. `pnpm --filter @pastracker/api dev` で Worker を起動します。
+
 ## Android APK のビルド
 
 ### GitHub Actions でビルド

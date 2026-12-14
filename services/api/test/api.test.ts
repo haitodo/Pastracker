@@ -170,7 +170,7 @@ function createMemoryR2Bucket(): {
 
 async function setupEnv(withR2 = true) {
   const migrationSql = readFileSync(
-    resolve(import.meta.dirname, "../../migrations/0001_init.sql"),
+    resolve(import.meta.dirname, "../migrations/0001_init.sql"),
     "utf8",
   );
   const { db, raw } = createSqliteD1(migrationSql);

@@ -1,8 +1,8 @@
 packages:
+  - "apps/browser-extension"
+  - "apps/windows/ui"
   - "packages/*"
-  - "api"
-  - "collectors/browser"
-  - "apps/windows-tauri/ui"
+  - "services/*"
 
 allowBuilds:
   esbuild: true

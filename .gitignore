@@ -39,7 +39,7 @@ play-store-key*.json
 # ==============================================================================
 # Local Deployment, Signing & Machine-Specific Configs
 # ==============================================================================
-api/wrangler.toml
+wrangler.toml
 **/wrangler.local.*
 .wrangler/
 **/.wrangler/
@@ -84,8 +84,7 @@ logs/
 # Browser Extension Build Artifacts & Packages
 # ==============================================================================
 *.crx
-collectors/browser/dist/
-collectors/browser/**/*.zip
+apps/browser-extension/**/*.zip
 
 # ==============================================================================
 # Rust / Cargo / Tauri
@@ -97,7 +96,7 @@ collectors/browser/**/*.zip
 *.exe
 *.dll
 *.msi
-apps/windows-tauri/src-tauri/gen/schemas/
+apps/windows/src-tauri/gen/schemas/
 
 # ==============================================================================
 # Node / pnpm / Vite / TypeScript

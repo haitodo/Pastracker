@@ -5,7 +5,7 @@ members = [
   "crates/pastracker-nmhost",
   "crates/pastracker-win-collector",
   "crates/pastracker-android-ffi",
-  "apps/windows-tauri/src-tauri",
+  "apps/windows/src-tauri",
 ]
 
 [workspace.package]

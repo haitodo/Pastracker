@@ -179,7 +179,7 @@ stateDiagram-v2
 Edge / Chrome / Brave / Vivaldi 向けに TypeScript（**`pnpm` 専用**）で実装し、`<all_urls>` ホスト権限やコンテンツスクリプトを一切要求しない最小権限（`history`, `tabs`, `storage`, `alarms`, `idle`, `nativeMessaging`）とする。
 
 1. **開発者モード（unpacked）＆パッケージ（`.zip` / `.crx`）両対応ビルドと拡張 ID 固定**：
-   - 初回生成した RSA-2048 鍵（`.keys/extension.pem`、Git 管理外）の公開鍵を `manifest.json` の `"key"` に固定埋め込みする。これにより `pnpm build:unpacked`（`dist/unpacked/`）、`pnpm build:zip`（`.zip`）、`pnpm build:crx`（署名済み CRX3）の**全形態で同一の 32 文字拡張機能 ID が維持**され、更新や読込方式の切替でも `IndexedDB` キュー・`source_id`・Native Messaging の `allowed_origins` が維持される。
+   - 初回生成した RSA-2048 鍵（`apps/browser-extension/.keys/extension.pem`、Git 管理外）の公開鍵を `manifest.json` の `"key"` に固定埋め込みする。`apps/browser-extension/` で実行する `pnpm build:unpacked`（`dist/unpacked/`）、`pnpm build:zip`（`.zip`）、`pnpm build:crx`（署名済み CRX3）の**全形態で同一の 32 文字拡張機能 ID が維持**され、更新や読込方式の切替でも `IndexedDB` キュー・`source_id`・Native Messaging の `allowed_origins` が維持される。
 2. **拡張の強制自動登録禁止と Native Messaging ローカル優先直結**：
    - グループポリシー（`ExtensionInstallForcelist`）やブラウザの `External Extensions` / `User Data` への拡張機能自動インストールは一切実装せず、拡張の導入・更新は必ずユーザー自身が手動実施する。
    - 同一 Windows PC 上での連携は、ローカル HTTP サーバー（待ち受けポート）を一切開かず、ユーザーが Windows アプリ設定画面で明示的に登録した `HKCU\Software\...\NativeMessagingHosts\dev.pastracker.nmhost` を通じて小型 Rust ホスト（`pastracker-nmhost.exe`）をオンデマンド起動する方式を採用する。
@@ -406,15 +406,18 @@ sequenceDiagram
 - **Node.js / TypeScript**：**`pnpm` ワークスペース専用**（`npm` / `yarn` / `bun` 使用禁止）。
 - **Python**（補助検証スクリプト等を作る場合）：**`uv` 専用**（`pip` / `poetry` / `conda` 使用禁止）。
 - **ディレクトリ構成**：
+  - `apps/windows/`：Tauri v2 ホスト（`src-tauri`）＋ React 19 / TypeScript 日本語 UI（`ui`）
+  - `apps/android/`：Kotlin + Jetpack Compose + WorkManager + OkHttp。ビルド時の SDK 設定は [gradle.properties](../apps/android/gradle.properties) を参照。
+  - `apps/browser-extension/`：Edge / Chrome MV3 拡張（ソースは `src/`、ビルド出力は `dist/`）
+  - `services/api/`：Cloudflare Workers の API。D1 の SQL は `services/api/migrations/` に置き、Wrangler と API テストで共有する。
   - `crates/pastracker-core/`：OS 非依存 Rust コア（サニタイズ、SQLite、走査線集計、活動指標、Sans-I/O 同期）
   - `crates/pastracker-win-collector/`：Win32 イベントフック、UIPI、AUMID、Modern Standby、ネイティブトレイ
+  - `crates/pastracker-nmhost/`：ブラウザ拡張と Windows 版をつなぐ Native Messaging ホスト
   - `crates/pastracker-android-ffi/`：UniFFI ＋ Direct `ByteBuffer` JNI バインディング（16KB ページアライン設定）
-  - `apps/windows-tauri/`：Tauri v2 ホスト（`src-tauri`）＋ React 19 / TypeScript 日本語 UI（`ui`）
-  - `apps/android/`：Android OS 17（`targetSdk = 37`）Kotlin + Jetpack Compose + WorkManager + OkHttp
   - `packages/privacy-engine/`：TypeScript 版共通サニタイズエンジン（拡張・Workers 共有）
-  - `collectors/browser/`：Edge / Chrome MV3 拡張（`pnpm build:unpacked` / `build:zip` / `build:crx`）
-  - `api/`：Cloudflare Workers + D1 マイグレーション（`migrations/`）
   - `contracts/`：JSON Schema および Rust / TS 共通サニタイズテストベクタ
+  - `assets/logo/`：各アプリのアイコンに使うロゴの元画像
+  - `docs/`：設計書と測定手順
 
 ### 10.2 段階的実装手順
 
@@ -430,7 +433,7 @@ sequenceDiagram
 ### 10.3 各端末への手動導入・更新規約
 
 - **Windows 版（Tauri v2）**：ポータブル配布物をユーザー指定フォルダへ展開し、タスクスケジューラ登録（`HighestAvailable` 推奨）を手動実行する。ブラウザのプロファイルやレジストリには一切変更を加えない。
-- **PC ブラウザ拡張**：`pnpm build:all` で開発者モード用ディレクトリ（`dist/unpacked/`）とパッケージ（`.zip` / `.crx`）の双方を出力可能とし、**インストールおよび更新は必ずユーザーが手動でブラウザ上から実施する（レジストリやポリシーによる自動登録は一切行わない）**。
+- **PC ブラウザ拡張**：リポジトリ直下で `pnpm build:browser` を実行し、開発者モード用ディレクトリ（`apps/browser-extension/dist/unpacked/`）とパッケージ（`.zip` / `.crx`）を出力する。**インストールおよび更新は必ずユーザーが手動でブラウザ上から実施する（レジストリやポリシーによる自動登録は一切行わない）**。
 - **Android 17 版**：固定署名鍵で署名した 16KB アライン済みリリース APK を USB `adb install -r`（または本人限定 Google Play 内部テストトラック／手動導入）でインストールし、アプリ内ヘルスチェック画面から4つの OS 設定（利用状況アクセス・自動休止除外・バッテリー制限なし・バックグラウンド許可）を有効化する。
 
 ---
@@ -466,10 +469,9 @@ sequenceDiagram
 
 ```powershell
 pnpm build:ui
-$env:CARGO_TARGET_DIR = "$PWD\target"
-cargo build --release -p pastracker-windows-tauri -p pastracker-nmhost
-./apps/windows-tauri/scripts/measure-resident.ps1 -TestWindow -Seconds 30
-./apps/windows-tauri/scripts/measure-resident.ps1 -Seconds 315
+cargo build --locked --release --target-dir target -p pastracker-windows-tauri -p pastracker-nmhost
+./apps/windows/scripts/measure-resident.ps1 -TestWindow -Seconds 30
+./apps/windows/scripts/measure-resident.ps1 -Seconds 315
 ```
 
 ---
