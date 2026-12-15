@@ -693,8 +693,8 @@ pub async fn cmd_trigger_sync_now(state: State<'_, AppState>) -> Result<String, 
     }
     let cloud = state.cloud.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ingest_token = load_secret(CRED_INGEST_TOKEN_KEY)?;
-        let app_token = load_secret(CRED_APP_SYNC_TOKEN_KEY)?;
+        let ingest_token = load_secret(CRED_INGEST_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
+        let app_token = load_secret(CRED_APP_SYNC_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
         if ingest_token.is_none() && app_token.is_none() {
             return Err(
                 "トークン（pst_ing_* または pst_app_*）が資格情報マネージャーに保存されていません。"
@@ -706,7 +706,11 @@ pub async fn cmd_trigger_sync_now(state: State<'_, AppState>) -> Result<String, 
             ingest_token.as_deref(),
             app_token.as_deref(),
         )?;
-        let mut parts = vec![format!("送信 {}件", res.pushed_records)];
+        let mut parts = vec![if ingest_token.is_some() {
+            format!("送信 {}件", res.pushed_records)
+        } else {
+            "ログ送信なし（書込専用トークン未設定）".into()
+        }];
         if res.pushed_meta > 0 {
             parts.push(format!("設定同期 {}件", res.pushed_meta));
         }
@@ -715,8 +719,10 @@ pub async fn cmd_trigger_sync_now(state: State<'_, AppState>) -> Result<String, 
                 "受信 {}件 (seq #{})",
                 res.pulled_records, res.latest_batch_seq
             ));
+        } else {
+            parts.push("受信なし（アプリ同期トークン未設定）".into());
         }
-        Ok(format!("E2EE 同期完了: {}", parts.join(" / ")))
+        Ok(parts.join(" / "))
     })
     .await
     .map_err(|e| e.to_string())?

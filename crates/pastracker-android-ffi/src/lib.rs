@@ -695,6 +695,21 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetMa
     to_jstring(&mut env, &key_id)
 }
 
+// Empty string means an empty queue. Null signals a preparation failure so
+// the Android worker can retry while still pulling unrelated changes.
+fn prepared_json<T: serde::Serialize>(
+    env: &mut JNIEnv,
+    result: Result<Option<T>, String>,
+) -> jstring {
+    match result {
+        Ok(None) => to_jstring(env, ""),
+        Ok(Some(req)) => serde_json::to_string(&req)
+            .map(|json| to_jstring(env, &json))
+            .unwrap_or(core::ptr::null_mut()),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
 /// Sans-I/O zero-knowledge E2EE sync prepare: builds encrypted JSON batch for Kotlin OkHttp.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareSyncBatchJson(
@@ -709,10 +724,10 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepa
     let sid = read_jstr(&mut env, &source_id);
     let mk = read_jstr(&mut env, &master_key);
     let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
-        return to_jstring(&mut env, "");
+        return core::ptr::null_mut();
     };
     let Ok(store) = LocalStore::open(&path) else {
-        return to_jstring(&mut env, "");
+        return core::ptr::null_mut();
     };
     let status = if store
         .get_pause_state()
@@ -737,12 +752,10 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepa
     } else {
         "normal"
     };
-    let out = SansIoSync::prepare_ingest_batch(&store, &keyring, &sid, "android", mode, cov)
-        .ok()
-        .flatten()
-        .and_then(|req| serde_json::to_string(&req).ok())
-        .unwrap_or_default();
-    to_jstring(&mut env, &out)
+    prepared_json(
+        &mut env,
+        SansIoSync::prepare_ingest_batch(&store, &keyring, &sid, "android", mode, cov),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -830,17 +843,12 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepa
     let path = read_jstr(&mut env, &db_path);
     let mk = read_jstr(&mut env, &master_key);
     let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
-        return to_jstring(&mut env, "");
+        return core::ptr::null_mut();
     };
     let Ok(store) = LocalStore::open(&path) else {
-        return to_jstring(&mut env, "");
+        return core::ptr::null_mut();
     };
-    let out = SansIoSync::prepare_meta_push(&store, &keyring)
-        .ok()
-        .flatten()
-        .and_then(|p| serde_json::to_string(&p).ok())
-        .unwrap_or_default();
-    to_jstring(&mut env, &out)
+    prepared_json(&mut env, SansIoSync::prepare_meta_push(&store, &keyring))
 }
 
 #[unsafe(no_mangle)]
@@ -972,7 +980,9 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetSy
     let Ok(store) = LocalStore::open(&path) else {
         return to_jstring(&mut env, "{}");
     };
-    let (pending, quarantine) = store.pending_and_quarantine_counts().unwrap_or((0, 0));
+    let Ok((pending_logs, pending_meta, quarantine)) = store.queue_counts() else {
+        return to_jstring(&mut env, "{}");
+    };
     let last_push = store
         .get_kv("last_push_at")
         .ok()
@@ -991,7 +1001,8 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetSy
         .unwrap_or(0);
 
     let out = serde_json::json!({
-        "pending_count": pending,
+        "pending_count": pending_logs + pending_meta,
+        "pending_log_count": pending_logs,
         "quarantine_count": quarantine,
         "last_push_at": last_push,
         "last_pull_at": last_pull,

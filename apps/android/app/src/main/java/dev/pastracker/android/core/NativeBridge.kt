@@ -118,12 +118,13 @@ object NativeBridge {
 
     external fun nativeGetMasterKeyId(masterKey: String): String
 
+    // For activity and metadata, null indicates failure and "" an empty queue.
     external fun nativePrepareSyncBatchJson(
         dbPath: String,
         sourceId: String,
         masterKey: String,
         nowMs: Long,
-    ): String
+    ): String?
 
     external fun nativeApplySyncAck(
         dbPath: String,
@@ -146,7 +147,7 @@ object NativeBridge {
         responseJson: String,
     ): Int
 
-    external fun nativePrepareMetaPushJson(dbPath: String, masterKey: String): String
+    external fun nativePrepareMetaPushJson(dbPath: String, masterKey: String): String?
 
     external fun nativeApplyMetaPushAck(
         dbPath: String,

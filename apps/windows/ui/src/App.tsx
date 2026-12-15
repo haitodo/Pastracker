@@ -105,6 +105,7 @@ export function App() {
   const [healthAlerts, setHealthAlerts] = useState<RemoteHealthAlert[]>([]);
   const [dismissedAlertKeys, setDismissedAlertKeys] = useState<string[]>([]);
   const [quickSyncing, setQuickSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ message: string; failed: boolean } | null>(null);
 
   // Per-menu right sidebar widths & configurable defaults (timeline / apps / history)
   const [sidebarState, setSidebarState] = useState(() => {
@@ -428,15 +429,17 @@ export function App() {
   const handleQuickSync = async () => {
     if (quickSyncing) return;
     setQuickSyncing(true);
+    setSyncNotice(null);
     try {
-      await triggerSyncNow();
-      refreshSyncedAppIcons();
-      const st = await getSystemStatus();
-      setHealthAlerts(st.health_alerts ?? []);
-      await refreshAfterChange();
-    } catch {
-      changeTab("settings");
+      const message = await triggerSyncNow();
+      setSyncNotice({ message, failed: false });
+    } catch (e) {
+      setSyncNotice({ message: `同期未完了　${String(e)}`, failed: true });
     } finally {
+      refreshSyncedAppIcons();
+      const st = await getSystemStatus().catch(() => null);
+      if (st) setHealthAlerts(st.health_alerts ?? []);
+      await refreshAfterChange();
       setQuickSyncing(false);
     }
   };
@@ -604,6 +607,21 @@ export function App() {
       {/* メインスクロール領域 + 右詳細インスペクタ */}
       <div ref={workspaceBodyRef} className="workspace-body">
         <main className="main-scroll">
+          {syncNotice && (
+            <div
+              role={syncNotice.failed ? "alert" : "status"}
+              style={{
+                display: "flex", alignItems: "center", gap: 10, padding: "7px 14px",
+                fontSize: 12, borderBottom: "1px solid var(--border-subtle)",
+                color: syncNotice.failed ? "var(--status-danger)" : "var(--text-primary)",
+              }}
+            >
+              <span style={{ flex: 1, overflowWrap: "anywhere" }}>{syncNotice.message}</span>
+              <button type="button" className="pill-btn" onClick={() => setSyncNotice(null)}>
+                閉じる
+              </button>
+            </div>
+          )}
           {visibleAlerts.length > 0 && (
             <div
               role="status"
@@ -721,6 +739,7 @@ export function App() {
               onChangeSidebarDefault={handleChangeSidebarDefault}
               onResetSidebarDefaults={handleResetSidebarDefaults}
               onSynced={(alerts) => {
+                setSyncNotice(null);
                 refreshSyncedAppIcons();
                 setHealthAlerts(alerts);
                 void refreshAfterChange();

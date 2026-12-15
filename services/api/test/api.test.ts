@@ -415,7 +415,9 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       }),
       env,
     );
-    expect(((await retryRes.json()) as { status: string }).status).toBe("already_committed");
+    expect(await retryRes.json()).toMatchObject({
+      status: "already_committed", accepted_count: 2, rejected: ack.rejected,
+    });
 
     // Mutated retry with same batch_id -> 409 Conflict
     const tamperRes = await worker.fetch(
@@ -1033,6 +1035,76 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(andDelta.records.length).toBe(2);
     const chromeRec = andDelta.records.find((r) => r.source_id === "src-local-chrome-prof1");
     expect(chromeRec?.browser_tag).toBe(chromeTag);
+  });
+
+  it("resumes a partially committed Windows v2 upload and exchanges deltas with Android v1", async () => {
+    const { env, appToken, keyring } = await setupEnv();
+    const now = Date.now();
+    const post = (path: string, token: string, payload: unknown) =>
+      worker.fetch(new Request(`https://app.example.com${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }), env);
+    async function register(os: "windows" | "android") {
+      const res = await post("/v1/admin/sources", appToken, {
+        device_id: `dev-${os}`, device_name: os, name: os, os,
+        device_type: os === "windows" ? "desktop" : "mobile",
+        source_id: `src-${os}`,
+        source_type: os === "windows" ? "windows_os" : "android_usage",
+      });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { token_once: string }).token_once;
+    }
+    const win = await register("windows");
+    const android = await register("android");
+    const session = (os: "windows" | "android") => keyring.encryptAppSessionRecord({
+      record_id: `record-${os}`, os, app_key: `${os}:example`, app_name: "Example",
+      start_at: now - 3000, end_at: now - 1000,
+    });
+    const host = {
+      batch_id: "batch-host", source_id: "src-windows", records: [session("windows")],
+      sync_mode: "normal", coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+    };
+    const browser = {
+      batch_id: "batch-web", source_id: "src-browser", source_type: "browser_ext",
+      records: [keyring.encryptWebVisitRecord({
+        record_id: "record-web", url: "https://example.com/", domain: "example.com",
+        visited_at: now - 500, origin_kind: 0,
+      })],
+    };
+    const multi = (batches: unknown[]) => post("/v2/ingest", win, { schema_version: 3, batches });
+    // The Windows source is already committed when a later item fails.
+    expect((await multi([host, { ...browser, source_id: "src-android" }])).status).toBe(403);
+    const retry = await multi([{ ...host, sync_mode: "backfill", coverage: [] }, browser]);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ results: [
+      { status: "already_committed", accepted_count: 1 }, { status: "committed", accepted_count: 1 },
+    ] });
+    expect((await multi([{ ...host, records: [] }])).status).toBe(409);
+
+    const phone = {
+      schema_version: 3, batch_id: "batch-phone", source_id: "src-android",
+      records: [session("android")], coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+    };
+    expect((await post("/v1/ingest", android, phone)).status).toBe(200);
+    phone.coverage[0]!.through_at += 5000;
+    expect(await (await post("/v1/ingest", android, phone)).json()).toMatchObject({
+      status: "already_committed", accepted_count: 1,
+    });
+    async function pull(local: string, since: number) {
+      const res = await worker.fetch(new Request(
+        `https://app.example.com/v1/sync/pull?exclude_source_ids=${local}&since_batch_seq=${since}&include_storage=1`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ), env);
+      expect(res.status).toBe(200);
+      const delta = await res.json() as { latest_batch_seq: number; records: { source_id: string }[] };
+      expect(delta.latest_batch_seq).toBe(3);
+      return delta.records.map((r) => r.source_id);
+    }
+    expect(await pull("src-android", 0)).toEqual(["src-windows", "src-browser"]);
+    expect(await pull("src-windows,src-browser", 0)).toEqual(["src-android"]);
+    expect(await pull("src-android", 3)).toEqual([]);
   });
 
   it("supports intra-batch ciphertext dedup, v4 R2 dictionary-deduplicated cold app title pruning, and unified /v1/history/search", async () => {

@@ -9,6 +9,57 @@ use pastracker_core::timeline_blocks::compute_timeline_day_view;
 use pastracker_core::{E2eeKeyring, LocalStore};
 
 #[test]
+fn both_timelines_show_local_and_remote_activity_after_resuming_from_a_cursor() {
+    let pc = LocalStore::open_in_memory().unwrap();
+    let phone = LocalStore::open_in_memory().unwrap();
+    let key = E2eeKeyring::from_secret("timeline-sync-test").unwrap();
+    let tz = parse_tz("Asia/Tokyo");
+    let now = 1_797_307_200_000;
+    let date = logical_date_for_utc(now, tz, 4);
+    for (db, os, app, start) in [
+        (&pc, "windows", "windows:exe:editor.exe", now - 600_000),
+        (&phone, "android", "android:dev.example.reader", now - 300_000),
+    ] {
+        db.set_kv("last_pull_batch_seq", "45").unwrap();
+        db.enqueue_and_cache(os, os, None, &IngestRecord::AppSession {
+            record_id: format!("rec-{os}"),
+            app_key: app.into(),
+            app_name: Some("Example".into()),
+            browser_family: None,
+            window_title: None,
+            start_at: start,
+            end_at: start + 120_000,
+            quality: 0,
+            is_continued: 0,
+        }).unwrap();
+    }
+    let win = SansIoSync::prepare_multi_ingest_batch(
+        &pc, &key, "windows", "windows", "normal", vec![],
+    ).unwrap().unwrap();
+    let android = SansIoSync::prepare_ingest_batch(
+        &phone, &key, "android", "android", "normal", vec![],
+    ).unwrap().unwrap();
+    let win: serde_json::Value = serde_json::from_str(&win.body_json).unwrap();
+    let android: serde_json::Value = serde_json::from_str(&android.body_json).unwrap();
+    for (db, local, remote, record) in [
+        (&pc, DeviceScope::Windows, "android", &android["records"][0]),
+        (&phone, DeviceScope::Android, "windows", &win["batches"][0]["records"][0]),
+    ] {
+        let delta = serde_json::json!({
+            "latest_batch_seq": 47,
+            "records": [{"source_id": remote, "os": remote, "record": record}]
+        });
+        SansIoSync::apply_pull_delta(db, &key, &delta.to_string(), now).unwrap();
+        let view = compute_timeline_day_view(
+            db, date, tz, 4, DeviceScope::All, local, now, None,
+        ).unwrap();
+        assert_eq!((view.windows_sec, view.android_sec), (120, 120));
+        assert_eq!(db.get_kv("last_pull_batch_seq").unwrap().as_deref(), Some("47"));
+        assert_eq!(db.queue_counts().unwrap(), (1, 0, 0), "no re-upload of the remote log");
+    }
+}
+
+#[test]
 fn upsert_supersede_merges_checkpoints_without_session_fragmentation() {
     let store = LocalStore::open_in_memory().expect("in-memory store");
     let source_id = "0193a000-1111-7000-8000-000000000010";

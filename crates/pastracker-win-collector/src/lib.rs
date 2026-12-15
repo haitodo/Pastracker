@@ -1,4 +1,5 @@
 pub mod app_resolver;
+mod cloud_sync;
 pub mod credentials;
 pub mod installed_apps;
 pub mod native_messaging;
@@ -24,7 +25,7 @@ use pastracker_core::cf_analytics::{
     save_cached_usage_report, should_refresh_usage_cache,
 };
 use pastracker_core::models::{
-    ActivityTimelineLive, ColdManifestDescriptor, CoverageUpdate, UnifiedHistorySearchResponse,
+    ActivityTimelineLive, ColdManifestDescriptor, UnifiedHistorySearchResponse,
 };
 use pastracker_core::psta::verify_psta_sha256;
 use pastracker_core::sync::{SansIoSync, normalize_cloud_base_url};
@@ -187,126 +188,12 @@ fn execute_cloud_sync(
         return Err("有効なクラウド API URL（https://...）を設定してください。".to_string());
     };
 
-    let mut result = CloudSyncResult::default();
+    let result = cloud_sync::sync(
+        store, source_id, &base_url, ingest_token, app_sync_token, keyring,
+        &mut winhttp::send_https_request,
+    )?;
 
-    // 1. Push local pending log batches (`POST /v2/ingest` multi-source coalesced E2EE)
-    if let Some(ing_tok) = ingest_token.filter(|s| !s.trim().is_empty()) {
-        let auth_header = format!("Bearer {}", ing_tok.trim());
-        let ingest_url = format!("{base_url}/v2/ingest");
-        let is_paused = store
-            .get_pause_state()
-            .map(|p| p.is_paused)
-            .unwrap_or(false);
-        let sync_mode = if store.has_pending_at_least(1_001).unwrap_or(false) {
-            "backfill"
-        } else {
-            "normal"
-        };
-
-        for page in 0..20 {
-            let now_ms = now_utc_ms();
-            let coverage = if page == 0 {
-                vec![CoverageUpdate {
-                    stream_kind: "app".to_string(),
-                    through_at: now_ms,
-                    status: if is_paused { "paused" } else { "ok" }.to_string(),
-                }]
-            } else {
-                Vec::new()
-            };
-
-            let Some(prepared) = SansIoSync::prepare_multi_ingest_batch(
-                store, keyring, source_id, "windows", sync_mode, coverage,
-            )?
-            else {
-                break;
-            };
-
-            let resp = winhttp::send_https_request(
-                "POST",
-                &ingest_url,
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Authorization", &auth_header),
-                ],
-                Some(&prepared.body_json),
-            )?;
-            if resp.status != 200 {
-                return Err(format!("Ingest HTTP {}: {}", resp.status, resp.body));
-            }
-            let ack = SansIoSync::apply_multi_ingest_ack(
-                store,
-                &prepared.items,
-                &resp.body,
-                now_ms,
-            )?;
-            result.pushed_records += ack.results.iter().map(|r| r.accepted_count).sum::<usize>();
-
-            if sync_mode == "backfill" {
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-    }
-
-    // 2. Metadata LWW push + multi-device delta pull (`pst_app_*`)
-    if let Some(app_tok) = app_sync_token.filter(|s| !s.trim().is_empty()) {
-        let auth_header = format!("Bearer {}", app_tok.trim());
-
-        // 2a. Push encrypted category / app_meta / domain_meta mutations (`POST /v1/sync/push-meta`)
-        if let Some(meta_push) = SansIoSync::prepare_meta_push(store, keyring)? {
-            let meta_url = format!("{base_url}/v1/sync/push-meta");
-            let resp = winhttp::send_https_request(
-                "POST",
-                &meta_url,
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Authorization", &auth_header),
-                ],
-                Some(&meta_push.body_json),
-            )?;
-            if resp.status != 200 {
-                return Err(format!("Meta push HTTP {}: {}", resp.status, resp.body));
-            }
-            let count = meta_push.mutation_keys.len();
-            SansIoSync::apply_meta_push_ack_with_icons(
-                store,
-                &meta_push.mutation_keys,
-                &meta_push.synced_icons,
-                &resp.body,
-            )?;
-            result.pushed_meta += count;
-        }
-
-        // 2b. Pull & decrypt multi-device records, metadata, health alerts & zero-scan storage summary
-        for pull_page in 0..10 {
-            let now_ms = now_utc_ms();
-            let pull_url = SansIoSync::build_pull_url_with_opts(
-                store,
-                &base_url,
-                Some(source_id),
-                now_ms,
-                pull_page == 0,
-            )?;
-            let resp = winhttp::send_https_request(
-                "GET",
-                &pull_url,
-                &[("Authorization", &auth_header)],
-                None,
-            )?;
-            if resp.status != 200 {
-                return Err(format!("Sync pull HTTP {}: {}", resp.status, resp.body));
-            }
-            let summary =
-                SansIoSync::apply_pull_delta_detailed(store, keyring, &resp.body, now_ms)?;
-            result.pulled_records += summary.records_applied;
-            result.latest_batch_seq = summary.latest_batch_seq;
-            if !summary.has_more_batches {
-                break;
-            }
-        }
-    }
-
-    // 3. Piggyback zero-cost Cloudflare GraphQL Analytics refresh onto sync child (max once per 15m, never resident-polled!)
+    // Keep diagnostics off the resident worker and outside the sync transaction.
     let now_ms = now_utc_ms();
     if should_refresh_usage_cache(store, now_ms, CF_USAGE_BG_SYNC_TTL_MS) {
         let _ = refresh_cloudflare_usage_internal(store, false);

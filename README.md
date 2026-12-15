@@ -72,6 +72,34 @@ pnpm build:windows
 2. `pnpm --filter @pastracker/api migrate:local` でローカルの D1 に SQL を適用します。
 3. `pnpm --filter @pastracker/api dev` で Worker を起動します。
 
+### 同期 API の更新
+
+Windows は PC 本体とブラウザのログをまとめて `/v2/ingest` に送信し、Android は `/v1/ingest` に送信します。どちらも `/v1/sync/pull` で受信します。Worker の更新後は、アプリに設定したベース URL の `/health` で `service` が `pastracker-api`、`version` が `3.1` 以降であることを確認してください。
+
+旧プレリリース版と現行版で `0001_init.sql` の内容が異なります。D1 の適用履歴はファイル名で管理されるため、旧版では追加の移行が一度だけ必要です。次のコマンドで対象データベースを判定できます。
+
+```powershell
+pnpm --filter @pastracker/api exec wrangler d1 execute pastracker-db --remote --command "SELECT name FROM sqlite_master WHERE name IN ('ingest_batches', 'cloud_storage_state')"
+```
+
+- `cloud_storage_state` があれば現行形式です。新規作成時と同様に通常のマイグレーションだけで更新できます。
+- `ingest_batches` だけがあれば旧形式です。復元用ブックマークを控えてから、[旧版専用 SQL](services/api/upgrades/legacy-0001.sql) を一括適用してください。旧 R2 アーカイブがある場合や ID が小文字の UUID 形式でない場合は、移行を中止して元の状態に戻します。
+
+```powershell
+# 旧形式の場合だけ実行
+pnpm --filter @pastracker/api exec wrangler d1 time-travel info pastracker-db
+pnpm --filter @pastracker/api exec wrangler d1 execute pastracker-db --remote --file=upgrades/legacy-0001.sql
+```
+
+通常の更新では、D1 の変更を適用してから Worker をデプロイします。各コマンドの成功を確認して次に進んでください。
+
+```powershell
+pnpm --filter @pastracker/api exec wrangler d1 migrations apply pastracker-db --remote
+pnpm --filter @pastracker/api exec wrangler deploy --keep-vars
+```
+
+更新後に Windows → Android → Windows の順で同期し、両端末の「最終受信」と「送信待ち」を確認します。受信件数は前回からの差分です。端末に表示するデバイスの絞り込みは「すべて」にしてください。
+
 ## Android APK のビルド
 
 ### GitHub Actions でビルド

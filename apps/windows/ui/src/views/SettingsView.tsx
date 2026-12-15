@@ -272,10 +272,11 @@ export function SettingsView({
     try {
       const msg = await triggerSyncNow();
       setSaveMsg(msg);
-      await reloadStatus();
     } catch (e) {
-      setSaveMsg(`同期エラー: ${String(e)}`);
+      setSaveMsg(`同期未完了　${String(e)}`);
     } finally {
+      // A pull may have succeeded even if the upload failed.
+      await reloadStatus();
       setSyncing(false);
     }
   };
@@ -643,7 +644,7 @@ export function SettingsView({
                 {syncing ? "同期中..." : "今すぐ双方向同期"}
               </button>
             </div>
-            {saveMsg && <div style={{ fontSize: 12, color: "var(--stamp-text)" }}>{saveMsg}</div>}
+            {saveMsg && <div role="status" style={{ fontSize: 12, color: "var(--stamp-text)", overflowWrap: "anywhere" }}>{saveMsg}</div>}
           </div>
         </div>
 

@@ -1,0 +1,488 @@
+use std::thread;
+use std::time::Duration;
+
+use pastracker_core::sync::SansIoSync;
+use pastracker_core::{CoverageUpdate, E2eeKeyring, LocalStore};
+
+use crate::CloudSyncResult;
+use crate::win_events::now_utc_ms;
+use crate::winhttp::HttpResponse;
+
+type SendRequest<'a> =
+    dyn FnMut(&str, &str, &[(&str, &str)], Option<&str>) -> Result<HttpResponse, String> + 'a;
+
+struct Session<'a> {
+    store: &'a LocalStore,
+    source_id: &'a str,
+    base_url: &'a str,
+    keyring: &'a E2eeKeyring,
+    send: &'a mut SendRequest<'a>,
+    result: CloudSyncResult,
+}
+
+pub(super) fn sync(
+    store: &LocalStore,
+    source_id: &str,
+    base_url: &str,
+    ingest_token: Option<&str>,
+    app_sync_token: Option<&str>,
+    keyring: &E2eeKeyring,
+    send: &mut SendRequest<'_>,
+) -> Result<CloudSyncResult, String> {
+    let mut session = Session {
+        store,
+        source_id,
+        base_url,
+        keyring,
+        send,
+        result: CloudSyncResult::default(),
+    };
+    let mut errors = Vec::new();
+    if let Some(token) = ingest_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = session.push_records(&format!("Bearer {token}")) {
+            errors.push(format!("ログ送信エラー（{e}）"));
+        }
+    }
+
+    // Separate credentials and queues. A failed upload must never prevent
+    // applying an independent pull or moving its cursor forward.
+    if let Some(token) = app_sync_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let auth = format!("Bearer {token}");
+        if let Err(e) = session.push_meta(&auth) {
+            errors.push(format!("設定送信エラー（{e}）"));
+        }
+        if let Err(e) = session.pull(&auth) {
+            errors.push(format!("受信エラー（{e}）"));
+        }
+    }
+
+    let result = session.result;
+    if errors.is_empty() {
+        Ok(result)
+    } else {
+        Err(format!(
+            "{} / 送信済み {}件 / 受信済み {}件",
+            errors.join(" / "),
+            result.pushed_records,
+            result.pulled_records
+        ))
+    }
+}
+
+fn checked_body(resp: HttpResponse) -> Result<String, String> {
+    if resp.status == 200 {
+        return Ok(resp.body);
+    }
+    // Do not display a whole proxy error page or arbitrary response data.
+    let code = serde_json::from_str::<serde_json::Value>(&resp.body)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_owned))
+        .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .unwrap_or_default();
+    Err(format!("HTTP {} {code}", resp.status).trim_end().to_owned())
+}
+
+impl Session<'_> {
+    fn post(&mut self, path: &str, auth: &str, body: &str) -> Result<HttpResponse, String> {
+        (self.send)(
+            "POST",
+            &format!("{}{path}", self.base_url),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", auth),
+            ],
+            Some(body),
+        )
+    }
+
+    // The original Worker routes unknown paths through app authentication,
+    // so /v2/ingest responds 401 even with a valid write-only token.
+    fn legacy_worker(&mut self) -> bool {
+        let url = format!("{}/health", self.base_url);
+        let Ok(resp) = (self.send)("GET", &url, &[], None) else {
+            return false;
+        };
+        let Ok(health) = serde_json::from_str::<serde_json::Value>(&resp.body) else {
+            return false;
+        };
+        resp.status == 200
+            && health["ok"] == true
+            && health["service"] == "pastracker-api"
+            && health["e2ee"] == true
+            && health.get("version").is_none()
+    }
+
+    fn push_records(&mut self, auth: &str) -> Result<(), String> {
+        let store = self.store;
+        let paused = store
+            .get_pause_state()
+            .map_err(|e| e.to_string())?
+            .is_paused;
+        let mode = if store
+            .has_pending_at_least(1_001)
+            .map_err(|e| e.to_string())?
+        {
+            "backfill"
+        } else {
+            "normal"
+        };
+        let mut legacy = false;
+        let mut rejected = 0;
+        for page in 0..20 {
+            let now = now_utc_ms();
+            let coverage = || {
+                vec![CoverageUpdate {
+                    stream_kind: "app".into(),
+                    through_at: now,
+                    status: if paused { "paused" } else { "ok" }.into(),
+                }]
+            };
+
+            if !legacy {
+                let Some(prepared) = SansIoSync::prepare_multi_ingest_batch(
+                    store,
+                    self.keyring,
+                    self.source_id,
+                    "windows",
+                    mode,
+                    if page == 0 { coverage() } else { Vec::new() },
+                )?
+                else {
+                    break;
+                };
+                let resp = self.post("/v2/ingest", auth, &prepared.body_json)?;
+                if page == 0 && matches!(resp.status, 401 | 404 | 405) && self.legacy_worker() {
+                    legacy = true;
+                } else {
+                    let ack = SansIoSync::apply_multi_ingest_ack(
+                        store,
+                        &prepared.items,
+                        &checked_body(resp)?,
+                        now,
+                    )?;
+                    for batch in ack.results {
+                        self.result.pushed_records += batch.accepted_count;
+                        rejected += batch.rejected.len();
+                    }
+                }
+            }
+
+            if legacy {
+                // The v1 coordinator drains already assigned v2 batches one
+                // source at a time, keeping the batch ID until a verified ACK.
+                let Some(req) = SansIoSync::prepare_ingest_batch(
+                    store,
+                    self.keyring,
+                    self.source_id,
+                    "windows",
+                    mode,
+                    coverage(),
+                )?
+                else {
+                    break;
+                };
+                let resp = self.post("/v1/ingest", auth, &req.body_json)?;
+                let ack = SansIoSync::apply_ingest_ack(
+                    store,
+                    &req.batch_id,
+                    req.record_count,
+                    &checked_body(resp)?,
+                    now,
+                )?;
+                self.result.pushed_records += ack.accepted_count;
+                rejected += ack.rejected.len();
+            }
+
+            if mode == "backfill" {
+                thread::sleep(Duration::from_millis(250));
+            }
+            if page == 19 {
+                let (pending, _, _) = store.queue_counts().map_err(|e| e.to_string())?;
+                if pending > 0 {
+                    return Err(format!("送信待ちが残っています。残り {pending}件"));
+                }
+            }
+        }
+        if rejected > 0 {
+            return Err(format!("{rejected}件が拒否され、端末に隔離されました"));
+        }
+        Ok(())
+    }
+
+    fn push_meta(&mut self, auth: &str) -> Result<(), String> {
+        if let Some(req) = SansIoSync::prepare_meta_push(self.store, self.keyring)? {
+            let resp = self.post("/v1/sync/push-meta", auth, &req.body_json)?;
+            SansIoSync::apply_meta_push_ack_with_icons(
+                self.store,
+                &req.mutation_keys,
+                &req.synced_icons,
+                &checked_body(resp)?,
+            )?;
+            self.result.pushed_meta += req.mutation_keys.len();
+        }
+        Ok(())
+    }
+
+    fn pull(&mut self, auth: &str) -> Result<(), String> {
+        for page in 0..10 {
+            let now = now_utc_ms();
+            let url = SansIoSync::build_pull_url_with_opts(
+                self.store,
+                self.base_url,
+                Some(self.source_id),
+                now,
+                page == 0,
+            )?;
+            let resp = (self.send)("GET", &url, &[("Authorization", auth)], None)?;
+            let summary = SansIoSync::apply_pull_delta_detailed(
+                self.store,
+                self.keyring,
+                &checked_body(resp)?,
+                now,
+            )?;
+            self.result.pulled_records += summary.records_applied;
+            self.result.latest_batch_seq = summary.latest_batch_seq;
+            if !summary.has_more_batches {
+                return Ok(());
+            }
+        }
+        Err("未受信のログがあります。次の同期で続きを受信します".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pastracker_core::{EncryptedBatchRequest, IngestRecord};
+    use serde_json::{Value, json};
+
+    fn response(status: u16, body: Value) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status,
+            body: body.to_string(),
+            etag: None,
+        })
+    }
+
+    fn app(os: &str, now: i64) -> IngestRecord {
+        IngestRecord::AppSession {
+            record_id: format!("rec-{os}"),
+            app_key: format!("{os}:example"),
+            app_name: Some("Example".into()),
+            browser_family: None,
+            window_title: None,
+            start_at: now - 1000,
+            end_at: now,
+            quality: 0,
+            is_continued: 0,
+        }
+    }
+
+    #[test]
+    fn legacy_worker_drains_assigned_windows_and_browser_batches_before_pulling() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store
+            .enqueue_and_cache("desktop", "windows", None, &app("windows", now))
+            .unwrap();
+        store
+            .enqueue_and_cache(
+                "local-browser",
+                "windows",
+                Some("edge"),
+                &IngestRecord::WebVisit {
+                    record_id: "rec-web".into(),
+                    url: "https://example.com/".into(),
+                    domain: "example.com".into(),
+                    title: None,
+                    visited_at: now,
+                    origin_kind: 0,
+                    origin_visit_id: None,
+                },
+            )
+            .unwrap();
+        let mut pending = SansIoSync::prepare_multi_ingest_batch(
+            &store,
+            &keys,
+            "desktop",
+            "windows",
+            "normal",
+            vec![],
+        )
+        .unwrap()
+        .unwrap()
+        .items;
+        assert_eq!(pending.len(), 2);
+        let mut probes = 0;
+        let result = sync(
+            &store,
+            "desktop",
+            "https://test",
+            Some("upload"),
+            Some("app"),
+            &keys,
+            &mut |method, url, headers, body| {
+                if url.ends_with("/v2/ingest") {
+                    return response(401, json!({"error":"UNAUTHORIZED"}));
+                }
+                if url.ends_with("/health") {
+                    probes += 1;
+                    assert_eq!(method, "GET");
+                    assert!(headers.is_empty());
+                    return response(
+                        200,
+                        json!({"ok":true,"service":"pastracker-api","e2ee":true}),
+                    );
+                }
+                if url.ends_with("/v1/ingest") {
+                    assert!(headers.contains(&("Authorization", "Bearer upload")));
+                    let raw = body.unwrap();
+                    assert!(!raw.contains("example"));
+                    let req: EncryptedBatchRequest = serde_json::from_str(raw).unwrap();
+                    let pos = pending
+                        .iter()
+                        .position(|item| item.batch_id == req.batch_id)
+                        .unwrap();
+                    assert_eq!(req.source_id, pending.remove(pos).source_id);
+                    if req.source_id == "local-browser" {
+                        assert_eq!(req.source_type.as_deref(), Some("browser_ext"));
+                    }
+                    return response(
+                        200,
+                        json!({
+                            "batch_id":req.batch_id,"status":"committed","committed_at":now,
+                            "accepted_count":1,"rejected":[]
+                        }),
+                    );
+                }
+                assert!(url.contains("/v1/sync/pull?"));
+                assert!(headers.contains(&("Authorization", "Bearer app")));
+                response(200, json!({"latest_batch_seq":7}))
+            },
+        )
+        .unwrap();
+        assert_eq!(probes, 1);
+        assert!(pending.is_empty());
+        assert_eq!(result.pushed_records, 2);
+        assert_eq!(result.latest_batch_seq, 7);
+        assert_eq!(store.queue_counts().unwrap(), (0, 0, 0));
+    }
+
+    #[test]
+    fn real_auth_and_meta_failures_keep_queues_and_still_receive_android() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store
+            .enqueue_and_cache("desktop", "windows", None, &app("windows", now))
+            .unwrap();
+        store
+            .upsert_entity_meta(
+                "website",
+                "example.org",
+                Some("windows"),
+                Some("Example"),
+                1,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        store.set_kv("last_pull_batch_seq", "45").unwrap();
+        let encrypted = SansIoSync::encrypt_ingest_record(
+            &keys,
+            "android",
+            None,
+            &app("android", now),
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let error = sync(
+            &store,
+            "desktop",
+            "https://test",
+            Some("bad"),
+            Some("app"),
+            &keys,
+            &mut |_, url, _, _| {
+                if url.ends_with("/v2/ingest") {
+                    return response(401, json!({"error":"UNAUTHORIZED"}));
+                }
+                if url.ends_with("/health") {
+                    return response(
+                        200,
+                        json!({
+                            "ok":true,"service":"pastracker-api","e2ee":true,"version":"3.1"
+                        }),
+                    );
+                }
+                if url.ends_with("/v1/sync/push-meta") {
+                    return response(500, json!({}));
+                }
+                assert!(url.contains("/v1/sync/pull?since_batch_seq=45&"));
+                response(
+                    200,
+                    json!({"latest_batch_seq":49,"records":[{
+                        "source_id":"phone","os":"android","record":encrypted
+                    }]}),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("401") && error.contains("500") && error.contains("受信済み 1件"));
+        assert_eq!(store.queue_counts().unwrap(), (1, 1, 0));
+        assert_eq!(
+            store.get_kv("last_pull_batch_seq").unwrap().as_deref(),
+            Some("49")
+        );
+        assert!(
+            store
+                .query_app_sessions(now - 2000, now + 1)
+                .unwrap()
+                .iter()
+                .any(|a| a.os == "android")
+        );
+    }
+
+    #[test]
+    fn failed_pull_does_not_roll_back_ack_or_advance_cursor() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store
+            .enqueue_and_cache("desktop", "windows", None, &app("windows", now))
+            .unwrap();
+        store.set_kv("last_pull_batch_seq", "45").unwrap();
+        let error = sync(
+            &store,
+            "desktop",
+            "https://test",
+            Some("upload"),
+            Some("app"),
+            &keys,
+            &mut |_, url, _, body| {
+                if url.ends_with("/v2/ingest") {
+                    let req: Value = serde_json::from_str(body.unwrap()).unwrap();
+                    return response(
+                        200,
+                        json!({"results":[{
+                            "batch_id":req["batches"][0]["batch_id"],"status":"committed",
+                            "committed_at":now,"accepted_count":1,"rejected":[]
+                        }]}),
+                    );
+                }
+                assert!(url.contains("/v1/sync/pull?"));
+                response(503, json!({}))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("503") && error.contains("送信済み 1件"));
+        assert_eq!(store.queue_counts().unwrap(), (0, 0, 0));
+        assert_eq!(
+            store.get_kv("last_pull_batch_seq").unwrap().as_deref(),
+            Some("45")
+        );
+    }
+}

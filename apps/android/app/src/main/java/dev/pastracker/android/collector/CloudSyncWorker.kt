@@ -31,11 +31,12 @@ class CloudSyncWorker(
 
         UsageCollectWorker.harvestNow(applicationContext)
         val res = syncNowDetailed(applicationContext)
-        return if (res.ok) Result.success() else Result.retry()
+        return if (res.ok || res.skipped) Result.success() else Result.retry()
     }
 
     data class SyncSummary(
         val ok: Boolean,
+        val skipped: Boolean = false,
         val pushedRecords: Int = 0,
         val pushedMeta: Int = 0,
         val pulledRecords: Int = 0,
@@ -69,7 +70,7 @@ class CloudSyncWorker(
         fun syncNowDetailed(context: Context): SyncSummary {
             val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
             val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
-                ?: return SyncSummary(ok = true, message = "同期先 URL 未設定")
+                ?: return SyncSummary(ok = false, skipped = true, message = "同期先 URL 未設定")
 
             val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint)
             if (baseUrl.isEmpty()) {
@@ -79,7 +80,7 @@ class CloudSyncWorker(
             val ingestToken = KeystoreVault.loadSecret(context, "ingest_token")?.takeIf { it.isNotBlank() }
             val appSyncToken = KeystoreVault.loadSecret(context, "app_sync_token")?.takeIf { it.isNotBlank() }
             if (ingestToken == null && appSyncToken == null) {
-                return SyncSummary(ok = true, message = "トークン未設定")
+                return SyncSummary(ok = false, skipped = true, message = "トークン未設定")
             }
 
             val masterKey = loadOrInitMasterKey(context)
@@ -89,16 +90,13 @@ class CloudSyncWorker(
 
             val dbPath = PastrackerApplication.dbPath(context)
             val sourceId = PastrackerApplication.sourceId(context)
-            var pushedRecords = 0
-            var pushedMeta = 0
-            var pulledRecords = 0
-
-            return runCatching {
-                // 1. Encrypt & push pending Android usage batches (`POST /v1/ingest`)
-                if (ingestToken != null) {
+            val summary = runSyncPhases(
+                ingestToken, appSyncToken,
+                pushLogs = { token ->
                     for (page in 0 until 15) {
                         val nowMs = System.currentTimeMillis()
                         val preparedJson = NativeBridge.nativePrepareSyncBatchJson(dbPath, sourceId, masterKey, nowMs)
+                            ?: error("ログの送信準備に失敗しました")
                         if (preparedJson.isEmpty()) break
 
                         val prepared = JSONObject(preparedJson)
@@ -108,26 +106,31 @@ class CloudSyncWorker(
 
                         val req = Request.Builder()
                             .url("$baseUrl/v1/ingest")
-                            .header("Authorization", "Bearer $ingestToken")
+                            .header("Authorization", "Bearer $token")
                             .post(bodyJson.toRequestBody(JSON_MEDIA))
                             .build()
 
-                        val ackOk = httpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "送信エラー HTTP ${resp.code}")
-                            val respText = resp.body?.string() ?: return SyncSummary(ok = false, message = "応答が空です")
-                            val ackObj = runCatching { JSONObject(respText) }.getOrNull()
-                            if (ackObj != null) {
-                                pushedRecords += ackObj.optInt("accepted_count", 0)
-                            }
-                            NativeBridge.nativeApplySyncAck(
+                        httpClient.newCall(req).execute().use { resp ->
+                            check(resp.isSuccessful) { "HTTP ${resp.code}" }
+                            val respText = resp.body?.string() ?: error("応答が空です")
+                            val ackOk = NativeBridge.nativeApplySyncAck(
                                 dbPath,
                                 batchId,
                                 recordCount,
                                 respText,
                                 System.currentTimeMillis(),
                             )
+                            check(ackOk) { "バッチ ACK 検証失敗" }
+                            val ack = JSONObject(respText)
+                            pushedRecords += ack.getInt("accepted_count")
+                            val rejected = ack.getJSONArray("rejected").length()
+                            rejectedRecords += rejected
                         }
-                        if (!ackOk) return SyncSummary(ok = false, message = "バッチ ACK 検証失敗")
+                        if (page == 14) {
+                            val status = JSONObject(NativeBridge.nativeGetSyncStatusJson(dbPath))
+                            val remaining = status.getInt("pending_log_count")
+                            check(remaining == 0) { "送信待ちが残っています。残り ${remaining}件" }
+                        }
                     }
 
                     // 1b. Push any unsynced encrypted Android app icons via the same write-only endpoint
@@ -141,7 +144,7 @@ class CloudSyncWorker(
 
                         val iconReq = Request.Builder()
                             .url("$baseUrl/v1/ingest")
-                            .header("Authorization", "Bearer $ingestToken")
+                            .header("Authorization", "Bearer $token")
                             .post(iconBodyJson.toRequestBody(JSON_MEDIA))
                             .build()
 
@@ -159,12 +162,11 @@ class CloudSyncWorker(
                         }.getOrDefault(0)
                         if (marked <= 0) break
                     }
-                }
-
-                // 2. Zero-knowledge metadata push & multi-device pull (`pst_app_*`)
-                if (appSyncToken != null) {
+                },
+                pushSettings = { token ->
                     for (metaPage in 0 until 10) {
                         val metaPrepRaw = NativeBridge.nativePrepareMetaPushJson(dbPath, masterKey)
+                            ?: error("設定の送信準備に失敗しました")
                         if (metaPrepRaw.isEmpty()) break
                         val metaPrep = JSONObject(metaPrepRaw)
                         val keysArr = metaPrep.getJSONArray("mutation_keys")
@@ -176,68 +178,56 @@ class CloudSyncWorker(
 
                         val metaReq = Request.Builder()
                             .url("$baseUrl/v1/sync/push-meta")
-                            .header("Authorization", "Bearer $appSyncToken")
+                            .header("Authorization", "Bearer $token")
                             .post(bodyJson.toRequestBody(JSON_MEDIA))
                             .build()
 
                         val applied = httpClient.newCall(metaReq).execute().use { resp ->
-                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "設定同期 HTTP ${resp.code}")
+                            check(resp.isSuccessful) { "HTTP ${resp.code}" }
                             val respText = resp.body?.string().orEmpty()
                             NativeBridge.nativeApplyMetaPushAckWithIcons(dbPath, keysJson, iconsJson, respText)
                         }
-                        if (applied <= 0) break
+                        check(applied >= 0) { "設定の ACK 検証失敗" }
+                        if (applied == 0) break
                         pushedMeta += count
                         if (iconsArr.length() == 0) break
                     }
-
+                },
+                pull = { token ->
                     for (page in 0 until 10) {
                         val pullUrl = NativeBridge.nativeBuildPullUrl(dbPath, baseUrl, sourceId)
-                        if (pullUrl.isEmpty()) break
+                        check(pullUrl.isNotEmpty()) { "受信の準備に失敗しました" }
                         val pullReq = Request.Builder()
                             .url(pullUrl)
-                            .header("Authorization", "Bearer $appSyncToken")
+                            .header("Authorization", "Bearer $token")
                             .get()
                             .build()
 
                         val hasMore = httpClient.newCall(pullReq).execute().use { resp ->
-                            if (!resp.isSuccessful) return SyncSummary(ok = false, message = "受信エラー HTTP ${resp.code}")
-                            val deltaText = resp.body?.string() ?: return SyncSummary(ok = false, message = "受信データが空です")
+                            check(resp.isSuccessful) { "HTTP ${resp.code}" }
+                            val deltaText = resp.body?.string() ?: error("受信データが空です")
                             val summaryRaw = NativeBridge.nativeApplyPullDeltaJson(
                                 dbPath,
                                 masterKey,
                                 deltaText,
                                 System.currentTimeMillis(),
                             )
-                            if (summaryRaw.isEmpty()) {
-                                return SyncSummary(ok = false, message = "E2EE 復号失敗（PC と共通のマスターキーを確認してください）")
+                            check(summaryRaw.isNotEmpty()) {
+                                "復号または保存に失敗しました。PC と共通のマスターキーを確認してください"
                             }
                             val summary = JSONObject(summaryRaw)
-                            pulledRecords += summary.optInt("records_applied", 0)
-                            summary.optBoolean("has_more_batches", false)
+                            pulledRecords += summary.getInt("records_applied")
+                            latestBatchSeq = summary.getLong("latest_batch_seq")
+                            summary.getBoolean("has_more_batches")
                         }
                         if (!hasMore) break
+                        check(page < 9) { "未受信のログがあります。次の同期で続きを受信します" }
                     }
-                }
+                },
+            )
 
-                // Piggyback zero-cost Cloudflare GraphQL Analytics refresh if configured
-                runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
-
-                val msg = buildList {
-                    add("送信 ${pushedRecords}件")
-                    if (pushedMeta > 0) add("設定 ${pushedMeta}件")
-                    if (appSyncToken != null) add("受信 ${pulledRecords}件")
-                }.joinToString(" / ")
-
-                SyncSummary(
-                    ok = true,
-                    pushedRecords = pushedRecords,
-                    pushedMeta = pushedMeta,
-                    pulledRecords = pulledRecords,
-                    message = "E2EE 同期完了: $msg",
-                )
-            }.getOrElse { err ->
-                SyncSummary(ok = false, message = "通信失敗: ${err.message ?: "ネットワークエラー"}")
-            }
+            runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
+            return summary
         }
 
         /**

@@ -191,7 +191,6 @@ export async function handleIngest(req: Request, env: Env, auth: AuthContext): P
       if (sub.records.length > 500) {
         return jsonResponse({ error: "BATCH_TOO_LARGE", max: 500, index: i }, 400);
       }
-      const subHash = await sha256Hex(JSON.stringify(sub));
       const res = await processSingleSourceBatch(
         env,
         auth,
@@ -199,7 +198,7 @@ export async function handleIngest(req: Request, env: Env, auth: AuthContext): P
           ...sub,
           sync_mode: sub.sync_mode ?? body.sync_mode,
         },
-        subHash,
+        () => JSON.stringify(sub),
         i === body.batches.length - 1,
       );
       if (res instanceof Response) return res;
@@ -220,7 +219,6 @@ export async function handleIngest(req: Request, env: Env, auth: AuthContext): P
     return jsonResponse({ error: "BATCH_TOO_LARGE", max: 500 }, 400);
   }
 
-  const payloadHash = await sha256Hex(rawBody);
   const res = await processSingleSourceBatch(
     env,
     auth,
@@ -235,7 +233,7 @@ export async function handleIngest(req: Request, env: Env, auth: AuthContext): P
       coverage: body.coverage,
       app_icons: body.app_icons,
     },
-    payloadHash,
+    () => rawBody,
     true,
   );
   if (res instanceof Response) return res;
@@ -246,7 +244,7 @@ async function processSingleSourceBatch(
   env: Env,
   auth: AuthContext,
   body: SingleBatchItem,
-  payloadHash: string,
+  legacyPayload: () => string,
   allowCredentialTouch: boolean,
 ): Promise<BatchCommitResult | Response> {
   const nowMs = Date.now();
@@ -341,24 +339,31 @@ async function processSingleSourceBatch(
 
   const validAppIcons = validateAppIcons(body.app_icons, sourceMeta.source_type);
 
+  // A v2 request commits each source separately. On a lost ACK or a later
+  // source failing, both clients rebuild coverage and may change sync_mode.
+  // Bind retries to the original source and encrypted content, not those hints.
+  const payloadHash = await sha256Hex(JSON.stringify({
+    batch_id: body.batch_id,
+    source_id: body.source_id,
+    source_type: body.source_type,
+    source_name: body.source_name,
+    browser_tag: body.browser_tag,
+    records: body.records,
+    app_icons: body.app_icons,
+  }));
   const existingBatch = existingBatchRes.results[0] as
     | { payload_hash: string; committed_at: number; accepted_count: number; rejected_count: number }
     | undefined;
   if (existingBatch) {
-    if (existingBatch.payload_hash !== payloadHash) {
+    if (existingBatch.payload_hash !== payloadHash &&
+        existingBatch.payload_hash !== await sha256Hex(legacyPayload())) {
       return jsonResponse({ error: "BATCH_HASH_MISMATCH" }, 409);
     }
-    return {
-      batch_id: body.batch_id,
-      status: "already_committed",
-      committed_at: existingBatch.committed_at,
-      accepted_count: existingBatch.accepted_count,
-      icons_accepted_count: validAppIcons.length,
-      rejected: [],
-      next_sync_after_ms: 0,
-    };
   }
 
+  // A replay must include the same rejected IDs: clients verify the total
+  // before clearing their queue. Revalidate only mixed/failed batches.
+  const validationTime = existingBatch?.committed_at ?? nowMs;
   // Step 1: Validate zero-knowledge ciphertext/tag shapes and pre-coalesce intra-batch checkpoints
   const rejected: Array<{ record_id: string; code: string; message: string }> = [];
   const validAppMap = new Map<string, ValidatedAppSession>();
@@ -400,7 +405,7 @@ async function processSingleSourceBatch(
   const batchTitleCipherByTag = new Map<string, Uint8Array>();
   const batchUrlCipherByTag = new Map<string, Uint8Array>();
 
-  for (const r of body.records) {
+  for (const r of existingBatch?.rejected_count === 0 ? [] : body.records) {
     if (!r.record_id || r.record_id.length < 4) {
       rejected.push({
         record_id: r.record_id ?? "missing",
@@ -437,7 +442,7 @@ async function processSingleSourceBatch(
         typeof r.end_at !== "number" ||
         r.end_at <= r.start_at ||
         r.end_at - r.start_at > MAX_INTERVAL_MS ||
-        r.start_at > nowMs + MAX_FUTURE_SKEW_MS
+        r.start_at > validationTime + MAX_FUTURE_SKEW_MS
       ) {
         rejected.push({
           record_id: r.record_id,
@@ -552,7 +557,7 @@ async function processSingleSourceBatch(
         typeof r.end_at !== "number" ||
         r.end_at <= r.start_at ||
         r.end_at - r.start_at > MAX_INTERVAL_MS ||
-        r.start_at > nowMs + MAX_FUTURE_SKEW_MS
+        r.start_at > validationTime + MAX_FUTURE_SKEW_MS
       ) {
         rejected.push({
           record_id: r.record_id,
@@ -615,7 +620,7 @@ async function processSingleSourceBatch(
         encUrlBlob.length < 17 ||
         (typeof r.enc_title === "string" && r.enc_title.length > 0 && (!encTitleBlob || encTitleBlob.length < 17)) ||
         typeof r.visited_at !== "number" ||
-        r.visited_at > nowMs + MAX_FUTURE_SKEW_MS
+        r.visited_at > validationTime + MAX_FUTURE_SKEW_MS
       ) {
         rejected.push({
           record_id: r.record_id,
@@ -721,6 +726,18 @@ async function processSingleSourceBatch(
         message: "unknown record kind",
       });
     }
+  }
+
+  if (existingBatch) {
+    return {
+      batch_id: body.batch_id,
+      status: "already_committed",
+      committed_at: existingBatch.committed_at,
+      accepted_count: existingBatch.accepted_count,
+      icons_accepted_count: validAppIcons.length,
+      rejected,
+      next_sync_after_ms: 0,
+    };
   }
 
   if (minTs === Number.MAX_SAFE_INTEGER) {
