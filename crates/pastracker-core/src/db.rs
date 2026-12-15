@@ -1694,6 +1694,32 @@ impl LocalStore {
         .optional()
     }
 
+    pub fn get_browser_cloud_covered_at(&self, source_id: &str) -> rusqlite::Result<i64> {
+        let key = format!("browser_cloud_covered:{source_id}");
+        Ok(self
+            .get_kv(&key)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn mark_browser_cloud_covered(
+        &self,
+        source_id: &str,
+        through_at: i64,
+    ) -> rusqlite::Result<()> {
+        if through_at <= 0 {
+            return Ok(());
+        }
+        let existing = self.get_browser_cloud_covered_at(source_id)?;
+        if through_at > existing {
+            self.set_kv(
+                &format!("browser_cloud_covered:{source_id}"),
+                &through_at.to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn save_live_web_session(
         &self,
         source_id: &str,

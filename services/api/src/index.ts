@@ -7,6 +7,7 @@ import {
   handleListArchiveManifests,
   handleListSources,
   handlePatchMeta,
+  handlePatchSource,
 } from "./admin";
 import { authenticateBearer } from "./auth";
 import { runHealthCheckCron } from "./cron";
@@ -56,6 +57,11 @@ export default {
     if (method === "GET" && path === "/v1/history/search") return handleSearchHistory(req, env);
     if (method === "GET" && path === "/v1/sources") return handleListSources(env);
     if (method === "POST" && path === "/v1/admin/sources") return handleCreateSource(req, env);
+    if (method === "PATCH" && path.startsWith("/v1/admin/sources/")) {
+      const sourceId = decodeURIComponent(path.slice("/v1/admin/sources/".length));
+      if (!sourceId) return jsonResponse({ error: "MISSING_SOURCE_ID" }, 400);
+      return handlePatchSource(sourceId, req, env);
+    }
     if (method === "PATCH" && path === "/v1/meta/app") return handlePatchMeta(req, env, "app");
     if (method === "PATCH" && path === "/v1/meta/domain") return handlePatchMeta(req, env, "domain");
     if (method === "POST" && path === "/v1/export") return handleExport(req, env);

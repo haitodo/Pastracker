@@ -30,9 +30,22 @@ test("browser registration, actual receipt, and broken registrations are distinc
   assert.match(render({}), /拡張機能の接続待ち/);
   assert.match(render({ registered: false, registration_error: "不正な登録" }), /要修復/);
   assert.match(render({ host_exe_exists: false }), /ホストなし/);
-  const source = { name: "Chrome", source_id: "id", last_seen_at: Date.now(), total_ingested: 2 };
+  const source = { name: "Chrome", browser_family: "chrome", source_id: "id", last_seen_at: Date.now(), total_ingested: 2 };
   const live = render({ linked_sources: [source] });
   assert.match(live, /累計 2件/);
   assert.match(live, /最終反映 未実行/);
   assert.match(render({ linked_sources: [{ ...source, last_seen_at: 1 }] }), /24時間以上/);
+
+  const now = Date.now();
+  const supersededView = render({
+    linked_sources: [
+      { name: "Microsoft Edge 拡張", browser_family: "edge", source_id: "edge-new", last_seen_at: now - 10_000, last_through_at: now - 10_000, total_ingested: 300 },
+      { name: "Microsoft Edge 拡張", browser_family: "edge", source_id: "edge-profile-2", last_seen_at: now - 3_600_000, last_through_at: now - 3_600_000, total_ingested: 120 },
+      { name: "Microsoft Edge 拡張", browser_family: "edge", source_id: "edge-old", last_seen_at: now - 2 * 86_400_000, last_through_at: now - 2 * 86_400_000, total_ingested: 1500 },
+    ],
+  });
+  assert.match(supersededView, /接続確認済み/);
+  assert.match(supersededView, /累計 300件/);
+  assert.match(supersededView, /累計 120件/);
+  assert.match(supersededView, /<details><summary>過去の連携履歴（1件）<\/summary>.*旧連携.*累計 1500件.*<\/details>/);
 });

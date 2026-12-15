@@ -250,9 +250,11 @@ export interface SanitizedWebResult {
 
 export interface RemoteHealthAlert {
   alert_key: string;
-  source_no: number | null;
+  source_id: string;
+  source_name?: string;
   severity: string;
   first_fired_at: number;
+  last_notified_at: number;
 }
 
 export interface LocalBrowserSourceInfo {
@@ -517,14 +519,24 @@ export function formatTimestampJa(ts: number | null | undefined): string {
   return `${mo}/${da} ${hh}:${mm}`;
 }
 
-export function formatHealthAlertJa(alertKey: string): string {
+export function formatHealthAlertJa(
+  alertKey: string,
+  alert?: Pick<RemoteHealthAlert, "source_name">,
+): string {
   if (alertKey.startsWith("android_stale:")) {
     return "Android 17 端末からの定期同期が36時間以上途絶えています（バッテリー制限または通信状態を確認してください）。";
+  }
+  if (alertKey.startsWith("windows_stale:")) {
+    return "Windows PC からの定期同期が72時間以上途絶えています。";
   }
   if (
     alertKey.startsWith("browser_ext_missing:") ||
     alertKey.startsWith("browser_cross_mismatch:")
   ) {
+    const label = alert?.source_name?.trim();
+    if (label && label !== "browser_ext") {
+      return `PC ブラウザの利用に対してブラウザ拡張（${label}）からの Web セッション送信が確認されていません。`;
+    }
     return "PC ブラウザの利用に対してブラウザ拡張からの Web セッション送信が確認されていません。";
   }
   return `収集ヘルス通知: ${alertKey}`;

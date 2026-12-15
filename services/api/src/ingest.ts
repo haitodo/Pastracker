@@ -311,11 +311,22 @@ async function processSingleSourceBatch(
   const batchIdBlob = encodeIdBlob(body.batch_id);
   const [sourceRes, existingBatchRes] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, s.created_at, d.os, d.last_seen_at AS device_last_seen_at,
-              EXISTS(SELECT 1 FROM health_alerts ha WHERE ha.source_no = s.source_no AND ha.resolved_at IS NULL) AS has_open_alert
+      `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, s.created_at, s.archived_at,
+              d.os, d.last_seen_at AS device_last_seen_at,
+              EXISTS(SELECT 1 FROM health_alerts ha WHERE ha.source_no = s.source_no AND ha.resolved_at IS NULL) AS has_open_alert,
+              EXISTS(
+                SELECT 1 FROM health_alerts ha
+                JOIN sources peer ON peer.source_no = ha.source_no
+                WHERE ha.resolved_at IS NULL
+                  AND ha.alert_key LIKE 'browser_cross_mismatch:%'
+                  AND s.source_type = 'browser_ext'
+                  AND peer.device_id = s.device_id
+                  AND peer.source_type = 'browser_ext'
+                  AND peer.browser_tag = COALESCE(s.browser_tag, ?2)
+              ) AS has_open_browser_alert
        FROM sources s JOIN devices d ON d.device_id = s.device_id
        WHERE s.source_no = ?1`,
-    ).bind(targetSourceNo),
+    ).bind(targetSourceNo, reqBrowserTagBlob),
     env.DB.prepare(
       `SELECT payload_hash, committed_at, accepted_count, rejected_count
        FROM ingest_batches WHERE batch_id = ?1`,
@@ -329,9 +340,11 @@ async function processSingleSourceBatch(
         source_type: string;
         browser_tag: unknown;
         created_at: number;
+        archived_at: number | null;
         os: string;
         device_last_seen_at: number;
         has_open_alert: number;
+        has_open_browser_alert: number;
       }
     | undefined;
   if (!sourceMeta) {
@@ -1054,7 +1067,10 @@ async function processSingleSourceBatch(
   if (maxCovered > 0) {
     batchStmts.push(
       env.DB.prepare(
-        `UPDATE sources SET last_covered_at = MAX(COALESCE(last_covered_at, 0), ?2) WHERE source_no = ?1`,
+        `UPDATE sources
+         SET last_covered_at = MAX(COALESCE(last_covered_at, 0), ?2),
+             archived_at = NULL
+         WHERE source_no = ?1`,
       ).bind(sourceMeta.source_no, maxCovered),
     );
     if (sourceMeta.has_open_alert) {
@@ -1062,6 +1078,26 @@ async function processSingleSourceBatch(
         env.DB.prepare(
           `UPDATE health_alerts SET resolved_at = ?2 WHERE source_no = ?1 AND resolved_at IS NULL`,
         ).bind(sourceMeta.source_no, nowMs),
+      );
+    }
+    if (
+      browserTag &&
+      (sourceMeta.has_open_browser_alert ||
+        (!blobToBytes(sourceMeta.browser_tag) && !reqBrowserTagBlob))
+    ) {
+      batchStmts.push(
+        env.DB.prepare(
+          `UPDATE health_alerts
+           SET resolved_at = ?3
+           WHERE resolved_at IS NULL
+             AND alert_key LIKE 'browser_cross_mismatch:%'
+             AND source_no IN (
+               SELECT source_no FROM sources
+               WHERE device_id = ?1
+                 AND source_type = 'browser_ext'
+                 AND browser_tag = ?2
+             )`,
+        ).bind(sourceMeta.device_id, browserTag, nowMs),
       );
     }
   }

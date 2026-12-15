@@ -1753,4 +1753,204 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     // Zero-knowledge guarantee: plaintext app key never appears anywhere in D1
     expect(dumpAllD1ContentAsString(raw)).not.toContain("paypay");
   });
+
+  it("evaluates browser_cross_mismatch per (device_id, browser_tag), resolves sibling alerts on ingest, auto-archives >30d superseded sources, and supports PATCH /v1/admin/sources/:id", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv(false);
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const hourMs = 3_600_000;
+    const edgeTag = keyring.browserTagHex("edge");
+    const appHeaders = {
+      authorization: `Bearer ${appToken}`,
+      "content-type": "application/json",
+    };
+
+    const winSrcRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources", {
+        method: "POST",
+        headers: appHeaders,
+        body: JSON.stringify({
+          device_id: "dev-win-multi",
+          device_name: "Main PC",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "win-main-source",
+          source_type: "windows_os",
+          name: "DESK (Windows)",
+        }),
+      }),
+      env,
+    );
+    expect(winSrcRes.status).toBe(201);
+    const { token_once: winToken } = (await winSrcRes.json()) as { token_once: string };
+
+    // Record 30m of Edge usage on Windows OS plus an initial delegated browser_ext source
+    const ingest1 = await worker.fetch(
+      new Request("https://ingest.example.com/v2/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          sync_mode: "normal",
+          batches: [
+            {
+              batch_id: "b-win-1",
+              source_id: "win-main-source",
+              records: [
+                keyring.encryptAppSessionRecord({
+                  record_id: "as-edge-multi-1",
+                  os: "windows",
+                  app_key: "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+                  app_name: "Microsoft Edge",
+                  browser_family: "edge",
+                  start_at: now - 30 * 60_000,
+                  end_at: now,
+                  quality: 0,
+                }),
+              ],
+              coverage: [{ stream_kind: "app", through_at: now, status: "ok" }],
+            },
+            {
+              batch_id: "b-edge-old-1",
+              source_id: "edge-ext-old-0001",
+              source_type: "browser_ext",
+              source_name: "browser_ext",
+              browser_tag: edgeTag,
+              records: [],
+              coverage: [{ stream_kind: "web_session", through_at: now - 30 * hourMs, status: "ok" }],
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(ingest1.status).toBe(200);
+    const ingest1Body = (await ingest1.json()) as {
+      results: Array<{ accepted_count: number; rejected: unknown[] }>;
+    };
+    expect(ingest1Body.results[0]?.accepted_count).toBe(1);
+    expect(ingest1Body.results[0]?.rejected).toHaveLength(0);
+    expect(ingest1Body.results[1]?.accepted_count).toBe(0);
+    expect(ingest1Body.results[1]?.rejected).toHaveLength(0);
+
+    // 1. Only stale Edge source exists -> Cron fires one browser_cross_mismatch alert
+    const alerts1 = await runHealthCheckCron(env, now);
+    expect(alerts1.filter((a) => a.alert_key.startsWith("browser_cross_mismatch:"))).toHaveLength(1);
+    expect(alerts1[0]?.source_id).toBe("edge-ext-old-0001");
+
+    // 2. Reinstalled extension sends a coverage-only heartbeat under a NEW source_id
+    //    -> existing sibling browser_cross_mismatch alert is resolved IMMEDIATELY on ingest
+    const ingest2 = await worker.fetch(
+      new Request("https://ingest.example.com/v2/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          sync_mode: "normal",
+          batches: [
+            {
+              batch_id: "b-edge-new-hb-1",
+              source_id: "edge-ext-new-0002",
+              source_type: "browser_ext",
+              source_name: "browser_ext",
+              browser_tag: edgeTag,
+              records: [],
+              coverage: [{ stream_kind: "web_session", through_at: now - 10 * 60_000, status: "ok" }],
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(ingest2.status).toBe(200);
+    const openAfterReinstall = raw
+      .prepare("SELECT alert_key FROM health_alerts WHERE resolved_at IS NULL")
+      .all();
+    expect(openAfterReinstall).toHaveLength(0);
+
+    // 3. Cron runs while old source is >24h stale and new source is active -> NO false alert
+    const alerts2 = await runHealthCheckCron(env, now);
+    expect(alerts2.filter((a) => a.alert_key.startsWith("browser_cross_mismatch:"))).toHaveLength(0);
+
+    // 4. Both Edge sources go stale (>24h) -> Cron fires ONLY ONE alert (for the newest source)
+    raw
+      .prepare("UPDATE sources SET last_covered_at = ? WHERE source_id = 'edge-ext-new-0002'")
+      .run(now - 26 * hourMs);
+    const alerts3 = await runHealthCheckCron(env, now);
+    const browserAlerts3 = alerts3.filter((a) => a.alert_key.startsWith("browser_cross_mismatch:"));
+    expect(browserAlerts3).toHaveLength(1);
+    expect(browserAlerts3[0]?.source_id).toBe("edge-ext-new-0002");
+
+    // 5. PATCH /v1/admin/sources/:source_id archives/snoozes and resolves open alerts
+    const snoozeTarget = Date.now() + 48 * hourMs;
+    const patchRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources/edge-ext-new-0002", {
+        method: "PATCH",
+        headers: appHeaders,
+        body: JSON.stringify({ snoozed_until: snoozeTarget }),
+      }),
+      env,
+    );
+    expect(patchRes.status).toBe(200);
+    expect(
+      raw.prepare("SELECT alert_key FROM health_alerts WHERE resolved_at IS NULL").all(),
+    ).toHaveLength(0);
+    // Snoozed sibling suppresses group alert on Cron
+    expect(
+      (await runHealthCheckCron(env, now)).filter((a) =>
+        a.alert_key.startsWith("browser_cross_mismatch:"),
+      ),
+    ).toHaveLength(0);
+
+    // Clear snooze & bring new source back online, age old source >31d -> Cron auto-archives old source
+    await worker.fetch(
+      new Request("https://app.example.com/v1/admin/sources/edge-ext-new-0002", {
+        method: "PATCH",
+        headers: appHeaders,
+        body: JSON.stringify({ snoozed_until: null }),
+      }),
+      env,
+    );
+    raw
+      .prepare("UPDATE sources SET last_covered_at = ? WHERE source_id = 'edge-ext-new-0002'")
+      .run(now - hourMs);
+    raw
+      .prepare(
+        "UPDATE sources SET last_covered_at = ?, created_at = ? WHERE source_id = 'edge-ext-old-0001'",
+      )
+      .run(now - 31 * 24 * hourMs, now - 32 * 24 * hourMs);
+    await runHealthCheckCron(env, now);
+    const oldRow = raw
+      .prepare("SELECT archived_at FROM sources WHERE source_id = 'edge-ext-old-0001'")
+      .get() as { archived_at: number | null };
+    expect(oldRow.archived_at).toBe(now);
+
+    // 6. If a previously archived source ever resumes ingesting, archived_at clears automatically
+    const resumeRes = await worker.fetch(
+      new Request("https://ingest.example.com/v2/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          sync_mode: "normal",
+          batches: [
+            {
+              batch_id: "b-edge-old-resume-1",
+              source_id: "edge-ext-old-0001",
+              source_type: "browser_ext",
+              source_name: "browser_ext",
+              browser_tag: edgeTag,
+              records: [],
+              coverage: [{ stream_kind: "web_session", through_at: now, status: "ok" }],
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(resumeRes.status).toBe(200);
+    const resumedRow = raw
+      .prepare("SELECT archived_at FROM sources WHERE source_id = 'edge-ext-old-0001'")
+      .get() as { archived_at: number | null };
+    expect(resumedRow.archived_at).toBeNull();
+  });
 });

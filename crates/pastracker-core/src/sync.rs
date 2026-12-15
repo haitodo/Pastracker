@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -41,6 +41,8 @@ pub struct PreparedMultiBatchItem {
     pub batch_id: String,
     pub source_id: String,
     pub record_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_coverage_through_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +191,20 @@ fn extract_domain_from_url(raw_url: &str) -> String {
 /// Sans-I/O zero-knowledge sync coordinator: encrypts outbound batches/metadata/queries with `E2eeKeyring`
 /// and decrypts inbound pull deltas & search results before persisting to local SQLite.
 pub struct SansIoSync;
+
+const BROWSER_HEARTBEAT_INTERVAL_MS: i64 = 4 * 3_600_000;
+const BROWSER_ACTIVE_WINDOW_MS: i64 = 24 * 3_600_000;
+const MAX_MULTI_INGEST_BATCHES: usize = 8;
+
+fn ingest_record_end_ts(rec: &IngestRecord) -> i64 {
+    match rec {
+        IngestRecord::AppSession { end_at, .. }
+        | IngestRecord::WebSession { end_at, .. }
+        | IngestRecord::DeviceState { end_at, .. }
+        | IngestRecord::CollectionGap { end_at, .. } => *end_at,
+        IngestRecord::WebVisit { visited_at, .. } => *visited_at,
+    }
+}
 
 impl SansIoSync {
     pub fn encrypt_ingest_record(
@@ -938,8 +954,13 @@ impl SansIoSync {
             .load_inflight_batches_all(host_source_id, 4)
             .map_err(|e| format!("load_inflight_batches_all: {e}"))?;
 
-        let mut source_chunks: Vec<(String, String, Option<String>, Vec<EncryptedIngestRecord>)> =
-            Vec::new();
+        let mut source_chunks: Vec<(
+            String,
+            String,
+            Option<String>,
+            Vec<EncryptedIngestRecord>,
+            i64,
+        )> = Vec::new();
         let mut total_approx_bytes = 256usize;
 
         if !inflights.is_empty() {
@@ -950,7 +971,9 @@ impl SansIoSync {
                 let mut seen_title_ciphers = HashSet::new();
                 let mut seen_url_ciphers = HashSet::new();
                 let mut out = Vec::with_capacity(plain_recs.len());
+                let mut max_rec_ts = 0i64;
                 for rec in &plain_recs {
+                    max_rec_ts = max_rec_ts.max(ingest_record_end_ts(rec));
                     let mut enc_rec = Self::encrypt_ingest_record(
                         keyring,
                         host_os,
@@ -968,16 +991,13 @@ impl SansIoSync {
                     out.push(enc_rec);
                 }
                 if !out.is_empty() {
-                    source_chunks.push((bid, sid, opt_bf, out));
+                    source_chunks.push((bid, sid, opt_bf, out, max_rec_ts));
                 }
             }
         } else {
             let pending_by_src = store
                 .take_unassigned_pending_multi_source(host_source_id, 4, max_per_source)
                 .map_err(|e| format!("take_unassigned_pending_multi_source: {e}"))?;
-            if pending_by_src.is_empty() {
-                return Ok(None);
-            }
 
             for (sid, opt_bf, pending) in pending_by_src {
                 if !source_chunks.is_empty() && total_approx_bytes >= MAX_BATCH_JSON_BYTES {
@@ -990,8 +1010,10 @@ impl SansIoSync {
                 let mut seen_url_ciphers = HashSet::new();
                 let mut bounded = Vec::with_capacity(pending.len());
                 let mut assigned_ids = Vec::with_capacity(pending.len());
+                let mut max_rec_ts = 0i64;
 
                 for rec in pending {
+                    let rec_ts = ingest_record_end_ts(&rec);
                     let mut enc_rec = Self::encrypt_ingest_record(
                         keyring,
                         host_os,
@@ -1015,6 +1037,7 @@ impl SansIoSync {
                         break;
                     }
                     total_approx_bytes += item_len + 2;
+                    max_rec_ts = max_rec_ts.max(rec_ts);
                     assigned_ids.push(rec.record_id().to_string());
                     bounded.push(enc_rec);
                 }
@@ -1023,7 +1046,76 @@ impl SansIoSync {
                     store
                         .assign_batch_id(&bid, &assigned_ids)
                         .map_err(|e| format!("assign_batch_id: {e}"))?;
-                    source_chunks.push((bid, sid, opt_bf, bounded));
+                    source_chunks.push((bid, sid, opt_bf, bounded, max_rec_ts));
+                }
+            }
+
+            // On the first page of a sync cycle (`!host_coverage.is_empty()`), piggyback
+            // lightweight coverage-only heartbeats for active local browser extensions whose
+            // local `last_through_at` has advanced without producing new pending web rows
+            // (e.g., excluded domains, incognito/private tabs, pause windows, or deduped reinstalls).
+            let reference_now_ms = host_coverage
+                .iter()
+                .map(|c| c.through_at)
+                .max()
+                .unwrap_or(0);
+            if reference_now_ms > 0 && source_chunks.len() < MAX_MULTI_INGEST_BATCHES {
+                let included_sids: HashSet<String> = source_chunks
+                    .iter()
+                    .map(|(_, sid, _, _, _)| sid.clone())
+                    .collect();
+                let has_open_browser_alert = store.load_remote_health_alerts().iter().any(|a| {
+                    a.alert_key.starts_with("browser_cross_mismatch:")
+                        || a.alert_key.starts_with("browser_ext_missing:")
+                });
+                let local_browsers = store.list_local_browser_sources().unwrap_or_default();
+                let mut latest_by_family: HashMap<String, crate::models::LocalBrowserSourceInfo> =
+                    HashMap::new();
+                for src in local_browsers {
+                    let fam = src.browser_family.to_ascii_lowercase();
+                    let replace = match latest_by_family.get(&fam) {
+                        None => true,
+                        Some(prev) => {
+                            src.last_through_at > prev.last_through_at
+                                || (src.last_through_at == prev.last_through_at
+                                    && src.last_seen_at > prev.last_seen_at)
+                        }
+                    };
+                    if replace {
+                        latest_by_family.insert(fam, src);
+                    }
+                }
+                let mut candidates: Vec<_> = latest_by_family.into_values().collect();
+                candidates.sort_by(|a, b| b.last_through_at.cmp(&a.last_through_at));
+                for src in candidates {
+                    if source_chunks.len() >= MAX_MULTI_INGEST_BATCHES {
+                        break;
+                    }
+                    if included_sids.contains(&src.source_id) {
+                        continue;
+                    }
+                    if src.last_through_at <= 0
+                        || reference_now_ms - src.last_through_at > BROWSER_ACTIVE_WINDOW_MS
+                        || src.last_through_at > reference_now_ms + 300_000
+                    {
+                        continue;
+                    }
+                    let last_cloud = store
+                        .get_browser_cloud_covered_at(&src.source_id)
+                        .unwrap_or(0);
+                    let needs_heartbeat = (src.last_through_at > last_cloud
+                        && (last_cloud == 0
+                            || src.last_through_at - last_cloud >= BROWSER_HEARTBEAT_INTERVAL_MS))
+                        || has_open_browser_alert;
+                    if needs_heartbeat {
+                        source_chunks.push((
+                            new_batch_id(),
+                            src.source_id,
+                            Some(src.browser_family),
+                            Vec::new(),
+                            src.last_through_at,
+                        ));
+                    }
                 }
             }
         }
@@ -1043,40 +1135,52 @@ impl SansIoSync {
         let mut total_records = 0usize;
         let mut host_cov_opt = Some(host_coverage);
 
-        for (bid, sid, opt_bf, enc_records) in source_chunks {
-            let (source_type, source_name, browser_tag, eff_coverage) = if sid == host_source_id {
-                (None, None, None, host_cov_opt.take().unwrap_or_default())
-            } else {
-                let local_info = store.get_local_browser_source(&sid).ok().flatten();
-                let bf = local_info
-                    .as_ref()
-                    .map(|i| i.browser_family.clone())
-                    .or(opt_bf);
-                let btag = bf.as_deref().map(|b| keyring.browser_tag_hex(b));
-                let through_at = local_info.as_ref().map(|i| i.last_through_at).unwrap_or(0);
-                let cov = if through_at > 0 {
-                    vec![
-                        CoverageUpdate {
-                            stream_kind: "web_session".to_string(),
-                            through_at,
-                            status: pause_status.to_string(),
-                        },
-                        CoverageUpdate {
-                            stream_kind: "web_visit".to_string(),
-                            through_at: (through_at - 5_000).max(0),
-                            status: pause_status.to_string(),
-                        },
-                    ]
+        for (bid, sid, opt_bf, enc_records, max_rec_ts) in source_chunks {
+            let (source_type, source_name, browser_tag, eff_coverage, browser_cov_ts) =
+                if sid == host_source_id {
+                    (
+                        None,
+                        None,
+                        None,
+                        host_cov_opt.take().unwrap_or_default(),
+                        None,
+                    )
                 } else {
-                    Vec::new()
+                    let local_info = store.get_local_browser_source(&sid).ok().flatten();
+                    let bf = local_info
+                        .as_ref()
+                        .map(|i| i.browser_family.clone())
+                        .or(opt_bf);
+                    let btag = bf.as_deref().map(|b| keyring.browser_tag_hex(b));
+                    let through_at = local_info
+                        .as_ref()
+                        .map(|i| i.last_through_at)
+                        .unwrap_or(0)
+                        .max(max_rec_ts);
+                    let cov = if through_at > 0 {
+                        vec![
+                            CoverageUpdate {
+                                stream_kind: "web_session".to_string(),
+                                through_at,
+                                status: pause_status.to_string(),
+                            },
+                            CoverageUpdate {
+                                stream_kind: "web_visit".to_string(),
+                                through_at: (through_at - 5_000).max(0),
+                                status: pause_status.to_string(),
+                            },
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        Some("browser_ext".to_string()),
+                        Some("browser_ext".to_string()),
+                        btag,
+                        cov,
+                        (through_at > 0).then_some(through_at),
+                    )
                 };
-                (
-                    Some("browser_ext".to_string()),
-                    Some("browser_ext".to_string()),
-                    btag,
-                    cov,
-                )
-            };
 
             let rec_count = enc_records.len();
             total_records += rec_count;
@@ -1084,6 +1188,7 @@ impl SansIoSync {
                 batch_id: bid.clone(),
                 source_id: sid.clone(),
                 record_count: rec_count,
+                browser_coverage_through_at: browser_cov_ts,
             });
             batches.push(MultiSourceBatchItem {
                 sync_mode: Some(sync_mode.to_string()),
@@ -1150,6 +1255,11 @@ impl SansIoSync {
             store
                 .finalize_committed_batch(&exp.batch_id, &got.rejected, now_ms)
                 .map_err(|e| format!("finalize_committed_batch: {e}"))?;
+            if let Some(through_at) = exp.browser_coverage_through_at {
+                if through_at > 0 {
+                    let _ = store.mark_browser_cloud_covered(&exp.source_id, through_at);
+                }
+            }
         }
         Ok(resp)
     }

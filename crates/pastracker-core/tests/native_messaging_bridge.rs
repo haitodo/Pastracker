@@ -469,3 +469,142 @@ fn native_pause_changes_wake_resident_after_database_commit() {
     drop(store);
     std::fs::remove_file(db).unwrap();
 }
+
+#[test]
+fn multi_ingest_forwards_active_browser_coverage_heartbeats_without_spam_or_stale_spoofing() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let keyring = E2eeKeyring::from_secret("heartbeat-test-key").unwrap();
+    let win_sid = "win-host-hb-01";
+    let old_edge = "edge-old-0001";
+    let new_edge = "edge-new-0002";
+    let stale_chrome = "chrome-stale-0003";
+    let hour = 3_600_000i64;
+    let now = 1_797_348_000_000i64;
+
+    // Two Edge sources (one superseded, one active) + one >24h stale Chrome source
+    store
+        .upsert_local_browser_source(old_edge, "edge", "Microsoft Edge 拡張", now - 30 * hour, now - 30 * hour, 100)
+        .unwrap();
+    store
+        .upsert_local_browser_source(new_edge, "edge", "Microsoft Edge 拡張", now - 10_000, now - 10_000, 0)
+        .unwrap();
+    store
+        .upsert_local_browser_source(stale_chrome, "chrome", "Google Chrome 拡張", now - 30 * hour, now - 30 * hour, 50)
+        .unwrap();
+
+    let host_cov = |ts: i64| {
+        vec![CoverageUpdate {
+            stream_kind: "app".to_string(),
+            through_at: ts,
+            status: "ok".to_string(),
+        }]
+    };
+
+    // 1. First sync with 0 pending rows forwards ONLY the active Edge representative heartbeat
+    let prepared = SansIoSync::prepare_multi_ingest_batch(
+        &store,
+        &keyring,
+        win_sid,
+        "windows",
+        "normal",
+        host_cov(now),
+    )
+    .unwrap()
+    .expect("heartbeat batch should be generated");
+    assert_eq!(prepared.total_records, 0);
+    assert_eq!(prepared.items.len(), 1);
+    assert_eq!(prepared.items[0].source_id, new_edge);
+    assert_eq!(prepared.items[0].browser_coverage_through_at, Some(now - 10_000));
+
+    let body: serde_json::Value = serde_json::from_str(&prepared.body_json).unwrap();
+    assert_eq!(body["batches"][0]["source_id"], new_edge);
+    assert_eq!(body["batches"][0]["source_type"], "browser_ext");
+    assert_eq!(
+        body["batches"][0]["browser_tag"],
+        keyring.browser_tag_hex("edge")
+    );
+    assert_eq!(body["batches"][0]["records"].as_array().unwrap().len(), 0);
+    assert!(!body["batches"][0]["coverage"].as_array().unwrap().is_empty());
+
+    // Commit ACK marks cloud coverage so immediate re-sync does NOT spam empty heartbeats
+    let ack_json = serde_json::json!({
+        "results": [{
+            "batch_id": prepared.items[0].batch_id,
+            "status": "committed",
+            "committed_at": now,
+            "accepted_count": 0,
+            "rejected": [],
+            "next_sync_after_ms": 0
+        }],
+        "next_sync_after_ms": 0
+    })
+    .to_string();
+    SansIoSync::apply_multi_ingest_ack(&store, &prepared.items, &ack_json, now).unwrap();
+
+    // 2. Small local coverage advance (<4h) does not trigger another empty heartbeat
+    store
+        .upsert_local_browser_source(new_edge, "edge", "Microsoft Edge 拡張", now + hour, now + hour, 0)
+        .unwrap();
+    assert!(
+        SansIoSync::prepare_multi_ingest_batch(
+            &store,
+            &keyring,
+            win_sid,
+            "windows",
+            "normal",
+            host_cov(now + hour),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 3. >=4h local coverage advance triggers a fresh heartbeat
+    store
+        .upsert_local_browser_source(new_edge, "edge", "Microsoft Edge 拡張", now + 5 * hour, now + 5 * hour, 0)
+        .unwrap();
+    let hb2 = SansIoSync::prepare_multi_ingest_batch(
+        &store,
+        &keyring,
+        win_sid,
+        "windows",
+        "normal",
+        host_cov(now + 5 * hour),
+    )
+    .unwrap()
+    .expect("heartbeat expected after >=4h advance");
+    assert_eq!(hb2.items.len(), 1);
+    assert_eq!(hb2.items[0].source_id, new_edge);
+    let ack2 = serde_json::json!({
+        "results": [{
+            "batch_id": hb2.items[0].batch_id,
+            "status": "committed",
+            "committed_at": now + 5 * hour,
+            "accepted_count": 0,
+            "rejected": [],
+            "next_sync_after_ms": 0
+        }],
+        "next_sync_after_ms": 0
+    })
+    .to_string();
+    SansIoSync::apply_multi_ingest_ack(&store, &hb2.items, &ack2, now + 5 * hour).unwrap();
+
+    // 4. Cached browser_cross_mismatch alert forces an immediate recovery heartbeat on next sync
+    store
+        .set_kv(
+            "remote_health_alerts",
+            r#"[{"alert_key":"browser_cross_mismatch:2","source_id":"edge-old-0001","source_name":"browser_ext","severity":"critical","first_fired_at":1,"last_notified_at":1}]"#,
+        )
+        .unwrap();
+    let hb3 = SansIoSync::prepare_multi_ingest_batch(
+        &store,
+        &keyring,
+        win_sid,
+        "windows",
+        "normal",
+        host_cov(now + 5 * hour + 60_000),
+    )
+    .unwrap()
+    .expect("open browser alert should trigger immediate heartbeat");
+    assert_eq!(hb3.items.len(), 1);
+    assert_eq!(hb3.items[0].source_id, new_edge);
+}

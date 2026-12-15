@@ -121,6 +121,79 @@ export async function handleCreateSource(req: Request, env: Env): Promise<Respon
   );
 }
 
+export async function handlePatchSource(
+  sourceId: string,
+  req: Request,
+  env: Env,
+): Promise<Response> {
+  let body: { archived?: boolean; snoozed_until?: number | null };
+  try {
+    body = (await req.json()) as { archived?: boolean; snoozed_until?: number | null };
+  } catch {
+    return jsonResponse({ error: "INVALID_JSON" }, 400);
+  }
+
+  const existing = await env.DB.prepare(
+    `SELECT source_no, source_id, archived_at, snoozed_until FROM sources WHERE source_id = ?1`,
+  )
+    .bind(sourceId)
+    .first<{
+      source_no: number;
+      source_id: string;
+      archived_at: number | null;
+      snoozed_until: number | null;
+    }>();
+  if (!existing) {
+    return jsonResponse({ error: "UNKNOWN_SOURCE" }, 404);
+  }
+
+  const nowMs = Date.now();
+  let nextArchivedAt = existing.archived_at;
+  let nextSnoozedUntil = existing.snoozed_until;
+
+  if (body.archived !== undefined) {
+    if (typeof body.archived !== "boolean") {
+      return jsonResponse({ error: "INVALID_ARCHIVED_FLAG" }, 400);
+    }
+    nextArchivedAt = body.archived ? (existing.archived_at ?? nowMs) : null;
+  }
+
+  if (body.snoozed_until !== undefined) {
+    if (
+      body.snoozed_until !== null &&
+      (typeof body.snoozed_until !== "number" ||
+        !Number.isSafeInteger(body.snoozed_until) ||
+        body.snoozed_until < 0)
+    ) {
+      return jsonResponse({ error: "INVALID_SNOOZED_UNTIL" }, 400);
+    }
+    nextSnoozedUntil = body.snoozed_until;
+  }
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE sources SET archived_at = ?2, snoozed_until = ?3 WHERE source_no = ?1`,
+    ).bind(existing.source_no, nextArchivedAt, nextSnoozedUntil),
+  ];
+
+  if (nextArchivedAt !== null || (nextSnoozedUntil !== null && nextSnoozedUntil > nowMs)) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE health_alerts SET resolved_at = ?2 WHERE source_no = ?1 AND resolved_at IS NULL`,
+      ).bind(existing.source_no, nowMs),
+    );
+  }
+
+  await env.DB.batch(stmts);
+  return jsonResponse({
+    ok: true,
+    source_no: existing.source_no,
+    source_id: existing.source_id,
+    archived_at: nextArchivedAt,
+    snoozed_until: nextSnoozedUntil,
+  });
+}
+
 export async function handlePatchMeta(
   req: Request,
   env: Env,

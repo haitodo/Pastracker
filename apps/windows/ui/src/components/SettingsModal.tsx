@@ -98,7 +98,10 @@ function browserNavBadge(nm?: NativeMessagingStatus): NavBadge | undefined {
   if (!nm.registered) {
     return { text: "無効", tone: "neutral" };
   }
-  const lastSeen = nm.linked_sources[0]?.last_seen_at;
+  const lastSeen = nm.linked_sources.reduce<number | undefined>(
+    (max, src) => (src.last_seen_at > 0 && (max === undefined || src.last_seen_at > max) ? src.last_seen_at : max),
+    undefined,
+  );
   if (!lastSeen) {
     return { text: "待機中", tone: "info" };
   }

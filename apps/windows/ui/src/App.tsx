@@ -685,7 +685,8 @@ export function App() {
           {visibleAlerts.length > 0 && (
             <div className="global-notice-bar warn" role="status">
               <span className="global-notice-text">
-                ⚠ {formatHealthAlertJa(visibleAlerts[0].alert_key)}
+                ⚠ {formatHealthAlertJa(visibleAlerts[0].alert_key, visibleAlerts[0])}
+                {visibleAlerts.length > 1 ? `（他 ${visibleAlerts.length - 1}件）` : ""}
               </span>
               <div className="global-notice-actions">
                 <button
