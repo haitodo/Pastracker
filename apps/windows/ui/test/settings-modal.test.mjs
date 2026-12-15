@@ -13,7 +13,12 @@ test("settings button lives in the bottom-left rail dock and opens as a two-pane
 
   const { App } = await vite.ssrLoadModule("/src/App.tsx");
   const { SettingsModal } = await vite.ssrLoadModule("/src/components/SettingsModal.tsx");
-  const { SIDEBAR_FACTORY_DEFAULTS } = await vite.ssrLoadModule("/src/sidebarLayout.ts");
+  const { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_FACTORY_DEFAULTS, SIDEBAR_MENU_ORDER } =
+    await vite.ssrLoadModule("/src/sidebarLayout.ts");
+
+  for (const key of SIDEBAR_MENU_ORDER) {
+    assert.equal(SIDEBAR_FACTORY_DEFAULTS[key], SIDEBAR_DEFAULT_WIDTH);
+  }
 
   // Top nav contains only workspace tabs; settings trigger is in bottom-left rail-bottom dock.
   const appHtml = renderToStaticMarkup(createElement(App));

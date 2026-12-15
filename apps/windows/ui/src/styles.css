@@ -563,7 +563,7 @@ input.activity-timeline-date {
 
 .right-pane {
   position: relative;
-  width: var(--right-pane-width, 380px);
+  width: var(--right-pane-width, 460px);
   max-width: 100%;
   flex-shrink: 0;
   border-left: 1px solid var(--border-subtle);
@@ -580,7 +580,7 @@ input.activity-timeline-date {
   position: absolute;
   inset: 0 0 0 auto;
   z-index: 24;
-  width: min(var(--right-pane-width, 380px), calc(100% - 32px));
+  width: min(var(--right-pane-width, 460px), calc(100% - 32px));
   border-left-color: var(--border-strong);
   box-shadow: -14px 0 40px rgba(0, 0, 0, 0.52);
 }

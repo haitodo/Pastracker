@@ -20,19 +20,25 @@ export const SIDEBAR_MENU_ORDER: readonly SidebarMenuKey[] = [
   "history",
 ] as const;
 
+export const SIDEBAR_DEFAULT_WIDTH = 460;
+const SIDEBAR_MIN_WIDTH = 320;
+const SIDEBAR_MAX_WIDTH = 960;
+const SIDEBAR_MIN_MAIN_WIDTH = 360;
+const SIDEBAR_MAX_RATIO = 0.65;
+
 export const SIDEBAR_MENU_CONFIG: Record<SidebarMenuKey, SidebarMenuConfig> = {
   timeline: {
     key: "timeline",
     label: "タイムライン",
     description: "日・週カレンダーの右側にあるブロック詳細欄",
-    factoryDefault: 460,
-    minWidth: 320,
-    maxWidth: 960,
-    minMainWidth: 360,
-    maxRatio: 0.65,
+    factoryDefault: SIDEBAR_DEFAULT_WIDTH,
+    minWidth: SIDEBAR_MIN_WIDTH,
+    maxWidth: SIDEBAR_MAX_WIDTH,
+    minMainWidth: SIDEBAR_MIN_MAIN_WIDTH,
+    maxRatio: SIDEBAR_MAX_RATIO,
     presets: [
       { label: "狭め", width: 380 },
-      { label: "標準", width: 460 },
+      { label: "標準", width: SIDEBAR_DEFAULT_WIDTH },
       { label: "広め", width: 600 },
       { label: "2列", width: 720 },
     ],
@@ -41,32 +47,32 @@ export const SIDEBAR_MENU_CONFIG: Record<SidebarMenuKey, SidebarMenuConfig> = {
     key: "apps",
     label: "アプリ・サイト",
     description: "一覧の右側にあるアプリ・サイトの詳細欄",
-    factoryDefault: 380,
-    minWidth: 280,
-    maxWidth: 800,
-    minMainWidth: 360,
-    maxRatio: 0.62,
+    factoryDefault: SIDEBAR_DEFAULT_WIDTH,
+    minWidth: SIDEBAR_MIN_WIDTH,
+    maxWidth: SIDEBAR_MAX_WIDTH,
+    minMainWidth: SIDEBAR_MIN_MAIN_WIDTH,
+    maxRatio: SIDEBAR_MAX_RATIO,
     presets: [
-      { label: "狭め", width: 320 },
-      { label: "標準", width: 380 },
-      { label: "広め", width: 480 },
-      { label: "特大", width: 600 },
+      { label: "狭め", width: 380 },
+      { label: "標準", width: SIDEBAR_DEFAULT_WIDTH },
+      { label: "広め", width: 600 },
+      { label: "特大", width: 720 },
     ],
   },
   history: {
     key: "history",
     label: "Web履歴",
     description: "履歴の右側にある訪問ページとサイトの詳細欄",
-    factoryDefault: 400,
-    minWidth: 280,
-    maxWidth: 800,
-    minMainWidth: 360,
-    maxRatio: 0.62,
+    factoryDefault: SIDEBAR_DEFAULT_WIDTH,
+    minWidth: SIDEBAR_MIN_WIDTH,
+    maxWidth: SIDEBAR_MAX_WIDTH,
+    minMainWidth: SIDEBAR_MIN_MAIN_WIDTH,
+    maxRatio: SIDEBAR_MAX_RATIO,
     presets: [
-      { label: "狭め", width: 320 },
-      { label: "標準", width: 400 },
-      { label: "広め", width: 500 },
-      { label: "特大", width: 620 },
+      { label: "狭め", width: 380 },
+      { label: "標準", width: SIDEBAR_DEFAULT_WIDTH },
+      { label: "広め", width: 600 },
+      { label: "特大", width: 720 },
     ],
   },
 };
