@@ -4,11 +4,15 @@
 ; The first Tauri page is the welcome page. Keep its title and navigation.
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW PastrackerWelcome
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE PastrackerWelcomeLeave
+Var StartupCheckbox
+Var StartupEnabled
+Var StartupWasEnabled
+Var StartupErrorText
 Var BrowserCheckbox
 Var BrowserEnabled
 Var BrowserWasEnabled
 Var BrowserPreviousDir
-Var BrowserFinishText
+Var InstallFinishText
 
 ; A development build may own the per-user manifest. Only inherit or
 ; remove an existing registration when its host belongs to this install.
@@ -35,9 +39,20 @@ Var BrowserFinishText
   ${EndIf}
 !macroend
 
+!macro CheckStartupOwner Directory Result
+  StrCpy ${Result} 0
+  ${If} "${Directory}" != ""
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Pastracker"
+    ${If} $0 == '"${Directory}\${MAINBINARYNAME}.exe" --background'
+    ${OrIf} $0 == '${Directory}\${MAINBINARYNAME}.exe --background'
+      StrCpy ${Result} 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; Define callbacks after Tauri has declared its install directory variables.
 !macro NSIS_HOOK_PREFINISHPAGE
-  !define MUI_FINISHPAGE_TEXT "$BrowserFinishText"
+  !define MUI_FINISHPAGE_TEXT "$InstallFinishText"
   Function PastrackerInstallDir
     ${If} $CmdLineInstallDir == ""
     ${AndIf} $PreviousInstallDir == ""
@@ -47,23 +62,46 @@ Var BrowserFinishText
     ReadRegStr $BrowserPreviousDir HKCU "${MANUPRODUCTKEY}" ""
     !insertmacro CheckHostOwner "$BrowserPreviousDir" $BrowserWasEnabled
     StrCpy $BrowserEnabled $BrowserWasEnabled
+
+    ; Startup launch defaults to enabled on fresh installs; honor explicit opt-out on upgrades.
+    StrCpy $StartupEnabled 1
+    StrCpy $StartupWasEnabled 0
+    ReadRegStr $0 HKCU "${MANUPRODUCTKEY}\Startup" "Enabled"
+    ${If} $0 == "0"
+      StrCpy $StartupEnabled 0
+    ${ElseIf} $0 == "1"
+      StrCpy $StartupEnabled 1
+      StrCpy $StartupWasEnabled 1
+    ${Else}
+      !insertmacro CheckStartupOwner "$BrowserPreviousDir" $StartupWasEnabled
+    ${EndIf}
   FunctionEnd
 
   Function PastrackerWelcome
     ShowWindow $mui.WelcomePage.Text ${SW_HIDE}
-    ${NSD_CreateLabel} 120u 44u 195u 28u "このユーザー用に Pastracker をインストールします。"
+    ${NSD_CreateLabel} 120u 40u 195u 18u "このユーザー用に Pastracker をインストールします。"
     Pop $0
     SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
-    ${NSD_CreateCheckbox} 120u 78u 195u 14u "ブラウザ連携を有効にする"
+
+    ${NSD_CreateCheckbox} 120u 64u 195u 14u "Windows 起動時に自動で起動する"
+    Pop $StartupCheckbox
+    SetCtlColors $StartupCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+    ${NSD_SetState} $StartupCheckbox $StartupEnabled
+    ${NSD_CreateLabel} 132u 80u 183u 24u "PC へのサインイン時にバックグラウンドで常駐し、自動で記録を開始します。"
+    Pop $0
+    SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+
+    ${NSD_CreateCheckbox} 120u 110u 195u 14u "ブラウザ連携を有効にする"
     Pop $BrowserCheckbox
     SetCtlColors $BrowserCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
     ${NSD_SetState} $BrowserCheckbox $BrowserEnabled
-    ${NSD_CreateLabel} 120u 98u 195u 74u "Chrome や Edge の閲覧履歴をこの PC に記録します。初回は過去 24 時間分も取り込みます。$\r$\n$\r$\nインストール後、ブラウザに同梱の拡張機能を追加してください。"
+    ${NSD_CreateLabel} 132u 126u 183u 48u "Chrome や Edge の閲覧履歴をこの PC に記録します。初回は過去 24 時間分も取り込みます。$\r$\nインストール後、ブラウザに同梱の拡張機能を追加してください。"
     Pop $0
     SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
   FunctionEnd
 
   Function PastrackerWelcomeLeave
+    ${NSD_GetState} $StartupCheckbox $StartupEnabled
     ${NSD_GetState} $BrowserCheckbox $BrowserEnabled
   FunctionEnd
 !macroend
@@ -104,24 +142,72 @@ Var BrowserFinishText
   ${EndIf}
 !macroend
 
+!macro RemoveStartupRegistration Directory
+  ${If} "${Directory}" != ""
+    ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Pastracker"
+    ${If} $1 == '"${Directory}\${MAINBINARYNAME}.exe" --background'
+    ${OrIf} $1 == '${Directory}\${MAINBINARYNAME}.exe --background'
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Pastracker"
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Pastracker"
+    ${EndIf}
+    ReadRegStr $2 HKCU "${MANUPRODUCTKEY}\Startup" ""
+    ${If} $2 == "${Directory}\${MAINBINARYNAME}.exe"
+      DeleteRegValue HKCU "${MANUPRODUCTKEY}\Startup" ""
+      DeleteRegValue HKCU "${MANUPRODUCTKEY}\Startup" "Enabled"
+      DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}\Startup"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
-  StrCpy $BrowserFinishText "$(MUI_TEXT_FINISH_INFO_TEXT)"
+  StrCpy $InstallFinishText "$(MUI_TEXT_FINISH_INFO_TEXT)"
+  StrCpy $StartupErrorText ""
+
+  ${If} $StartupEnabled == 1
+    ClearErrors
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --set-startup=on' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      StrCpy $StartupErrorText "スタートアップ起動を登録できませんでした。Pastracker の設定から有効にしてください。"
+      DetailPrint "$StartupErrorText"
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode = 1
+        SetErrorLevel 1
+      ${EndIf}
+    ${EndIf}
+  ${Else}
+    ${If} $BrowserPreviousDir != ""
+    ${AndIf} $BrowserPreviousDir != $INSTDIR
+      !insertmacro RemoveStartupRegistration "$BrowserPreviousDir"
+    ${EndIf}
+    ClearErrors
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --set-startup=off' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      DetailPrint "スタートアップ設定を保存できませんでした ($0)。"
+    ${EndIf}
+  ${EndIf}
+
   ${If} $BrowserEnabled == 1
     ClearErrors
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register-browser' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
-      StrCpy $BrowserFinishText "ブラウザ連携を登録できませんでした。Pastracker の設定からブラウザ連携を有効にしてください。"
-      DetailPrint "$BrowserFinishText"
+      StrCpy $InstallFinishText "ブラウザ連携を登録できませんでした。Pastracker の設定からブラウザ連携を有効にしてください。"
+      DetailPrint "$InstallFinishText"
       ${If} ${Silent}
       ${OrIf} $PassiveMode = 1
         SetErrorLevel 1
       ${EndIf}
     ${Else}
-      StrCpy $BrowserFinishText "ブラウザ連携を有効にしました。$\r$\n拡張機能のフォルダーの場所は、Pastracker の設定からコピーできます。"
+      StrCpy $InstallFinishText "ブラウザ連携を有効にしました。$\r$\n拡張機能のフォルダーの場所は、Pastracker の設定からコピーできます。"
     ${EndIf}
   ${ElseIf} $BrowserWasEnabled == 1
     !insertmacro RemoveBrowserIntegration "$BrowserPreviousDir"
+  ${EndIf}
+
+  ${If} $StartupErrorText != ""
+    StrCpy $InstallFinishText "$StartupErrorText$\r$\n$\r$\n$InstallFinishText"
   ${EndIf}
 !macroend
 
@@ -140,6 +226,7 @@ Var BrowserFinishText
       DetailPrint "Pastracker の自動起動を解除できませんでした ($0)。"
     ${EndIf}
 
+    !insertmacro RemoveStartupRegistration "$INSTDIR"
     !insertmacro RemoveBrowserIntegration "$INSTDIR"
   ${EndIf}
 !macroend

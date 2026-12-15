@@ -113,6 +113,9 @@ pub fn run_resident(
             id
         }
     };
+    if !background {
+        let _ = crate::startup::ensure_default_startup_on_first_run(&store);
+    }
     if seed_demo {
         store.seed_sample_data_if_empty(now_utc_ms())?;
     }

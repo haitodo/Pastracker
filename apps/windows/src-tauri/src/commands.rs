@@ -27,7 +27,10 @@ use pastracker_win_collector::native_messaging::{
     get_native_messaging_status, register_native_messaging_host, unregister_native_messaging_host,
     NativeMessagingStatus,
 };
-use pastracker_win_collector::task_scheduler::register_logon_task;
+use pastracker_win_collector::startup::{
+    StartupStatus, get_startup_status, register_logon_task_and_sync, set_startup_enabled,
+    unregister_logon_task_and_sync,
+};
 use pastracker_win_collector::win_events::now_utc_ms;
 use pastracker_win_collector::{CloudArchiveRunResult, CloudArchiveStatus, WindowsCloud};
 use serde::Serialize;
@@ -60,6 +63,7 @@ pub struct LocalSystemStatus {
     pub last_pull_batch_seq: i64,
     pub health_alerts: Vec<RemoteHealthAlert>,
     pub native_messaging: NativeMessagingStatus,
+    pub startup: StartupStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -543,6 +547,7 @@ pub fn cmd_get_system_status(state: State<'_, AppState>) -> Result<LocalSystemSt
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let native_messaging = get_native_messaging_status(&data_dir, &store);
+    let startup = get_startup_status();
 
     Ok(LocalSystemStatus {
         source_id: state.source_id.clone(),
@@ -561,6 +566,7 @@ pub fn cmd_get_system_status(state: State<'_, AppState>) -> Result<LocalSystemSt
         last_pull_batch_seq,
         health_alerts,
         native_messaging,
+        startup,
     })
 }
 
@@ -638,9 +644,32 @@ pub fn cmd_set_day_cutoff_hour(
 }
 
 #[tauri::command]
-pub fn cmd_register_logon_task(highest_available: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    register_logon_task(&exe.to_string_lossy(), highest_available)
+pub fn cmd_get_startup_status() -> Result<StartupStatus, String> {
+    Ok(get_startup_status())
+}
+
+#[tauri::command]
+pub fn cmd_set_startup_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<StartupStatus, String> {
+    let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
+    set_startup_enabled(&store, enabled)
+}
+
+#[tauri::command]
+pub fn cmd_register_logon_task(
+    state: State<'_, AppState>,
+    highest_available: bool,
+) -> Result<StartupStatus, String> {
+    let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
+    register_logon_task_and_sync(&store, highest_available)
+}
+
+#[tauri::command]
+pub fn cmd_unregister_logon_task(state: State<'_, AppState>) -> Result<StartupStatus, String> {
+    let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
+    unregister_logon_task_and_sync(&store)
 }
 
 #[tauri::command]

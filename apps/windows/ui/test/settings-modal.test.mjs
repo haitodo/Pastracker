@@ -80,6 +80,17 @@ test("settings button lives in the bottom-left rail dock and opens as a two-pane
           },
         ],
       },
+      startup: {
+        enabled: true,
+        run_registry_registered: true,
+        run_registry_matches_current_exe: true,
+        registered_exe_path: "C:\\Users\\Alice\\AppData\\Local\\Programs\\Pastracker\\Pastracker.exe",
+        disabled_by_windows: false,
+        logon_task_registered: false,
+        logon_task_highest_available: false,
+        logon_task_matches_current_exe: false,
+        current_exe_path: "C:\\Users\\Alice\\AppData\\Local\\Programs\\Pastracker\\Pastracker.exe",
+      },
     },
   };
 
@@ -97,6 +108,8 @@ test("settings button lives in the bottom-left rail dock and opens as a two-pane
   assert.match(generalHtml, /E2EE/);
   assert.match(generalHtml, /ダークモード（Obsidian）/);
   assert.match(generalHtml, /ライトモード（Daylight）/);
+  assert.match(generalHtml, /Windows 起動時に自動起動/);
+  assert.match(generalHtml, /role="switch"[^>]*aria-checked="true"[^>]*aria-label="Windows 起動時に自動起動"/);
   assert.match(generalHtml, /pc-test-source-id/);
   assert.match(generalHtml, /ローカル DB 5\.00 MB/);
 
@@ -120,7 +133,89 @@ test("settings button lives in the bottom-left rail dock and opens as a two-pane
   const collectorHtml = renderToStaticMarkup(
     createElement(SettingsModal, { ...baseProps, initialSection: "collector" }),
   );
+  assert.match(collectorHtml, /Windows 起動時に自動起動/);
+  assert.match(collectorHtml, /role="switch"[^>]*aria-checked="true"[^>]*aria-label="Windows 起動時に自動起動"/);
   assert.match(collectorHtml, /ログオン自動起動（最上位特権・UIPI対応）/);
+
+  // Disabled, Task-Manager-blocked, mismatched-path, and Task-Scheduler states render distinct UI.
+  const disabledCollectorHtml = renderToStaticMarkup(
+    createElement(SettingsModal, {
+      ...baseProps,
+      initialSection: "collector",
+      initialStatus: {
+        ...baseProps.initialStatus,
+        startup: {
+          ...baseProps.initialStatus.startup,
+          enabled: false,
+          run_registry_registered: false,
+          run_registry_matches_current_exe: false,
+          registered_exe_path: null,
+        },
+      },
+    }),
+  );
+  assert.match(disabledCollectorHtml, /role="switch"[^>]*aria-checked="false"[^>]*aria-label="Windows 起動時に自動起動"/);
+  assert.match(disabledCollectorHtml, /無効/);
+
+  const winDisabledHtml = renderToStaticMarkup(
+    createElement(SettingsModal, {
+      ...baseProps,
+      initialSection: "collector",
+      initialStatus: {
+        ...baseProps.initialStatus,
+        startup: {
+          ...baseProps.initialStatus.startup,
+          enabled: false,
+          disabled_by_windows: true,
+        },
+      },
+    }),
+  );
+  assert.match(winDisabledHtml, /Windows 設定で無効/);
+  assert.match(winDisabledHtml, /再有効化する/);
+  assert.match(winDisabledHtml, /要確認/);
+
+  const mismatchHtml = renderToStaticMarkup(
+    createElement(SettingsModal, {
+      ...baseProps,
+      initialSection: "collector",
+      initialStatus: {
+        ...baseProps.initialStatus,
+        startup: {
+          ...baseProps.initialStatus.startup,
+          enabled: false,
+          run_registry_registered: true,
+          run_registry_matches_current_exe: false,
+          registered_exe_path: "D:\\old\\Pastracker.exe",
+        },
+      },
+    }),
+  );
+  assert.match(mismatchHtml, /別パスで登録中/);
+  assert.match(mismatchHtml, /D:\\old\\Pastracker\.exe/);
+  assert.match(mismatchHtml, /このアプリに切り替える/);
+
+  const taskHtml = renderToStaticMarkup(
+    createElement(SettingsModal, {
+      ...baseProps,
+      initialSection: "collector",
+      initialStatus: {
+        ...baseProps.initialStatus,
+        startup: {
+          ...baseProps.initialStatus.startup,
+          enabled: true,
+          run_registry_registered: false,
+          run_registry_matches_current_exe: false,
+          registered_exe_path: null,
+          logon_task_registered: true,
+          logon_task_highest_available: true,
+          logon_task_matches_current_exe: true,
+        },
+      },
+    }),
+  );
+  assert.match(taskHtml, /有効（最上位特権タスク）/);
+  assert.match(taskHtml, /タスク登録を解除/);
 
   const syncHtml = renderToStaticMarkup(
     createElement(SettingsModal, { ...baseProps, initialSection: "sync" }),

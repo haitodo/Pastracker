@@ -433,7 +433,7 @@ sequenceDiagram
 
 ### 10.3 各端末への手動導入・更新規約
 
-- **Windows 版（Tauri v2）**　`pnpm build:windows` で拡張をビルドし、公開鍵に対応する ID を本体に埋め込む。NSIS は本体、Native Messaging ホスト、展開版拡張を既定で `%LOCALAPPDATA%\Programs\Pastracker` に配置する。初回のブラウザ連携はオフで、選択した場合に限り、ファイル配置後に `--register-browser` で登録する。更新時は以前のホストの登録先を確認し、有効なら同梱版の ID と新しい配置先で再登録する。自動起動はアプリの設定から登録する。アンインストール時はこのインストール先を参照する登録を解除し、利用履歴は保持する。
+- **Windows 版（Tauri v2）**　`pnpm build:windows` で拡張をビルドし、公開鍵に対応する ID を本体に埋め込む。NSIS は本体、Native Messaging ホスト、展開版拡張を既定で `%LOCALAPPDATA%\Programs\Pastracker` に配置する。Windows 起動時の自動起動は初回既定でオンとし、ファイル配置後に `--set-startup=on`（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）で登録する。チェックを外した場合は `--set-startup=off` で明示的無効を保存し、更新時は以前の選択を引き継ぐ。UIPI 対応の最上位特権タスクはアプリの設定画面から切り替えられる。初回のブラウザ連携はオフで、選択した場合に限り、ファイル配置後に `--register-browser` で登録する。更新時は以前のホストの登録先を確認し、有効なら同梱版の ID と新しい配置先で再登録する。アンインストール時はこのインストール先を参照するスタートアップ・タスク・ブラウザ連携の登録を解除し、利用履歴は保持する。
 - **PC ブラウザ拡張**：リポジトリ直下で `pnpm build:browser` を実行し、開発者モード用ディレクトリ（`apps/browser-extension/dist/unpacked/`）とパッケージ（`.zip` / `.crx`）を出力する。**インストールおよび更新は必ずユーザーが手動でブラウザ上から実施する（レジストリやポリシーによる自動登録は一切行わない）**。
 - **Android 17 版**：固定署名鍵で署名した 16KB アライン済みリリース APK を USB `adb install -r`（または本人限定 Google Play 内部テストトラック／手動導入）でインストールし、アプリ内ヘルスチェック画面から4つの OS 設定（利用状況アクセス・自動休止除外・バッテリー制限なし・バックグラウンド許可）を有効化する。
 

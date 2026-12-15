@@ -16,6 +16,7 @@ import type {
   NativeMessagingStatus,
   PauseState,
   SanitizedWebResult,
+  StartupStatus,
   TimelineDayViewModel,
   UnifiedHistorySearchResponse,
   WeekTimelineViewModel,
@@ -235,8 +236,20 @@ export async function setDayCutoffHour(dayCutoffHour: number): Promise<number> {
   return invoke<number>("cmd_set_day_cutoff_hour", { dayCutoffHour });
 }
 
-export async function registerLogonTask(highestAvailable: boolean): Promise<void> {
-  await invoke("cmd_register_logon_task", { highestAvailable });
+export function getStartupStatus(): Promise<StartupStatus> {
+  return invoke<StartupStatus>("cmd_get_startup_status");
+}
+
+export async function setStartupEnabled(enabled: boolean): Promise<StartupStatus> {
+  return invoke<StartupStatus>("cmd_set_startup_enabled", { enabled });
+}
+
+export async function registerLogonTask(highestAvailable: boolean): Promise<StartupStatus> {
+  return invoke<StartupStatus>("cmd_register_logon_task", { highestAvailable });
+}
+
+export async function unregisterLogonTask(): Promise<StartupStatus> {
+  return invoke<StartupStatus>("cmd_unregister_logon_task");
 }
 
 export function getNativeMessagingStatus(): Promise<NativeMessagingStatus> {

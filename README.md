@@ -64,7 +64,7 @@ pnpm build:windows
 
 出力先は Cargo のターゲットディレクトリ内の `release\bundle\nsis` です。`CARGO_TARGET_DIR` や Cargo の `build.target-dir` を設定している場合はその設定を使い、未設定の場合はリポジトリ直下の `target\release\bundle\nsis` に出力します。
 
-インストール先の既定値は `%LOCALAPPDATA%\Programs\Pastracker` です。ログオン時の自動起動はアプリの設定画面から登録します。ブラウザ連携は初回はオフで、更新時には以前の選択を引き継ぎ、有効なら同梱版の ID で再登録します。アンインストール後も利用履歴は `%LOCALAPPDATA%\Pastracker` に残ります。
+インストール先の既定値は `%LOCALAPPDATA%\Programs\Pastracker` です。Windows 起動時の自動起動は初回既定でオンになっており、インストーラーの最初の画面やアプリの設定画面（外観・基本設定 / 常駐・自動起動）からいつでもオン・オフを切り替えられます。ブラウザ連携は初回はオフで、更新時には以前の選択を引き継ぎ、有効なら同梱版の ID で再登録します。アンインストール後も利用履歴は `%LOCALAPPDATA%\Pastracker` に残ります。
 
 ### API のローカル開発
 

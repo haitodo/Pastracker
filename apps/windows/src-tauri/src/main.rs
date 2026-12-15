@@ -159,9 +159,19 @@ async fn cmd_wait_for_app_names(state: tauri::State<'_, AppState>) -> Result<(),
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = resolve_data_dir();
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--register-browser") {
-        pastracker_win_collector::native_messaging::register_bundled_host(&data_dir)?;
-        return Ok(());
+    if let Some(arg) = std::env::args_os().nth(1) {
+        if arg == "--register-browser" {
+            pastracker_win_collector::native_messaging::register_bundled_host(&data_dir)?;
+            return Ok(());
+        }
+        if arg == "--set-startup=on" {
+            pastracker_win_collector::startup::set_startup_from_installer(true)?;
+            return Ok(());
+        }
+        if arg == "--set-startup=off" {
+            pastracker_win_collector::startup::set_startup_from_installer(false)?;
+            return Ok(());
+        }
     }
     let db_path = data_dir.join("pastracker.db");
     if std::env::args_os().any(|a| a == SYNC_ARG) {
@@ -248,7 +258,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_get_e2ee_master_key,
             commands::cmd_generate_e2ee_master_key,
             commands::cmd_set_day_cutoff_hour,
+            commands::cmd_get_startup_status,
+            commands::cmd_set_startup_enabled,
             commands::cmd_register_logon_task,
+            commands::cmd_unregister_logon_task,
             commands::cmd_get_native_messaging_status,
             commands::cmd_register_native_messaging,
             commands::cmd_unregister_native_messaging,

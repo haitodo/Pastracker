@@ -280,6 +280,18 @@ export interface NativeMessagingStatus {
   linked_sources: LocalBrowserSourceInfo[];
 }
 
+export interface StartupStatus {
+  enabled: boolean;
+  run_registry_registered: boolean;
+  run_registry_matches_current_exe: boolean;
+  registered_exe_path: string | null;
+  disabled_by_windows: boolean;
+  logon_task_registered: boolean;
+  logon_task_highest_available: boolean;
+  logon_task_matches_current_exe: boolean;
+  current_exe_path: string;
+}
+
 export interface LocalSystemStatus {
   source_id: string;
   pending_count: number;
@@ -297,6 +309,7 @@ export interface LocalSystemStatus {
   last_pull_batch_seq: number;
   health_alerts: RemoteHealthAlert[];
   native_messaging?: NativeMessagingStatus;
+  startup?: StartupStatus;
 }
 
 export interface CloudArchiveStatus {

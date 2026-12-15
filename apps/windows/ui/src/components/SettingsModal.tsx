@@ -3,10 +3,13 @@ import {
   dryRunSanitizeWeb,
   generateE2eeMasterKey,
   getE2eeMasterKey,
+  getStartupStatus,
   getSystemStatus,
   registerLogonTask,
   saveSettings,
+  setStartupEnabled,
   triggerSyncNow,
+  unregisterLogonTask,
 } from "../api";
 import {
   clampSidebarConfigWidth,
@@ -23,6 +26,7 @@ import {
   type NativeMessagingStatus,
   type RemoteHealthAlert,
   type SanitizedWebResult,
+  type StartupStatus,
 } from "../types";
 import { BrowserIntegration } from "./BrowserIntegration";
 import { CloudflareFreeTierMonitor } from "./CloudflareFreeTierMonitor";
@@ -102,6 +106,42 @@ function browserNavBadge(nm?: NativeMessagingStatus): NavBadge | undefined {
     return { text: "応答なし", tone: "warn" };
   }
   return { text: "接続済", tone: "success" };
+}
+
+function startupNavBadge(startup?: StartupStatus): NavBadge | undefined {
+  if (!startup) return undefined;
+  if (
+    startup.disabled_by_windows ||
+    (startup.run_registry_registered && !startup.run_registry_matches_current_exe && !startup.enabled)
+  ) {
+    return { text: "要確認", tone: "warn" };
+  }
+  if (startup.enabled) {
+    return { text: "有効", tone: "success" };
+  }
+  return { text: "無効", tone: "neutral" };
+}
+
+function startupStatusLabel(startup?: StartupStatus): { label: string; color: string } {
+  if (!startup) return { label: "確認中...", color: "var(--text-muted)" };
+  if (startup.disabled_by_windows) {
+    return { label: "Windows 設定で無効", color: "var(--status-warn)" };
+  }
+  if (startup.logon_task_matches_current_exe) {
+    return {
+      label: startup.logon_task_highest_available
+        ? "有効（最上位特権タスク）"
+        : "有効（タスクスケジューラ）",
+      color: "var(--status-live)",
+    };
+  }
+  if (startup.enabled) {
+    return { label: "有効", color: "var(--status-live)" };
+  }
+  if (startup.run_registry_registered && !startup.run_registry_matches_current_exe) {
+    return { label: "別パスで登録中", color: "var(--status-warn)" };
+  }
+  return { label: "無効", color: "var(--text-secondary)" };
 }
 
 function SidebarWidthSettingRow({
@@ -267,6 +307,9 @@ export function SettingsModal({
 
   // General / collector feedback messages
   const [copiedSourceId, setCopiedSourceId] = useState(false);
+  const [startupBusy, setStartupBusy] = useState(false);
+  const [startupMsg, setStartupMsg] = useState<string | null>(null);
+  const [taskBusy, setTaskBusy] = useState(false);
   const [taskMsg, setTaskMsg] = useState<string | null>(null);
 
   // Privacy dry-run state
@@ -356,14 +399,60 @@ export function SettingsModal({
     }
   };
 
-  const handleRegisterTask = async (highest: boolean) => {
+  const handleToggleStartup = async (nextEnabled: boolean) => {
+    if (startupBusy) return;
+    setStartupBusy(true);
+    setStartupMsg(null);
     try {
-      await registerLogonTask(highest);
+      const next = await setStartupEnabled(nextEnabled);
+      setStatus((prev) => (prev ? { ...prev, startup: next } : prev));
+      setStartupMsg(
+        next.enabled
+          ? "Windows 起動時の自動起動を有効にしました。次回サインイン時から自動で常駐します。"
+          : "Windows 起動時の自動起動を無効にしました。",
+      );
+    } catch (e) {
+      setStartupMsg(`スタートアップ設定エラー: ${String(e)}`);
+      try {
+        const refreshed = await getStartupStatus();
+        setStatus((prev) => (prev ? { ...prev, startup: refreshed } : prev));
+      } catch {
+        // ignore secondary refresh failure
+      }
+    } finally {
+      setStartupBusy(false);
+    }
+  };
+
+  const handleRegisterTask = async (highest: boolean) => {
+    if (taskBusy) return;
+    setTaskBusy(true);
+    setTaskMsg(null);
+    try {
+      const next = await registerLogonTask(highest);
+      setStatus((prev) => (prev ? { ...prev, startup: next } : prev));
       setTaskMsg(
         `タスクスケジューラに登録しました（${highest ? "最上位特権 / UIPI対応" : "標準ユーザー権限"}）。`,
       );
     } catch (e) {
       setTaskMsg(`タスク登録エラー: ${String(e)}`);
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const handleUnregisterTask = async () => {
+    if (taskBusy) return;
+    setTaskBusy(true);
+    setTaskMsg(null);
+    try {
+      const next = await unregisterLogonTask();
+      setStatus((prev) => (prev ? { ...prev, startup: next } : prev));
+      setTaskMsg("タスクスケジューラの自動起動登録を解除しました。");
+    } catch (e) {
+      setTaskMsg(`タスク解除エラー: ${String(e)}`);
+    } finally {
+      setTaskBusy(false);
     }
   };
 
@@ -403,7 +492,7 @@ export function SettingsModal({
             id: "general",
             label: "外観・基本設定",
             keywords:
-              "theme dark light obsidian daylight cutoff hour source id 外観 テーマ ダーク ライト 配色 日付 区切り 時刻 端末",
+              "theme dark light obsidian daylight cutoff hour source id startup autostart 外観 テーマ ダーク ライト 配色 日付 区切り 時刻 端末 スタートアップ 自動起動",
             icon: <PaletteIcon />,
           },
           {
@@ -436,8 +525,9 @@ export function SettingsModal({
             id: "collector",
             label: "常駐・自動起動",
             keywords:
-              "background tray task scheduler logon startup uipi 常駐 自動起動 バックグラウンド タスクスケジューラ タスクトレイ",
+              "background tray task scheduler logon startup autostart boot uipi 常駐 自動起動 スタートアップ サインイン バックグラウンド タスクスケジューラ タスクトレイ",
             icon: <ActivityPulseIcon />,
+            badge: startupNavBadge(status?.startup),
           },
         ],
       },
@@ -482,7 +572,7 @@ export function SettingsModal({
         ],
       },
     ],
-    [status?.native_messaging],
+    [status?.native_messaging, status?.startup],
   );
 
   const qLower = navQuery.trim().toLowerCase();
@@ -502,6 +592,9 @@ export function SettingsModal({
     [navGroups, qLower],
   );
 
+  const startup = status?.startup;
+  const startupInfo = startupStatusLabel(startup);
+  const startupChecked = Boolean(startup?.enabled);
   const dbMb = status ? (status.local_db_bytes / (1024 * 1024)).toFixed(2) : "0.00";
   const isFactorySidebarDefaults = SIDEBAR_MENU_ORDER.every(
     (k) =>
@@ -616,7 +709,7 @@ export function SettingsModal({
                   <div>
                     <h2 className="settings-pane-title">外観・基本設定</h2>
                     <p className="settings-pane-subtitle">
-                      カラーテーマ、1日の区切り時刻、この端末の識別情報を管理します。
+                      カラーテーマ、1日の区切り時刻、スタートアップ起動、この端末の識別情報を管理します。
                     </p>
                   </div>
                 </div>
@@ -692,6 +785,50 @@ export function SettingsModal({
                       </button>
                     ))}
                   </div>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-toggle-row">
+                    <div className="settings-toggle-copy">
+                      <div className="settings-toggle-title-line">
+                        <span className="settings-section-head">Windows 起動時に自動起動</span>
+                        <span className="status-pill" style={{ color: startupInfo.color }}>
+                          {startupInfo.label}
+                        </span>
+                      </div>
+                      <p className="settings-section-desc" style={{ marginBottom: 4 }}>
+                        PC へのサインイン時にバックグラウンドで常駐し、自動で記録を開始します（既定でオン）。
+                      </p>
+                      <button
+                        type="button"
+                        className="settings-inline-link"
+                        onClick={() => setSection("collector")}
+                      >
+                        詳細・タスクスケジューラ（UIPI対応）を開く
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={startupChecked}
+                      aria-label="Windows 起動時に自動起動"
+                      className={`settings-toggle ${startupChecked ? "on" : ""}`}
+                      disabled={startupBusy || !startup}
+                      onClick={() => void handleToggleStartup(!startupChecked)}
+                    >
+                      <span className="settings-toggle-thumb" />
+                    </button>
+                  </div>
+                  {startup?.disabled_by_windows && (
+                    <div className="settings-warn-note" role="alert">
+                      Windows のスタートアップ設定（タスクマネージャー等）で無効化されています。スイッチをオンにすると再有効化できます。
+                    </div>
+                  )}
+                  {startupMsg && (
+                    <div role="status" className="settings-feedback" style={{ marginTop: 8 }}>
+                      {startupMsg}
+                    </div>
+                  )}
                 </div>
 
                 <div className="settings-section">
@@ -830,6 +967,144 @@ export function SettingsModal({
 
                 <div className="settings-stack">
                   <div className="settings-card">
+                    <div className="settings-toggle-row">
+                      <div className="settings-toggle-copy">
+                        <div className="settings-toggle-title-line">
+                          <h3 className="settings-card-title" style={{ margin: 0 }}>
+                            Windows 起動時に自動起動
+                          </h3>
+                          <span className="status-pill" style={{ color: startupInfo.color }}>
+                            {startupInfo.label}
+                          </span>
+                        </div>
+                        <p className="settings-description" style={{ margin: "6px 0 0" }}>
+                          Windows へのサインイン時に Pastracker をバックグラウンドで自動起動し、タスクトレイに常駐して記録を開始します（既定でオン）。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={startupChecked}
+                        aria-label="Windows 起動時に自動起動"
+                        className={`settings-toggle ${startupChecked ? "on" : ""}`}
+                        disabled={startupBusy || !startup}
+                        onClick={() => void handleToggleStartup(!startupChecked)}
+                      >
+                        <span className="settings-toggle-thumb" />
+                      </button>
+                    </div>
+
+                    {startup?.disabled_by_windows && (
+                      <div className="settings-warn-note" role="alert">
+                        <span>
+                          Windows のスタートアップ設定（タスクマネージャー等）で無効になっています。
+                        </span>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={startupBusy}
+                          onClick={() => void handleToggleStartup(true)}
+                        >
+                          再有効化する
+                        </button>
+                      </div>
+                    )}
+
+                    {startup?.run_registry_registered &&
+                      !startup.run_registry_matches_current_exe &&
+                      startup.registered_exe_path && (
+                        <div className="settings-warn-note" role="alert">
+                          <span>
+                            別の場所にある実行ファイルがスタートアップに登録されています:{" "}
+                            <code className="mono">{startup.registered_exe_path}</code>
+                          </span>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            disabled={startupBusy}
+                            onClick={() => void handleToggleStartup(true)}
+                          >
+                            このアプリに切り替える
+                          </button>
+                        </div>
+                      )}
+
+                    {startup?.logon_task_matches_current_exe && (
+                      <p className="settings-description" style={{ margin: "10px 0 0" }}>
+                        現在は Windows タスクスケジューラ（
+                        {startup.logon_task_highest_available
+                          ? "最上位特権・UIPI対応"
+                          : "標準ユーザー権限"}
+                        ）で自動起動が有効です。上のスイッチをオフにするとタスク登録も解除されます。
+                      </p>
+                    )}
+
+                    {startupMsg && (
+                      <div role="status" className="settings-feedback" style={{ marginTop: 10 }}>
+                        {startupMsg}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="settings-card">
+                    <div className="settings-card-head" style={{ marginBottom: 6 }}>
+                      <h3 className="settings-card-title" style={{ margin: 0 }}>
+                        高度な自動起動（Windows タスクスケジューラ）
+                      </h3>
+                      <span
+                        className="status-pill"
+                        style={{
+                          color: startup?.logon_task_registered
+                            ? "var(--status-live)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {startup?.logon_task_registered
+                          ? startup.logon_task_highest_available
+                            ? "登録済（最上位特権）"
+                            : "登録済（標準権限）"
+                          : "未登録"}
+                      </span>
+                    </div>
+                    <p className="settings-description">
+                      通常のスタートアップ起動は標準ユーザー権限で動作します。管理者権限アプリのウィンドウタイトルも正確に記録したい場合は、タスクスケジューラに登録してください（登録すると通常のスタートアップ登録から自動で切り替わります）。
+                    </p>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="pill-btn primary"
+                        disabled={taskBusy}
+                        onClick={() => void handleRegisterTask(true)}
+                      >
+                        ログオン自動起動（最上位特権・UIPI対応）
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={taskBusy}
+                        onClick={() => void handleRegisterTask(false)}
+                      >
+                        標準ユーザー権限で登録
+                      </button>
+                      {startup?.logon_task_registered && (
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={taskBusy}
+                          onClick={() => void handleUnregisterTask()}
+                        >
+                          タスク登録を解除
+                        </button>
+                      )}
+                    </div>
+                    {taskMsg && (
+                      <div role="status" className="settings-feedback" style={{ marginTop: 10 }}>
+                        {taskMsg}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="settings-card">
                     <h3 className="settings-card-title">バックグラウンド記録の動作</h3>
                     <p className="settings-description" style={{ marginBottom: 10 }}>
                       ウィンドウを閉じると、画面表示用のプロセスと WebView2 が終了し、タスクトレイで記録が続きます。
@@ -840,34 +1115,6 @@ export function SettingsModal({
                       <li>UIPI 対応：最上位特権で登録すると、管理者権限アプリのウィンドウタイトルも正確に記録できます。</li>
                       <li>自動起動を登録してもブラウザ拡張機能は自動インストールされません（「ブラウザ連携」から設定してください）。</li>
                     </ul>
-                  </div>
-
-                  <div className="settings-card">
-                    <h3 className="settings-card-title">Windows タスクスケジューラ登録</h3>
-                    <p className="settings-description">
-                      PC へのログオン時に Pastracker の記録プロセスを自動起動するよう登録します。
-                    </p>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="pill-btn primary"
-                        onClick={() => void handleRegisterTask(true)}
-                      >
-                        ログオン自動起動（最上位特権・UIPI対応）
-                      </button>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        onClick={() => void handleRegisterTask(false)}
-                      >
-                        標準ユーザー権限で登録
-                      </button>
-                    </div>
-                    {taskMsg && (
-                      <div role="status" className="settings-feedback" style={{ marginTop: 10 }}>
-                        {taskMsg}
-                      </div>
-                    )}
                   </div>
                 </div>
               </div>
