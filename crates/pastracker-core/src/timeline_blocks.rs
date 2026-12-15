@@ -16,6 +16,11 @@ use crate::presets::{detect_browser_family, deterministic_brand_color, domain_pr
 const BLOCK_MERGE_GAP_MS: i64 = 3 * 60 * 1000;
 const BLOCK_SOFT_MAX_MS: i64 = 180 * 60 * 1000;
 const MICRO_DETOUR_MAX_MS: i64 = 90 * 1000;
+const MULTI_DETOUR_MAX_MS: i64 = 150 * 1000;
+const MULTI_DETOUR_MAX_SPANS: usize = 4;
+const FLASH_ABSORB_MAX_MS: i64 = 45 * 1000;
+const FLASH_ABSORB_GAP_MS: i64 = 15 * 1000;
+const FLASH_HOST_MIN_MS: i64 = 180 * 1000;
 const MIN_IDLE_BLOCK_MS: i64 = 3 * 60 * 1000;
 const STEP_MERGE_GAP_MS: i64 = 60 * 1000;
 
@@ -604,29 +609,51 @@ fn synthesize_activity_blocks(
                 continue;
             }
 
-            // Case 3: Brief micro-detour (<= 90s) sandwiched inside an enclosing same-category block
+            // Case 3: Brief single- or multi-span detour (<= 150s across up to 4 spans)
+            // sandwiched inside an enclosing same-category block
             if !same_cat
                 && gap <= BLOCK_MERGE_GAP_MS
-                && (cur.end_at - cur.start_at) <= MICRO_DETOUR_MAX_MS
+                && (cur.end_at - cur.start_at) <= MULTI_DETOUR_MAX_MS
                 && projected_len <= BLOCK_SOFT_MAX_MS
             {
-                if let Some(next) = ordered.get(i + 1) {
-                    if next.category_id == last.category_id
-                        && (next.start_at - cur.end_at) <= BLOCK_MERGE_GAP_MS
-                    {
-                        last.end_at = last.end_at.max(cur.end_at);
-                        last.spans.push(cur);
-                        i += 1;
-                        continue;
+                let mut detour_end = cur.end_at;
+                let mut absorb_until: Option<usize> = None;
+                let max_j = (i + MULTI_DETOUR_MAX_SPANS).min(ordered.len());
+                for j in i..max_j {
+                    let cand = &ordered[j];
+                    if j > i && (cand.start_at - detour_end) > BLOCK_MERGE_GAP_MS {
+                        break;
                     }
+                    detour_end = detour_end.max(cand.end_at);
+                    if detour_end - cur.start_at > MULTI_DETOUR_MAX_MS {
+                        break;
+                    }
+                    if let Some(after) = ordered.get(j + 1) {
+                        if after.category_id == last.category_id
+                            && (after.start_at - detour_end) <= BLOCK_MERGE_GAP_MS
+                            && (after.end_at.max(last.end_at) - last.start_at) <= BLOCK_SOFT_MAX_MS
+                        {
+                            absorb_until = Some(j);
+                            break;
+                        }
+                    }
+                }
+                if let Some(end_idx) = absorb_until {
+                    for span in ordered.iter().take(end_idx + 1).skip(i) {
+                        last.end_at = last.end_at.max(span.end_at);
+                        last.is_current = last.is_current || span.is_current;
+                        last.spans.push(span.clone());
+                    }
+                    i = end_idx + 1;
+                    continue;
                 }
             }
 
             // Case 4: Ultra-brief Alt-Tab flash (< 45s) immediately trailing a longer block
             if !same_cat
-                && gap <= 15_000
-                && (cur.end_at - cur.start_at) < 45_000
-                && (last.end_at - last.start_at) >= 180_000
+                && gap <= FLASH_ABSORB_GAP_MS
+                && (cur.end_at - cur.start_at) < FLASH_ABSORB_MAX_MS
+                && (last.end_at - last.start_at) >= FLASH_HOST_MIN_MS
                 && projected_len <= BLOCK_SOFT_MAX_MS
             {
                 last.end_at = last.end_at.max(cur.end_at);
@@ -648,6 +675,38 @@ fn synthesize_activity_blocks(
         });
         i += 1;
     }
+
+    // Fold ultra-brief leading flashes (< 45s) into an immediately following longer block (>= 3m)
+    let mut folded: Vec<RawBlockAcc> = Vec::with_capacity(accs.len());
+    let mut idx = 0usize;
+    while idx < accs.len() {
+        if idx + 1 < accs.len() {
+            let cur_dur = accs[idx].end_at - accs[idx].start_at;
+            let next_dur = accs[idx + 1].end_at - accs[idx + 1].start_at;
+            let gap = accs[idx + 1].start_at - accs[idx].end_at;
+            let combined_len = accs[idx + 1].end_at.max(accs[idx].end_at) - accs[idx].start_at;
+            if cur_dur < FLASH_ABSORB_MAX_MS
+                && next_dur >= FLASH_HOST_MIN_MS
+                && gap <= FLASH_ABSORB_GAP_MS
+                && combined_len <= BLOCK_SOFT_MAX_MS
+            {
+                let mut host = accs[idx + 1].clone();
+                let mut combined_spans = accs[idx].spans.clone();
+                combined_spans.extend(host.spans);
+                combined_spans.sort_by_key(|s| (s.start_at, s.end_at));
+                host.start_at = accs[idx].start_at.min(host.start_at);
+                host.end_at = accs[idx].end_at.max(host.end_at);
+                host.is_current = accs[idx].is_current || host.is_current;
+                host.spans = combined_spans;
+                accs[idx + 1] = host;
+                idx += 1;
+                continue;
+            }
+        }
+        folded.push(accs[idx].clone());
+        idx += 1;
+    }
+    accs = folded;
 
     // Resolve any remaining boundary overlaps between consecutive blocks (trim earlier end)
     for idx in 1..accs.len() {

@@ -28,6 +28,7 @@ import {
   ActivityTimelinePanel,
   type TimelineHeaderSummary,
 } from "./components/ActivityTimelinePanel";
+import type { DisplayTimelineBlock } from "./components/timeline/timelineLayout";
 import { DetailPanel, type DetailSelection } from "./components/DetailPanel";
 import { InspectorPlaceholder } from "./components/InspectorPlaceholder";
 import { MoonIcon, NavTabIcon, SettingsIcon, SunIcon } from "./components/NavIcons";
@@ -533,6 +534,10 @@ export function App() {
     });
   }, []);
 
+  const selectedSourceKeys = useMemo(() => {
+    const disp = selectedBlock as Partial<DisplayTimelineBlock> | null;
+    return disp?.sourceBlocks?.map((b) => b.block_key);
+  }, [selectedBlock]);
   const isPaused = liveStatus.isPaused;
   // 履歴から開いたサイト・アプリ詳細は全デバイス横断で表示し、同期モバイル訪問でも利用統計が見えるようにする。
   const detailScope = tab === "history" ? "all" : scope;
@@ -716,6 +721,7 @@ export function App() {
                   initialDayVm={bootTimeline}
                   refreshTrigger={refreshTick}
                   selectedBlockKey={selectedBlock?.block_key ?? null}
+                  selectedSourceKeys={selectedSourceKeys}
                   onSelectBlock={handleSelectTimelineBlock}
                   onActiveBlockSync={handleSyncActiveBlock}
                   onHeaderSummaryChange={setTimelineSummary}

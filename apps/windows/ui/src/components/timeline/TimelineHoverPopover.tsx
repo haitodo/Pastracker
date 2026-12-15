@@ -5,21 +5,27 @@ import {
   type TimelineBlock,
 } from "../../types";
 import { EntityIcon } from "../EntityIcon";
+import type { DisplayTimelineBlock } from "./timelineLayout";
 
 interface Props {
-  block: TimelineBlock;
+  block: TimelineBlock | DisplayTimelineBlock;
   dayPrefix?: string;
   style?: CSSProperties;
 }
 
 /**
  * Lightweight hover preview card shown when hovering an unselected calendar block.
- * Mirrors the crisp icon + share % + app · detail + progress bar rhythm.
+ * Mirrors the crisp icon + share % + app · detail + progress bar rhythm, and highlights
+ * category composition for zoom-consolidated multi-category session blocks.
  */
 export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
   const isActivity = block.kind === "activity";
-  const topItems = block.items.slice(0, 5);
+  const topItems = (block.items ?? []).slice(0, 5);
   const maxPct = Math.max(1, ...topItems.map((it) => Math.max(1, Math.round(it.share_pct))));
+  const display = block as Partial<DisplayTimelineBlock>;
+  const isConsolidated = Boolean(display.isConsolidated);
+  const breakdown = display.categoryBreakdown ?? [];
+  const isMixedCategory = isActivity && breakdown.length > 1;
 
   return (
     <div className="tl-active-popover" style={style} role="tooltip">
@@ -32,6 +38,11 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
           <strong className="tl-pop-heading">
             {isActivity ? block.category_name : block.title}
           </strong>
+          {isConsolidated && display.sourceBlocks && (
+            <span className="tl-cal-cluster-pill tabular">
+              {display.sourceBlocks.length}統合
+            </span>
+          )}
           <span className="tl-pop-range tabular">
             {dayPrefix ? `${dayPrefix} ` : ""}
             {block.start_label} – {block.end_label}
@@ -39,6 +50,31 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
         </div>
         <span className="tl-pop-dur tabular">{formatDurationCompact(block.duration_sec)}</span>
       </div>
+
+      {isMixedCategory && (
+        <div className="tl-pop-cat-strip">
+          <div className="tl-cal-mix-bar" aria-hidden="true">
+            {breakdown.slice(0, 5).map((seg) => (
+              <span
+                key={seg.category_id}
+                className="tl-cal-mix-seg"
+                style={{
+                  flexGrow: Math.max(1, seg.duration_sec),
+                  background: seg.category_color,
+                }}
+              />
+            ))}
+          </div>
+          <div className="tl-pop-cat-legend tabular">
+            {breakdown.slice(0, 3).map((seg) => (
+              <span key={seg.category_id} className="tl-pop-cat-chip">
+                <span className="tl-cat-dot" style={{ background: seg.category_color }} />
+                {seg.category_name} {seg.share_pct}%
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {isActivity && topItems.length > 0 ? (
         <ul className="tl-pop-list">
@@ -65,7 +101,10 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
                 <span className="tl-pop-track" aria-hidden="true">
                   <span
                     className="tl-pop-fill"
-                    style={{ width: `${barWidth}%`, background: block.category_color }}
+                    style={{
+                      width: `${barWidth}%`,
+                      background: item.category_color || block.category_color,
+                    }}
                   />
                 </span>
               </li>

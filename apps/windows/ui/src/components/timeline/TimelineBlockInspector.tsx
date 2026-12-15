@@ -8,9 +8,13 @@ import {
   type WebVisitItemView,
 } from "../../types";
 import { EntityIcon } from "../EntityIcon";
+import {
+  buildAccentStripeBackground,
+  type DisplayTimelineBlock,
+} from "./timelineLayout";
 
 interface Props {
-  block: TimelineBlock;
+  block: TimelineBlock | DisplayTimelineBlock;
   onClearSelection: () => void;
   onInspectEntity?: (entityKey: string) => void;
 }
@@ -112,6 +116,14 @@ export function TimelineBlockInspector({
   onInspectEntity,
 }: Props) {
   const isActivity = block.kind === "activity";
+  const display = block as Partial<DisplayTimelineBlock>;
+  const isConsolidated = Boolean(display.isConsolidated);
+  const categoryBreakdown = display.categoryBreakdown ?? [];
+  const isMixedCategory = isActivity && categoryBreakdown.length > 1;
+  const swatchBg = isActivity
+    ? buildAccentStripeBackground(categoryBreakdown, block.category_color)
+    : "var(--text-muted)";
+
   const [filterEntityKey, setFilterEntityKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const appsColRef = useRef<HTMLElement>(null);
@@ -129,7 +141,7 @@ export function TimelineBlockInspector({
   }, [filterEntityKey]);
 
   const maxItemSec = useMemo(
-    () => Math.max(1, ...block.items.map((it) => it.duration_sec)),
+    () => Math.max(1, ...(block.items ?? []).map((it) => it.duration_sec)),
     [block.items],
   );
 
@@ -179,12 +191,17 @@ export function TimelineBlockInspector({
           <div className="tl-insp-title-row">
             <span
               className="tl-insp-cat-swatch"
-              style={{ background: isActivity ? block.category_color : "var(--text-muted)" }}
+              style={{ background: swatchBg }}
               aria-hidden="true"
             />
             <h2 className="tl-insp-heading">
               {isActivity ? block.category_name : block.title}
             </h2>
+            {isConsolidated && display.sourceBlocks && (
+              <span className="tl-cal-cluster-pill tabular">
+                {display.sourceBlocks.length}統合
+              </span>
+            )}
             {block.is_current && <span className="tl-live-pill">記録中</span>}
           </div>
           <button
@@ -214,6 +231,32 @@ export function TimelineBlockInspector({
             </span>
           )}
         </div>
+
+        {isMixedCategory && (
+          <div className="tl-insp-cat-breakdown">
+            <div className="tl-cal-mix-bar" aria-hidden="true">
+              {categoryBreakdown.slice(0, 6).map((seg) => (
+                <span
+                  key={seg.category_id}
+                  className="tl-cal-mix-seg"
+                  style={{
+                    flexGrow: Math.max(1, seg.duration_sec),
+                    background: seg.category_color,
+                  }}
+                />
+              ))}
+            </div>
+            <div className="tl-insp-cat-chips tabular">
+              {categoryBreakdown.slice(0, 5).map((seg) => (
+                <span key={seg.category_id} className="tl-insp-cat-chip">
+                  <span className="tl-cat-dot" style={{ background: seg.category_color }} />
+                  <span>{seg.category_name}</span>
+                  <span className="tl-muted-xs">{seg.share_pct}%</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
       </header>
 
       {!isActivity ? (
@@ -292,7 +335,9 @@ export function TimelineBlockInspector({
                               className="tl-app-bar-fill"
                               style={{
                                 width: `${barPct}%`,
-                                background: isFiltered ? "var(--stamp)" : block.category_color,
+                                background: isFiltered
+                                  ? "var(--stamp)"
+                                  : item.category_color || block.category_color,
                               }}
                             />
                           </div>

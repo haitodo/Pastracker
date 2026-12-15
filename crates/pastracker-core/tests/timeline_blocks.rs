@@ -194,3 +194,154 @@ fn week_timeline_sums_daily_activity_from_seeded_data() {
         week_tl.days.iter().map(|day| day.active_sec).sum::<u32>()
     );
 }
+
+#[test]
+fn timeline_absorbs_multi_span_detour_and_leading_flash_while_keeping_long_switches_distinct() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+    let (day_start, day_end) = logical_day_bounds(date, Tokyo, 4);
+    let s = |secs: i64| day_start + 5 * 3_600_000 + secs * 1000; // base 09:00:00
+
+    // 09:00:00-09:00:20 Explorer (20s leading flash, other)
+    // 09:00:20-09:15:00 VS Code (work)
+    // 09:15:00-09:15:20 Explorer (20s, other)
+    // 09:15:20-09:16:10 Slack (50s, social)
+    // 09:16:10-09:16:45 Notion (35s, research)   -> total multi-span detour = 105s <= 150s
+    // 09:16:45-09:30:00 VS Code (work)
+    // 09:30:00-09:50:00 YouTube (20m, entertainment) -> genuine long session, must stay separate!
+    store
+        .enqueue_and_cache_batch(
+            WIN_SRC,
+            "windows",
+            None,
+            &[
+                IngestRecord::AppSession {
+                    record_id: "f0".into(),
+                    app_key: "windows:exe:explorer.exe".into(),
+                    app_name: Some("エクスプローラー".into()),
+                    browser_family: None,
+                    window_title: Some("Pastracker".into()),
+                    start_at: s(0),
+                    end_at: s(20),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "w1".into(),
+                    app_key: "windows:exe:code.exe".into(),
+                    app_name: Some("Visual Studio Code".into()),
+                    browser_family: None,
+                    window_title: Some("App.tsx".into()),
+                    start_at: s(20),
+                    end_at: s(900),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "d1".into(),
+                    app_key: "windows:exe:explorer.exe".into(),
+                    app_name: Some("エクスプローラー".into()),
+                    browser_family: None,
+                    window_title: Some("Downloads".into()),
+                    start_at: s(900),
+                    end_at: s(920),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "d2".into(),
+                    app_key: "windows:exe:slack.exe".into(),
+                    app_name: Some("Slack".into()),
+                    browser_family: None,
+                    window_title: Some("#general".into()),
+                    start_at: s(920),
+                    end_at: s(970),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "d3".into(),
+                    app_key: "windows:exe:notion.exe".into(),
+                    app_name: Some("Notion".into()),
+                    browser_family: None,
+                    window_title: Some("Design Spec".into()),
+                    start_at: s(970),
+                    end_at: s(1005),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "w2".into(),
+                    app_key: "windows:exe:code.exe".into(),
+                    app_name: Some("Visual Studio Code".into()),
+                    browser_family: None,
+                    window_title: Some("timelineLayout.ts".into()),
+                    start_at: s(1005),
+                    end_at: s(1800),
+                    quality: 0,
+                    is_continued: 0,
+                },
+                IngestRecord::AppSession {
+                    record_id: "e1".into(),
+                    app_key: "windows:exe:msedge.exe".into(),
+                    app_name: Some("Microsoft Edge".into()),
+                    browser_family: Some("edge".into()),
+                    window_title: None,
+                    start_at: s(1800),
+                    end_at: s(3000),
+                    quality: 0,
+                    is_continued: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+    store
+        .enqueue_and_cache(
+            EDGE_SRC,
+            "windows",
+            Some("edge"),
+            &IngestRecord::WebSession {
+                record_id: "yt1".into(),
+                browser_family: Some("edge".into()),
+                url: "https://www.youtube.com/watch?v=longvideo".into(),
+                domain: "youtube.com".into(),
+                title: Some("Tech Talk".into()),
+                start_at: s(1800),
+                end_at: s(3000),
+                quality: 0,
+                is_continued: 0,
+            },
+        )
+        .unwrap();
+
+    let day_vm = compute_timeline_day_view(
+        &store,
+        date,
+        Tokyo,
+        4,
+        DeviceScope::All,
+        DeviceScope::Windows,
+        day_end,
+        None,
+    )
+    .unwrap();
+
+    let act_blocks: Vec<_> = day_vm
+        .blocks
+        .iter()
+        .filter(|b| b.kind == TimelineBlockKind::Activity)
+        .collect();
+
+    assert_eq!(act_blocks.len(), 2, "expected 1 merged work block + 1 distinct entertainment block");
+    assert_eq!(act_blocks[0].category_id, "work");
+    assert_eq!(act_blocks[0].duration_sec, 1800);
+    assert!(act_blocks[0].items.iter().any(|i| i.display_name == "Visual Studio Code"));
+    assert!(act_blocks[0].items.iter().any(|i| i.display_name == "Slack"));
+    assert!(act_blocks[0].items.iter().any(|i| i.display_name == "Notion"));
+    assert!(act_blocks[0].items.iter().any(|i| i.display_name == "エクスプローラー"));
+    assert_eq!(act_blocks[0].steps.first().unwrap().display_name, "エクスプローラー");
+
+    assert_eq!(act_blocks[1].category_id, "entertainment");
+    assert_eq!(act_blocks[1].duration_sec, 1200);
+}

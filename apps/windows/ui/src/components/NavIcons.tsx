@@ -223,6 +223,24 @@ export function SlidersIcon({ className }: IconProps) {
   );
 }
 
+export function ZoomInIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="7.2" cy="7.2" r="4.6" />
+      <path d="M7.2 5.2v4M5.2 7.2h4M10.7 10.7l3 3" />
+    </svg>
+  );
+}
+
+export function ZoomOutIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="7.2" cy="7.2" r="4.6" />
+      <path d="M5.2 7.2h4M10.7 10.7l3 3" />
+    </svg>
+  );
+}
+
 export function WindowMinimizeIcon({ className }: IconProps) {
   return (
     <svg className={className} viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="square" aria-hidden="true">

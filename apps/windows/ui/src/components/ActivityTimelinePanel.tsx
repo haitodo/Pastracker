@@ -17,9 +17,27 @@ import {
   type TimelineDayViewModel,
   type WeekTimelineViewModel,
 } from "../types";
-import { ChevronLeftIcon, ChevronRightIcon, SlidersIcon } from "./NavIcons";
-import { TimelineCanvasDay } from "./timeline/TimelineCanvasDay";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  SlidersIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "./NavIcons";
+import {
+  TimelineCanvasDay,
+  type TimelineZoomCommand,
+} from "./timeline/TimelineCanvasDay";
 import { TimelineCanvasWeek } from "./timeline/TimelineCanvasWeek";
+import {
+  DAY_DEFAULT_PX_PER_HOUR,
+  DAY_MAX_PX_PER_HOUR,
+  DAY_MIN_PX_PER_HOUR,
+  WEEK_DEFAULT_PX_PER_HOUR,
+  WEEK_MAX_PX_PER_HOUR,
+  WEEK_MIN_PX_PER_HOUR,
+  type DisplayTimelineBlock,
+} from "./timeline/timelineLayout";
 import "../views/timeline.css";
 
 export interface TimelineHeaderSummary {
@@ -37,6 +55,7 @@ interface Props {
   initialDayVm?: TimelineDayViewModel | null;
   refreshTrigger?: number;
   selectedBlockKey?: string | null;
+  selectedSourceKeys?: string[];
   onSelectBlock?: (block: TimelineBlock | null) => void;
   onActiveBlockSync?: (block: TimelineBlock | null) => void;
   onHeaderSummaryChange?: (summary: TimelineHeaderSummary) => void;
@@ -48,6 +67,11 @@ interface Props {
 
 type TimelineMode = "day" | "week";
 
+interface ZoomState {
+  mode: "fit" | "custom";
+  pxPerHour: number;
+}
+
 export function ActivityTimelinePanel({
   dayCutoffHour,
   scope,
@@ -55,6 +79,7 @@ export function ActivityTimelinePanel({
   initialDayVm,
   refreshTrigger = 0,
   selectedBlockKey: controlledSelectedBlockKey,
+  selectedSourceKeys,
   onSelectBlock,
   onActiveBlockSync,
   onHeaderSummaryChange,
@@ -69,6 +94,19 @@ export function ActivityTimelinePanel({
   const [scrollToNowTick, setScrollToNowTick] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
 
+  const [dayZoom, setDayZoom] = useState<ZoomState>({
+    mode: "custom",
+    pxPerHour: DAY_DEFAULT_PX_PER_HOUR,
+  });
+  const [weekZoom, setWeekZoom] = useState<ZoomState>({
+    mode: "custom",
+    pxPerHour: WEEK_DEFAULT_PX_PER_HOUR,
+  });
+  const [effectiveDayPx, setEffectiveDayPx] = useState<number>(DAY_DEFAULT_PX_PER_HOUR);
+  const [effectiveWeekPx, setEffectiveWeekPx] = useState<number>(WEEK_DEFAULT_PX_PER_HOUR);
+  const [zoomCommand, setZoomCommand] = useState<TimelineZoomCommand | null>(null);
+  const zoomCmdSeqRef = useRef(1);
+
   const [dayVm, setDayVm] = useState<TimelineDayViewModel | null>(() => initialDayVm ?? null);
   const [weekVm, setWeekVm] = useState<WeekTimelineViewModel | null>(null);
   const [failed, setFailed] = useState(false);
@@ -76,9 +114,11 @@ export function ActivityTimelinePanel({
   const [mutedCategories, setMutedCategories] = useState<Set<string>>(() => new Set());
   const [showIdle, setShowIdle] = useState(true);
   const [internalBlockKey, setInternalBlockKey] = useState<string | null>(null);
+  const [internalSourceKeys, setInternalSourceKeys] = useState<string[] | undefined>(undefined);
 
   const isControlled = controlledSelectedBlockKey !== undefined;
   const selectedBlockKey = isControlled ? controlledSelectedBlockKey : internalBlockKey;
+  const effectiveSourceKeys = isControlled ? selectedSourceKeys : internalSourceKeys;
 
   const usedBootRef = useRef(false);
   const onTodaySnapshotRef = useRef(onTodaySnapshot);
@@ -96,6 +136,14 @@ export function ActivityTimelinePanel({
   const reload = useCallback(() => {
     setRefreshTick((t) => t + 1);
   }, []);
+
+  const issueZoomCommand = useCallback(
+    (cmd: Omit<TimelineZoomCommand, "id">) => {
+      const id = ++zoomCmdSeqRef.current;
+      setZoomCommand({ id, ...cmd });
+    },
+    [],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -159,41 +207,75 @@ export function ActivityTimelinePanel({
     };
   }, [dayCutoffHour, initialDayVm, isPaused, mode, refreshTick, refreshTrigger, scope, selectedDate]);
 
+  // Keyboard zoom shortcuts (Ctrl+= / Ctrl+- / Ctrl+0) when viewing the timeline
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+        return;
+      }
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        issueZoomCommand({ kind: "in" });
+      } else if (e.key === "-") {
+        e.preventDefault();
+        issueZoomCommand({ kind: "out" });
+      } else if (e.key === "0") {
+        e.preventDefault();
+        if (mode === "day") {
+          setDayZoom((prev) =>
+            prev.mode === "fit"
+              ? { mode: "custom", pxPerHour: DAY_DEFAULT_PX_PER_HOUR }
+              : { ...prev, mode: "fit" },
+          );
+        } else {
+          setWeekZoom((prev) =>
+            prev.mode === "fit"
+              ? { mode: "custom", pxPerHour: WEEK_DEFAULT_PX_PER_HOUR }
+              : { ...prev, mode: "fit" },
+          );
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [issueZoomCommand, mode]);
+
   const categories = useMemo(
     () => (mode === "week" ? weekVm?.categories : dayVm?.categories) ?? [],
     [mode, weekVm, dayVm],
   );
 
-  const selectedBlock: TimelineBlock | null = useMemo(() => {
-    if (!selectedBlockKey) return null;
-    if (mode === "day" && dayVm) {
-      return dayVm.blocks.find((b) => b.block_key === selectedBlockKey) ?? null;
-    }
-    if (mode === "week" && weekVm) {
-      for (const col of weekVm.days) {
-        const hit = col.blocks.find((b) => b.block_key === selectedBlockKey);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  }, [selectedBlockKey, mode, dayVm, weekVm]);
-
-  useEffect(() => {
-    onActiveBlockSyncRef.current?.(selectedBlock);
-  }, [selectedBlock]);
-
   const clearSelection = useCallback(() => {
-    if (!isControlled) setInternalBlockKey(null);
+    if (!isControlled) {
+      setInternalBlockKey(null);
+      setInternalSourceKeys(undefined);
+    }
     onSelectBlock?.(null);
   }, [isControlled, onSelectBlock]);
 
   const toggleBlock = useCallback(
-    (block: TimelineBlock) => {
+    (block: DisplayTimelineBlock) => {
       const next = selectedBlockKey === block.block_key ? null : block;
-      if (!isControlled) setInternalBlockKey(next?.block_key ?? null);
+      if (!isControlled) {
+        setInternalBlockKey(next?.block_key ?? null);
+        setInternalSourceKeys(next ? next.sourceBlocks.map((s) => s.block_key) : undefined);
+      }
       onSelectBlock?.(next);
     },
     [isControlled, onSelectBlock, selectedBlockKey],
+  );
+
+  const handleResolvedSelection = useCallback(
+    (block: DisplayTimelineBlock | null) => {
+      if (!isControlled) {
+        setInternalBlockKey(block?.block_key ?? null);
+        setInternalSourceKeys(block ? block.sourceBlocks.map((s) => s.block_key) : undefined);
+      }
+      onActiveBlockSyncRef.current?.(block);
+    },
+    [isControlled],
   );
 
   const categoryDurations = useMemo(() => {
@@ -249,9 +331,33 @@ export function ActivityTimelinePanel({
 
   const hasActiveFilter = mutedCategories.size > 0 || !showIdle;
 
+  const activeZoom = mode === "day" ? dayZoom : weekZoom;
+  const activeEffectivePx = mode === "day" ? effectiveDayPx : effectiveWeekPx;
+  const activeDefaultPx = mode === "day" ? DAY_DEFAULT_PX_PER_HOUR : WEEK_DEFAULT_PX_PER_HOUR;
+  const activeMinPx = mode === "day" ? DAY_MIN_PX_PER_HOUR : WEEK_MIN_PX_PER_HOUR;
+  const activeMaxPx = mode === "day" ? DAY_MAX_PX_PER_HOUR : WEEK_MAX_PX_PER_HOUR;
+  const zoomPct = Math.round((activeEffectivePx / activeDefaultPx) * 100);
+  const isFitMode = activeZoom.mode === "fit";
+
+  const toggleFitMode = () => {
+    if (mode === "day") {
+      setDayZoom((prev) =>
+        prev.mode === "fit"
+          ? { mode: "custom", pxPerHour: DAY_DEFAULT_PX_PER_HOUR }
+          : { ...prev, mode: "fit" },
+      );
+    } else {
+      setWeekZoom((prev) =>
+        prev.mode === "fit"
+          ? { mode: "custom", pxPerHour: WEEK_DEFAULT_PX_PER_HOUR }
+          : { ...prev, mode: "fit" },
+      );
+    }
+  };
+
   return (
     <section className="tab-view activity-timeline-panel" aria-label="タイムライン">
-      {/* Row 1: Unified Primary Toolbar (Date Navigation + Range & Scale Controls) */}
+      {/* Row 1: Unified Primary Toolbar (Date Navigation + Interactive Zoom + Range & Scale) */}
       <div className="tab-toolbar">
         <div className="tab-toolbar-left">
           <div className="activity-timeline-controls" role="group" aria-label="表示日を変更">
@@ -312,6 +418,48 @@ export function ActivityTimelinePanel({
               現在時刻
             </button>
           )}
+
+          {/* Interactive Vertical Zoom & Overview Fit Controls */}
+          <div className="segmented tl-zoom-group" role="group" aria-label="表示倍率">
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={isFitMode}
+              onClick={toggleFitMode}
+              title="表示時間帯を画面内に収めて全体を見る (Ctrl+0)"
+            >
+              全体
+            </button>
+            <button
+              type="button"
+              className="seg-btn tl-zoom-icon-btn"
+              aria-label="縮小"
+              disabled={!isFitMode && activeEffectivePx <= activeMinPx + 0.5}
+              onClick={() => issueZoomCommand({ kind: "out" })}
+              title="時間軸を縮小して広く見る (Ctrl+- / Ctrl+ホイール)"
+            >
+              <ZoomOutIcon />
+            </button>
+            <button
+              type="button"
+              className="seg-btn tl-zoom-pct tabular"
+              aria-pressed={!isFitMode && zoomPct === 100}
+              onClick={() => issueZoomCommand({ kind: "reset" })}
+              title="標準倍率 (100%) に戻す · Ctrl+ホイールで滑らかに拡縮"
+            >
+              {zoomPct}%
+            </button>
+            <button
+              type="button"
+              className="seg-btn tl-zoom-icon-btn"
+              aria-label="拡大"
+              disabled={!isFitMode && activeEffectivePx >= activeMaxPx - 0.5}
+              onClick={() => issueZoomCommand({ kind: "in" })}
+              title="時間軸を拡大して個別ブロック・切替を展開 (Ctrl++ / Ctrl+ホイール)"
+            >
+              <ZoomInIcon />
+            </button>
+          </div>
 
           <div className="segmented" role="group" aria-label="表示時間帯">
             <button
@@ -436,10 +584,17 @@ export function ActivityTimelinePanel({
             mutedCategories={mutedCategories}
             showIdle={showIdle}
             trimToActive={trimToActive}
+            zoomMode={dayZoom.mode}
+            customPxPerHour={dayZoom.pxPerHour}
+            zoomCommand={zoomCommand}
             scrollToNowTick={scrollToNowTick}
             selectedBlockKey={selectedBlockKey}
+            selectedSourceKeys={effectiveSourceKeys}
             onSelectBlock={toggleBlock}
+            onResolvedSelectionChange={handleResolvedSelection}
             onClearSelection={clearSelection}
+            onZoomChange={setDayZoom}
+            onEffectiveScaleChange={setEffectiveDayPx}
             onResumeCollection={onResumeCollection}
           />
         ) : mode === "week" && weekVm ? (
@@ -448,9 +603,16 @@ export function ActivityTimelinePanel({
             mutedCategories={mutedCategories}
             showIdle={showIdle}
             trimToActive={trimToActive}
+            zoomMode={weekZoom.mode}
+            customPxPerHour={weekZoom.pxPerHour}
+            zoomCommand={zoomCommand}
             selectedBlockKey={selectedBlockKey}
+            selectedSourceKeys={effectiveSourceKeys}
             onSelectBlock={toggleBlock}
+            onResolvedSelectionChange={handleResolvedSelection}
             onClearSelection={clearSelection}
+            onZoomChange={setWeekZoom}
+            onEffectiveScaleChange={setEffectiveWeekPx}
             onJumpToDay={(date) => {
               chooseDate(date);
               setMode("day");
