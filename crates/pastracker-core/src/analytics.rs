@@ -10,7 +10,10 @@ use crate::presets::{
     app_preset, browser_family_preset, detect_browser_family, deterministic_brand_color,
     domain_preset, synthetic_browser_key,
 };
-use crate::web_history::{canonical_url, same_listing};
+use crate::web_history::{
+    canonical_url, compatible_listing_titles, has_unread_count_prefix, same_listing, url_host,
+    PAGINATION_GAP_MS, SAME_URL_GAP_MS,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct EffectiveSpan {
@@ -769,7 +772,22 @@ pub fn compute_activity_timeline(
         (total_duration_ms(&union_intervals([windows, android].concat())) / 1000) as u32;
 
     let domains = store.load_domains_meta_map()?;
-    for visit in store.query_web_visits(start_at, observed_end, None, None, None, usize::MAX)? {
+    let visit_groups = history_visits(
+        store,
+        start_at,
+        observed_end,
+        None,
+        None,
+        None,
+        tz,
+        day_cutoff_hour,
+        usize::MAX,
+        vec![],
+    )?;
+    for group in visit_groups {
+        let Some(visit) = group.into_iter().next() else {
+            continue;
+        };
         let device = devices
             .get(&visit.source_id)
             .map(String::as_str)
@@ -1219,6 +1237,48 @@ pub fn compute_entity_detail_for_period(
     let mut page_usages = Vec::new();
     let mut window_titles = Vec::new();
 
+    struct PageUsageAcc {
+        duration_ms: i64,
+        url: Option<String>,
+        best_real_title: Option<(bool, i64, String)>,
+        fallback_title: String,
+    }
+
+    fn accumulate_page_usage(
+        pages: &mut HashMap<String, PageUsageAcc>,
+        raw_title: Option<&str>,
+        clean_url: Option<String>,
+        domain: &str,
+        browser_name: &str,
+        dur_ms: i64,
+    ) {
+        let cleaned_real = raw_title
+            .map(|t| strip_app_suffix(t, browser_name))
+            .filter(|s| !s.is_empty());
+        let fallback_title =
+            format_page_title(None, clean_url.as_deref(), domain, browser_name);
+        let key = clean_url
+            .clone()
+            .unwrap_or_else(|| format!("title:{}", cleaned_real.as_deref().unwrap_or(&fallback_title)));
+        let entry = pages.entry(key).or_insert_with(|| PageUsageAcc {
+            duration_ms: 0,
+            url: clean_url,
+            best_real_title: None,
+            fallback_title,
+        });
+        entry.duration_ms += dur_ms;
+        if let Some(t) = cleaned_real {
+            let clean_no_badge = !has_unread_count_prefix(&t);
+            let replace = entry
+                .best_real_title
+                .as_ref()
+                .is_none_or(|(prev_clean, prev_ms, _)| (clean_no_badge, dur_ms) > (*prev_clean, *prev_ms));
+            if replace {
+                entry.best_real_title = Some((clean_no_badge, dur_ms, t));
+            }
+        }
+    }
+
     if is_windows_browser {
         struct SiteGroupAcc {
             display_name: String,
@@ -1227,7 +1287,7 @@ pub fn compute_entity_detail_for_period(
             category_name: String,
             category_color: String,
             duration_ms: i64,
-            pages: HashMap<(String, Option<String>), i64>,
+            pages: HashMap<String, PageUsageAcc>,
         }
 
         let mut by_domain: HashMap<String, SiteGroupAcc> = HashMap::new();
@@ -1251,7 +1311,11 @@ pub fn compute_entity_detail_for_period(
                     }
                 }
                 breakdown_total_ms += dur_ms;
-                let dom = sp.entity_key.to_ascii_lowercase();
+                let dom = san
+                    .as_ref()
+                    .and_then(|r| r.domain.as_deref())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| sp.entity_key.to_ascii_lowercase());
                 let grp = by_domain.entry(dom.clone()).or_insert_with(|| SiteGroupAcc {
                     display_name: sp.display_name.clone(),
                     brand_color: sp.brand_color.clone(),
@@ -1271,9 +1335,14 @@ pub fn compute_entity_detail_for_period(
                     .as_ref()
                     .and_then(|r| r.title.as_deref())
                     .or(sp.detail_title.as_deref());
-                let page_title =
-                    format_page_title(raw_title, clean_url.as_deref(), &dom, &display_name);
-                *grp.pages.entry((page_title, clean_url)).or_insert(0) += dur_ms;
+                accumulate_page_usage(
+                    &mut grp.pages,
+                    raw_title,
+                    clean_url,
+                    &dom,
+                    &display_name,
+                    dur_ms,
+                );
             } else {
                 // Residual browser app time (new tab, settings, InPrivate, unsupported pages)
                 breakdown_total_ms += dur_ms;
@@ -1286,11 +1355,14 @@ pub fn compute_entity_detail_for_period(
             let grp_sec = ((acc.duration_ms + 500) / 1000).max(1) as u32;
             let mut pages: Vec<SitePageUsage> = acc
                 .pages
-                .into_iter()
-                .map(|((title, url), ms)| SitePageUsage {
-                    title,
-                    url,
-                    duration_sec: ((ms + 500) / 1000).max(1) as u32,
+                .into_values()
+                .map(|p| SitePageUsage {
+                    title: p
+                        .best_real_title
+                        .map(|(_, _, t)| t)
+                        .unwrap_or(p.fallback_title),
+                    url: p.url,
+                    duration_sec: ((p.duration_ms + 500) / 1000).max(1) as u32,
                 })
                 .collect();
             pages.sort_by(|a, b| {
@@ -1335,7 +1407,7 @@ pub fn compute_entity_detail_for_period(
             });
         }
     } else if entity_type == "website" {
-        let mut by_page: HashMap<(String, Option<String>), i64> = HashMap::new();
+        let mut by_page: HashMap<String, PageUsageAcc> = HashMap::new();
         for sp in &matching {
             let s = sp.start_at.max(bd_from);
             let e = sp.end_at.min(bd_to);
@@ -1361,16 +1433,24 @@ pub fn compute_entity_detail_for_period(
                 .as_ref()
                 .and_then(|r| r.title.as_deref())
                 .or(sp.detail_title.as_deref());
-            let title =
-                format_page_title(raw_title, clean_url.as_deref(), &canonical_key, &display_name);
-            *by_page.entry((title, clean_url)).or_insert(0) += dur_ms;
+            accumulate_page_usage(
+                &mut by_page,
+                raw_title,
+                clean_url,
+                &canonical_key,
+                &display_name,
+                dur_ms,
+            );
         }
         page_usages = by_page
-            .into_iter()
-            .map(|((title, url), ms)| SitePageUsage {
-                title,
-                url,
-                duration_sec: ((ms + 500) / 1000).max(1) as u32,
+            .into_values()
+            .map(|p| SitePageUsage {
+                title: p
+                    .best_real_title
+                    .map(|(_, _, t)| t)
+                    .unwrap_or(p.fallback_title),
+                url: p.url,
+                duration_sec: ((p.duration_ms + 500) / 1000).max(1) as u32,
             })
             .collect();
         page_usages.sort_by(|a, b| {
@@ -1504,14 +1584,14 @@ pub fn compute_entity_detail_for_period(
 fn adjacent_visits(
     newer: &WebVisitRecord,
     older: &WebVisitRecord,
+    max_gap_ms: i64,
     tz: Tz,
     cutoff: u8,
     pauses: &[(i64, i64)],
     prefiltered: bool,
 ) -> bool {
-    const VISIT_GAP_MS: i64 = 60_000;
     let gap = newer.visited_at.saturating_sub(older.visited_at);
-    if gap > VISIT_GAP_MS
+    if gap > max_gap_ms
         || newer.origin_kind != older.origin_kind
         || newer.source_id != older.source_id
         || newer.origin_visit_id.as_deref() == Some("android_share")
@@ -1536,7 +1616,8 @@ fn adjacent_visits(
 }
 
 /// Merge sorted cloud hits with the indexed SQLite cursor. Fold legacy reloads
-/// before applying the display limit, leaving the event log and exports intact.
+/// and paginated runs per `(source_id, origin_kind)` stream before applying the
+/// display limit, leaving the event log and exports intact.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn history_visits(
     store: &LocalStore,
@@ -1561,76 +1642,164 @@ pub(crate) fn history_visits(
             .into_iter()
             .flatten()
             .any(|s| !s.trim().is_empty());
-    let mut adjacent = false;
-    let mut last_remote = false;
-    let mut add = |mut visit: WebVisitRecord, remote: bool, adjacent: bool| {
-        let prefiltered = filtered && (remote || last_remote);
-        last_remote = remote;
-        if let Some(group) = out.last_mut().filter(|_| adjacent) {
+
+    struct StreamCursor {
+        group_idx: usize,
+        last_remote: bool,
+    }
+    let mut streams: HashMap<(String, u8), StreamCursor> = HashMap::new();
+    let max_fold_gap = SAME_URL_GAP_MS.max(PAGINATION_GAP_MS);
+
+    let prune_streams = |streams: &mut HashMap<(String, u8), StreamCursor>,
+                         out: &[Vec<WebVisitRecord>],
+                         current_ts: i64| {
+        streams.retain(|_, cursor| {
+            out[cursor.group_idx]
+                .last()
+                .is_some_and(|v| v.visited_at.saturating_sub(current_ts) <= max_fold_gap)
+        });
+    };
+
+    let add = |out: &mut Vec<Vec<WebVisitRecord>>,
+               streams: &mut HashMap<(String, u8), StreamCursor>,
+               mut visit: WebVisitRecord,
+               remote: bool|
+     -> bool {
+        let stream_key = (visit.source_id.clone(), visit.origin_kind);
+        let visit_ts = visit.visited_at;
+        if let Some(cursor) = streams.get(&stream_key) {
+            let group_idx = cursor.group_idx;
+            let prefiltered = filtered && (remote || cursor.last_remote);
+            let group = &mut out[group_idx];
             let last = group.last_mut().unwrap();
-            if adjacent_visits(last, &visit, tz, day_cutoff_hour, &pauses, prefiltered) {
-                if last.url == visit.url {
-                    visit.title = visit.title.or_else(|| last.title.take());
-                    *last = visit;
-                    return true;
-                }
-                if last.title == visit.title && visit.title.as_deref().is_some_and(|t| !t.trim().is_empty())
-                    && same_listing(&last.url, &visit.url) {
-                    group.push(visit);
-                    return true;
-                }
+            if last.url == visit.url
+                && adjacent_visits(
+                    last,
+                    &visit,
+                    SAME_URL_GAP_MS,
+                    tz,
+                    day_cutoff_hour,
+                    &pauses,
+                    prefiltered,
+                )
+            {
+                visit.title = visit.title.or_else(|| last.title.take());
+                *last = visit;
+                streams.get_mut(&stream_key).unwrap().last_remote = remote;
+                return true;
+            }
+            if compatible_listing_titles(last.title.as_deref(), visit.title.as_deref())
+                && same_listing(&last.url, &visit.url)
+                && adjacent_visits(
+                    last,
+                    &visit,
+                    PAGINATION_GAP_MS,
+                    tz,
+                    day_cutoff_hour,
+                    &pauses,
+                    prefiltered,
+                )
+            {
+                group.push(visit);
+                streams.get_mut(&stream_key).unwrap().last_remote = remote;
+                return true;
             }
         }
-        if out.len() == limit {
-            return false;
+        if out.len() < limit {
+            let idx = out.len();
+            out.push(vec![visit]);
+            streams.insert(
+                stream_key,
+                StreamCursor {
+                    group_idx: idx,
+                    last_remote: remote,
+                },
+            );
+            return true;
         }
-        out.push(vec![visit]);
-        true
+        // Display limit reached: this stream's last group cannot fold any further.
+        // Continue scanning only while another displayed stream is still within fold range.
+        streams.remove(&stream_key);
+        prune_streams(streams, out, visit_ts);
+        !streams.is_empty()
     };
 
     // Resolve exact copies before testing adjacency. Otherwise a copy sorted
     // before the original can break a reload chain on either side of a limit.
-    let sources: HashMap<_, _> = store.list_local_browser_sources()?.into_iter()
-        .map(|s| (s.source_id, (s.first_linked_at, s.browser_family))).collect();
+    let sources: HashMap<_, _> = store
+        .list_local_browser_sources()?
+        .into_iter()
+        .map(|s| (s.source_id, (s.first_linked_at, s.browser_family)))
+        .collect();
     let mut pending: Option<(WebVisitRecord, bool)> = None;
-    let mut previous_source = None;
-    let mut accept = |candidate: Option<WebVisitRecord>, remote: bool| {
-        let mut next = candidate.filter(|v| origin_kind.is_none_or(|k| v.origin_kind == k));
-        if let Some(v) = &mut next {
-            if let std::borrow::Cow::Owned(clean) = canonical_url(&v.url) {
-                v.url = clean;
+    let mut accept = |candidate: Option<(WebVisitRecord, bool)>, remote: bool| -> bool {
+        let Some((raw_visit, matches)) = candidate else {
+            if let Some((held, was_remote)) = pending.take() {
+                add(&mut out, &mut streams, held, was_remote);
             }
+            return true;
+        };
+
+        if !matches {
+            // A non-matching local visit only breaks adjacency for its own (source, origin) stream.
+            let break_key = (raw_visit.source_id.clone(), raw_visit.origin_kind);
+            if pending
+                .as_ref()
+                .is_some_and(|(h, _)| h.source_id == break_key.0 && h.origin_kind == break_key.1)
+            {
+                let (held, was_remote) = pending.take().unwrap();
+                add(&mut out, &mut streams, held, was_remote);
+            }
+            streams.remove(&break_key);
+            if out.len() >= limit && pending.is_none() {
+                prune_streams(&mut streams, &out, raw_visit.visited_at);
+                return !streams.is_empty();
+            }
+            return true;
         }
-        if let Some((mut held, was_remote)) = pending.take() {
-            if let Some(v) = &mut next {
-                let left = sources.get(&held.source_id);
-                let right = sources.get(&v.source_id);
-                if held.visited_at == v.visited_at && held.origin_kind == v.origin_kind
-                    && held.url == v.url && held.origin_visit_id == v.origin_visit_id
-                    && held.origin_visit_id.as_ref().is_some_and(|id| !id.is_empty() && id != "android_share")
-                    && left.zip(right).is_none_or(|(a, b)| a.1 == b.1) {
-                    let prefer_next = previous_source.as_ref() == Some(&v.source_id)
-                        || (previous_source.as_ref() != Some(&held.source_id)
-                            && right.map(|r| r.0).unwrap_or(i64::MAX) < left.map(|l| l.0).unwrap_or(i64::MAX));
-                    if prefer_next {
-                        std::mem::swap(&mut held, v);
-                    }
-                    held.title = held.title.or_else(|| v.title.take());
-                    pending = Some((held, was_remote && remote));
-                    return true;
-                }
+
+        if origin_kind.is_some_and(|k| raw_visit.origin_kind != k) {
+            return true;
+        }
+        let mut v = raw_visit;
+        if let std::borrow::Cow::Owned(clean) = canonical_url(&v.url) {
+            if let Some(host) = url_host(&clean) {
+                v.domain = host.to_string();
             }
-            previous_source = Some(held.source_id.clone());
-            if !add(held, was_remote, adjacent) {
+            v.url = clean;
+        }
+
+        if let Some((mut held, was_remote)) = pending.take() {
+            let left = sources.get(&held.source_id);
+            let right = sources.get(&v.source_id);
+            if held.visited_at == v.visited_at
+                && held.origin_kind == v.origin_kind
+                && held.url == v.url
+                && held.origin_visit_id == v.origin_visit_id
+                && held
+                    .origin_visit_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && id != "android_share")
+                && left.zip(right).is_none_or(|(a, b)| a.1 == b.1)
+            {
+                let held_active = streams.contains_key(&(held.source_id.clone(), held.origin_kind));
+                let next_active = streams.contains_key(&(v.source_id.clone(), v.origin_kind));
+                let prefer_next = (next_active && !held_active)
+                    || (!held_active
+                        && right.map(|r| r.0).unwrap_or(i64::MAX)
+                            < left.map(|l| l.0).unwrap_or(i64::MAX));
+                if prefer_next {
+                    std::mem::swap(&mut held, &mut v);
+                }
+                held.title = held.title.or_else(|| v.title.take());
+                pending = Some((held, was_remote && remote));
+                return true;
+            }
+            if !add(&mut out, &mut streams, held, was_remote) {
                 return false;
             }
-            adjacent = true;
         }
-        if next.is_none() {
-            adjacent = false;
-            previous_source = None;
-        }
-        pending = next.map(|v| (v, remote));
+        pending = Some((v, remote));
         true
     };
 
@@ -1646,7 +1815,7 @@ pub(crate) fn history_visits(
     let exhausted =
         store.scan_web_visits(from_ms, to_ms, query, domain, None, |local, matches| {
             while cloud.last().is_some_and(|v| order(v, &local).is_gt()) {
-                if !accept(cloud.pop(), true) {
+                if !accept(cloud.pop().map(|v| (v, true)), true) {
                     return false;
                 }
             }
@@ -1654,14 +1823,14 @@ pub(crate) fn history_visits(
             if cloud.last().is_some_and(|v| v.record_id == local.record_id) {
                 let remote = cloud.pop();
                 if !matches {
-                    return accept(remote, true);
+                    return accept(remote.map(|v| (v, true)), true);
                 }
             }
-            accept(matches.then_some(local), false)
+            accept(Some((local, matches)), false)
         })?;
     if exhausted {
         for remote in cloud.into_iter().rev() {
-            if !accept(Some(remote), true) {
+            if !accept(Some((remote, true)), true) {
                 return Ok(out);
             }
         }

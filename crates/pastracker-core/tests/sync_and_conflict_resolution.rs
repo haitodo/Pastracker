@@ -376,7 +376,7 @@ fn unified_history_search_coalesces_app_titles_matches_percent_encoded_x_queries
         )
         .unwrap();
 
-    // Two visits to the same X search URL with percent-encoded Japanese query & generic SPA title
+    // Two visits to the same X search URL (>15m apart) with percent-encoded Japanese query & generic SPA title
     let x_url = "https://x.com/search?q=%E7%A2%BA%E5%AE%9A%E7%94%B3%E5%91%8A+Rust&src=typed_query";
     store
         .enqueue_and_cache(
@@ -388,7 +388,7 @@ fn unified_history_search_coalesces_app_titles_matches_percent_encoded_x_queries
                 url: x_url.to_string(),
                 domain: "x.com".to_string(),
                 title: Some("Explore / X".to_string()),
-                visited_at: now_ms - 20 * 60_000,
+                visited_at: now_ms - 25 * 60_000,
                 origin_kind: 0,
                 origin_visit_id: None,
             },

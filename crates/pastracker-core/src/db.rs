@@ -1488,7 +1488,7 @@ impl LocalStore {
                AND EXISTS (
                    SELECT 1 FROM cached_web_visits old
                    JOIN local_browser_sources prior ON prior.source_id=old.source_id
-                   WHERE old.visited_at=v.visited_at AND old.domain=v.domain
+                   WHERE old.visited_at=v.visited_at
                      AND old.origin_kind=v.origin_kind AND old.origin_visit_id=v.origin_visit_id
                      AND prior.browser_family=b.browser_family AND prior.first_linked_at<b.first_linked_at
                      AND (old.title IS v.title OR v.title IS NULL)
@@ -1527,7 +1527,7 @@ impl LocalStore {
         for rec in records {
             if let IngestRecord::WebVisit {
                 visited_at,
-                domain,
+                domain: _,
                 url,
                 origin_kind,
                 origin_visit_id,
@@ -1537,22 +1537,23 @@ impl LocalStore {
             {
                 // A reinstall changes source_id and record_id, but reimports the same
                 // browser visits. Seek idx_cached_visits_time, never scan the backfill.
+                // Match on canonical URL rather than raw domain so host aliases
+                // (e.g. amazon.co.jp -> www.amazon.co.jp, youtu.be -> www.youtube.com) still dedup.
                 let mut lookup = tx.prepare_cached(
                     "SELECT EXISTS (
                        SELECT 1 FROM cached_web_visits v
-                       WHERE v.visited_at = ?1 AND v.domain = ?2 AND v.origin_kind = ?4
-                         AND (v.url = ?3 OR history_url(v.url) = ?3)
-                         AND ((v.source_id = ?5 AND v.record_id = ?6 AND (v.title IS NOT NULL OR ?7 IS NULL))
-                           OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id = ?5 AND v.record_id <> ?6)
-                           OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id <> ?5
+                       WHERE v.visited_at = ?1 AND v.origin_kind = ?3
+                         AND (v.url = ?2 OR history_url(v.url) = ?2)
+                         AND ((v.source_id = ?4 AND v.record_id = ?5 AND (v.title IS NOT NULL OR ?6 IS NULL))
+                           OR (v.origin_visit_id = NULLIF(?7, '') AND v.source_id = ?4 AND v.record_id <> ?5)
+                           OR (v.origin_visit_id = NULLIF(?7, '') AND v.source_id <> ?4
                                AND EXISTS (SELECT 1 FROM local_browser_sources b
-                                           WHERE b.source_id = v.source_id AND b.browser_family = ?9)))
+                                           WHERE b.source_id = v.source_id AND b.browser_family = ?8)))
                      )",
                 )?;
                 let replay: bool = lookup.query_row(
                     params![
                         visited_at,
-                        domain,
                         url,
                         origin_kind,
                         source_id,
@@ -2483,10 +2484,9 @@ impl LocalStore {
             })
         })? {
             let rec = row?;
-            let matches_domain = d_lower.as_ref().is_none_or(|d| {
-                let rd = rec.domain.to_ascii_lowercase();
-                rd == *d || rd.ends_with(&format!(".{d}"))
-            });
+            let matches_domain = d_lower
+                .as_ref()
+                .is_none_or(|d| crate::web_history::domain_matches_filter(&rec.domain, d));
             let matches = matches_domain
                 && q_lower.as_ref().is_none_or(|q| {
                     let hay_title = rec.title.as_deref().unwrap_or("").to_lowercase();

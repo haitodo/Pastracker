@@ -29,9 +29,20 @@ export interface PausedInterval {
   end_at: number;
 }
 
+export interface HistoryVisitDigest {
+  at: number;
+  fingerprint: string;
+}
+
+export interface HistoryVisitTail {
+  at: number;
+  fingerprint: string;
+  recent?: HistoryVisitDigest[];
+}
+
 interface HistoryState {
   cursorMs: number | null;
-  tail: { at: number; fingerprint: string } | null;
+  tail: HistoryVisitTail | null;
   pausedIntervals: PausedInterval[];
 }
 

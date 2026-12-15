@@ -1844,7 +1844,7 @@ impl SansIoSync {
             };
 
             if let Some(ref d) = d_lower {
-                if dom != *d && !dom.ends_with(&format!(".{d}")) {
+                if !crate::web_history::domain_matches_filter(&dom, d) {
                     continue;
                 }
             }

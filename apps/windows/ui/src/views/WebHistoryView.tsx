@@ -29,10 +29,20 @@ interface Props {
 
 // Put the page number before the URL so it remains visible in narrow windows.
 function pageLabel(url: string): string {
-  const match = /[?&](page|offset|start)=(\d{1,9})(?:&|$)/.exec(url);
-  if (!match) return url;
-  const label = match[1] === "page" ? `${match[2]}ページ目` : `${match[1]}=${match[2]}`;
-  return `${label}  ·  ${url}`;
+  const match = /[?&](page|paged|pg|p|offset|start|first|b)=(\d{1,9})(?:&|$)/i.exec(url);
+  if (match) {
+    const key = match[1]!.toLowerCase();
+    const label =
+      key === "page" || key === "paged" || key === "pg" || key === "p"
+        ? `${match[2]}ページ目`
+        : `${match[1]}=${match[2]}`;
+    return `${label}  ·  ${url}`;
+  }
+  const pathMatch = /\/page\/(\d{1,9})\/?(?:[?#]|$)/i.exec(url);
+  if (pathMatch) {
+    return `${pathMatch[1]}ページ目  ·  ${url}`;
+  }
+  return url;
 }
 
 export function WebHistoryView({

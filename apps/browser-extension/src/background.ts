@@ -3,6 +3,7 @@ import {
   E2eeKeyring,
   type EncryptedIngestRecord,
   PrivacyEngine,
+  hasPaginationQueryChange,
 } from "@pastracker/privacy-engine";
 import { connectionMode, hasCloudConfig, type ConnectionMode } from "./connection";
 import {
@@ -17,6 +18,7 @@ import {
   idbQuarantineCount,
   idbSetKv,
   type ActiveWebSession,
+  type HistoryVisitDigest,
   type PendingLogRow,
 } from "./idb";
 
@@ -26,7 +28,11 @@ const ALARM_SYNC = "sync_batch";
 const ALARM_LOCAL_RETRY = "retry_windows";
 const ALARM_RESUME = "pause_auto_resume";
 const SAFE_LAG_MS = 5_000;
-const VISIT_GAP_MS = 60_000;
+const SAME_URL_GAP_MS = 15 * 60_000;
+const RELOAD_DEDUP_WINDOW_MS = 30 * 60_000;
+const REDIRECT_STUB_GAP_MS = 2_000;
+const SPA_REWRITE_GAP_MS = 1_500;
+const MAX_RECENT_VISIT_DIGESTS = 32;
 const MAX_INTERVAL_MS = 86_400_000;
 const MAX_BATCH_BYTES = 240 * 1024;
 const LOCAL_FLUSH_DEBOUNCE_MS = 2_500;
@@ -413,10 +419,17 @@ async function startSessionFromTab(
   }
 
   const prev = await idbGetKv<ActiveWebSession>("active_web_session");
+  const urlPreview = privacyEngine.sanitizeWeb(tab.url, null);
+  if (urlPreview.dropped || !urlPreview.url || !urlPreview.domain) {
+    await closeActiveSession(nowMs, 0);
+    return;
+  }
   const titleLooksStale =
     tab.status === "loading" ||
-    (prev !== null && prev.url !== tab.url && tab.title === prev.title);
-  const san = privacyEngine.sanitizeWeb(tab.url, titleLooksStale ? null : (tab.title ?? null));
+    (prev !== null && prev.url !== urlPreview.url && tab.title === prev.title);
+  const san = titleLooksStale
+    ? urlPreview
+    : privacyEngine.sanitizeWeb(tab.url, tab.title ?? null);
 
   if (san.dropped || !san.url || !san.domain) {
     await closeActiveSession(nowMs, 0);
@@ -461,9 +474,68 @@ interface HistoryVisit {
   visited_at: number;
   origin_kind: number;
   origin_visit_id: string;
+  referring_visit_id: string | null;
+  transition: string | null;
 }
 
-// Keep only a source-scoped digest past ACK, never a second copy of the last URL.
+function logicalDayKey(tsMs: number, cutoffHour: number): string {
+  const d = new Date(tsMs);
+  if (d.getHours() < cutoffHour) {
+    d.setDate(d.getDate() - 1);
+  }
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function isSameHostUpgrade(prevUrl: string, nextUrl: string): boolean {
+  try {
+    const a = new URL(prevUrl);
+    const b = new URL(nextUrl);
+    if (a.pathname !== b.pathname || a.search !== b.search) return false;
+    const stripWww = (h: string) => (h.startsWith("www.") ? h.slice(4) : h);
+    return (
+      stripWww(a.hostname.toLowerCase()) === stripWww(b.hostname.toLowerCase()) &&
+      (a.protocol !== b.protocol || a.hostname.toLowerCase() !== b.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSpaImmediateRewrite(prev: HistoryVisit, next: HistoryVisit): boolean {
+  if (prev.domain !== next.domain) return false;
+  if (hasPaginationQueryChange(prev.url, next.url)) return false;
+  try {
+    const a = new URL(prev.url);
+    if (a.pathname === "/" && !a.search) return false;
+  } catch {
+    return false;
+  }
+  return (
+    next.url.startsWith(`${prev.url}/`) ||
+    next.url.startsWith(`${prev.url}?`) ||
+    next.url.startsWith(`${prev.url}&`)
+  );
+}
+
+function isUntitledOrRawUrl(visit: HistoryVisit): boolean {
+  if (!visit.title) return true;
+  const t = visit.title.trim();
+  return t.length === 0 || t === visit.url || t === visit.domain;
+}
+
+function isTransientRedirect(prev: HistoryVisit, next: HistoryVisit): boolean {
+  if (prev.origin_kind !== next.origin_kind) return false;
+  if (prev.url === next.url) return false;
+  const gap = next.visited_at - prev.visited_at;
+  if (gap < 0 || gap > REDIRECT_STUB_GAP_MS) return false;
+  if (gap === 0) return true;
+  if (isSameHostUpgrade(prev.url, next.url)) return true;
+  if (isUntitledOrRawUrl(prev)) return true;
+  if (gap <= SPA_REWRITE_GAP_MS && isSpaImmediateRewrite(prev, next)) return true;
+  return false;
+}
+
+// Keep only a source-scoped digest past ACK, never a second copy of any URL.
 function visitFingerprint(sourceId: string, visit: HistoryVisit): Promise<string> {
   return deterministicId(sourceId, `visit_tail:${visit.origin_kind}:${visit.url}`);
 }
@@ -480,7 +552,7 @@ async function harvestHistoryDiff(): Promise<number> {
   }
   if (upperMs <= cursorMs) return 0;
 
-  const pausedIntervals = pauses.filter((p) => p.end_at >= cursorMs - VISIT_GAP_MS);
+  const pausedIntervals = pauses.filter((p) => p.end_at >= cursorMs - RELOAD_DEDUP_WINDOW_MS);
   if (settings.pause_started_at !== null) {
     pausedIntervals.push({ start_at: settings.pause_started_at, end_at: nowMs });
   }
@@ -514,13 +586,15 @@ async function harvestHistoryDiff(): Promise<number> {
     pageEndMs = minLastVisit + 1 < pageEndMs ? minLastVisit + 1 : minLastVisit;
   }
 
-  const candidates: HistoryVisit[] = [];
+  const rawCandidates: HistoryVisit[] = [];
   for (const [rawUrl, item] of seenUrls.entries()) {
     const san = privacyEngine.sanitizeWeb(rawUrl, item.title ?? null);
     if (san.dropped || !san.url || !san.domain) continue;
 
     const visits = await chrome.history.getVisits({ url: rawUrl });
     for (const v of visits) {
+      // Ignore automatic subframe (iframe) loads that do not represent top-level navigation.
+      if (v.transition === "auto_subframe") continue;
       // Use the same half-open range as history.search, before rounding fractional ms.
       if (v.visitTime === undefined || v.visitTime < cursorMs || v.visitTime >= upperMs) continue;
       const vt = Math.round(v.visitTime);
@@ -538,68 +612,188 @@ async function harvestHistoryDiff(): Promise<number> {
         originKind = 2;
       }
 
-      candidates.push({
+      const refId =
+        typeof v.referringVisitId === "string" && v.referringVisitId !== "" && v.referringVisitId !== "0"
+          ? v.referringVisitId
+          : null;
+
+      rawCandidates.push({
         url: san.url,
         domain: san.domain,
         title: san.title,
         visited_at: vt,
         origin_kind: originKind,
         origin_visit_id: String(v.visitId),
+        referring_visit_id: refId,
+        transition: typeof v.transition === "string" ? v.transition : null,
       });
     }
   }
 
-  // getVisits groups by raw URL. Restore navigation order before collapsing reloads
-  // so A → B → A survives, including when tracking parameters were stripped.
-  candidates.sort((a, b) =>
-    a.visited_at - b.visited_at || Number(a.origin_visit_id) - Number(b.origin_visit_id));
-  const uninterrupted = (from: number, to: number) => {
-    if (from > to || to - from > VISIT_GAP_MS) return false;
-    const boundary = new Date(to);
-    boundary.setHours(settings.day_cutoff_hour, 0, 0, 0);
-    return !(from < boundary.getTime() && boundary.getTime() <= to) &&
-      !pausedIntervals.some((p) => p.start_at <= to && p.end_at >= from);
+  // getVisits groups by raw URL. Restore navigation order before collapsing redirects
+  // and reloads so A → B → A survives, including when tracking parameters were stripped.
+  rawCandidates.sort((a, b) => {
+    if (a.visited_at !== b.visited_at) return a.visited_at - b.visited_at;
+    const na = Number(a.origin_visit_id);
+    const nb = Number(b.origin_visit_id);
+    if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+    return a.origin_visit_id.localeCompare(b.origin_visit_id);
+  });
+
+  // Suppress 0-second redirect hops and immediate SPA route/query rewrites linked by referringVisitId.
+  const byVisitId = new Map<string, HistoryVisit>();
+  for (const v of rawCandidates) {
+    if (v.origin_visit_id && !byVisitId.has(v.origin_visit_id)) {
+      byVisitId.set(v.origin_visit_id, v);
+    }
+  }
+  const supersededIds = new Set<string>();
+  for (const next of rawCandidates) {
+    if (!next.referring_visit_id) continue;
+    const prev = byVisitId.get(next.referring_visit_id);
+    if (prev && isTransientRedirect(prev, next)) {
+      supersededIds.add(prev.origin_visit_id);
+    }
+  }
+  const candidates =
+    supersededIds.size > 0
+      ? rawCandidates.filter((v) => !supersededIds.has(v.origin_visit_id))
+      : rawCandidates;
+
+  const uninterrupted = (from: number, to: number, maxGapMs: number) => {
+    if (from > to || to - from > maxGapMs) return false;
+    return (
+      logicalDayKey(from, settings.day_cutoff_hour) ===
+        logicalDayKey(to, settings.day_cutoff_hour) &&
+      !pausedIntervals.some((p) => p.start_at <= to && p.end_at >= from)
+    );
   };
+
+  const recentMap = new Map<string, number>();
+  if (tail) {
+    // Compare against cursorMs (the earliest possible candidate in this scan),
+    // not upperMs, so a delayed harvest still matches reloads near cursorMs.
+    for (const entry of tail.recent ?? []) {
+      if (entry.fingerprint && cursorMs - entry.at <= RELOAD_DEDUP_WINDOW_MS) {
+        const prevAt = recentMap.get(entry.fingerprint);
+        if (prevAt === undefined || entry.at > prevAt) {
+          recentMap.set(entry.fingerprint, entry.at);
+        }
+      }
+    }
+    if (tail.fingerprint && cursorMs - tail.at <= RELOAD_DEDUP_WINDOW_MS) {
+      const prevAt = recentMap.get(tail.fingerprint);
+      if (prevAt === undefined || tail.at > prevAt) {
+        recentMap.set(tail.fingerprint, tail.at);
+      }
+    }
+  }
+
+  const fpCache = new Map<string, string>();
+  const getFingerprint = async (visit: HistoryVisit): Promise<string> => {
+    const key = `${visit.origin_kind}:${visit.url}`;
+    const cached = fpCache.get(key);
+    if (cached !== undefined) return cached;
+    const digest = await visitFingerprint(settings.source_id, visit);
+    fpCache.set(key, digest);
+    return digest;
+  };
+
   let previous: HistoryVisit | undefined;
-  let fingerprint: string | undefined;
+  let previousFp: string | undefined;
   const rows: PendingLogRow[] = [];
   for (const visit of candidates) {
+    const fp = await getFingerprint(visit);
     let repeat = false;
     if (previous) {
-      repeat = previous.url === visit.url && previous.origin_kind === visit.origin_kind &&
-        uninterrupted(previous.visited_at, visit.visited_at);
-      if (!repeat) fingerprint = undefined;
-    } else if (tail && uninterrupted(tail.at, visit.visited_at)) {
-      fingerprint = await visitFingerprint(settings.source_id, visit);
-      repeat = tail.fingerprint === fingerprint;
+      repeat =
+        previous.url === visit.url &&
+        previous.origin_kind === visit.origin_kind &&
+        uninterrupted(previous.visited_at, visit.visited_at, SAME_URL_GAP_MS);
+    } else if (tail && tail.fingerprint && uninterrupted(tail.at, visit.visited_at, SAME_URL_GAP_MS)) {
+      repeat = tail.fingerprint === fp;
     }
+
+    if (!repeat && visit.transition === "reload") {
+      const seenAt = recentMap.get(fp);
+      if (seenAt !== undefined && uninterrupted(seenAt, visit.visited_at, RELOAD_DEDUP_WINDOW_MS)) {
+        repeat = true;
+      }
+    }
+
     previous = visit;
+    previousFp = fp;
     if (repeat) {
-      if (rows.length && visit.title) rows[rows.length - 1].payload.title ??= visit.title;
+      if (
+        rows.length > 0 &&
+        visit.title &&
+        rows[rows.length - 1]!.payload.url === visit.url &&
+        rows[rows.length - 1]!.payload.origin_kind === visit.origin_kind
+      ) {
+        rows[rows.length - 1]!.payload.title ??= visit.title;
+      }
       continue;
     }
 
+    recentMap.set(fp, visit.visited_at);
     const recId = await deterministicId(
-      settings.source_id, `web_visit:${visit.origin_visit_id}:${visit.visited_at}`,
+      settings.source_id,
+      `web_visit:${visit.origin_visit_id}:${visit.visited_at}`,
     );
     rows.push({
       record_id: recId,
       kind: "web_visit",
       timestamp_ms: visit.visited_at,
       assigned_batch_id: null,
-      payload: { record_id: recId, kind: "web_visit", ...visit },
+      payload: {
+        record_id: recId,
+        kind: "web_visit",
+        url: visit.url,
+        domain: visit.domain,
+        title: visit.title,
+        visited_at: visit.visited_at,
+        origin_kind: visit.origin_kind,
+        origin_visit_id: visit.origin_visit_id,
+      },
     });
   }
 
-  // Advance the cursor and the last *observed* visit even for an all-reload batch.
-  // The queue and both values must survive MV3 suspension as one atomic commit.
+  // Advance the cursor and the hashed observation state atomically with the queued rows.
   const checkpoint: Record<string, unknown> = { history_cursor_ms: upperMs };
-  if (previous && upperMs - previous.visited_at <= VISIT_GAP_MS) {
+  const prunedRecent: HistoryVisitDigest[] = Array.from(recentMap.entries())
+    .filter(([, at]) => upperMs - at <= RELOAD_DEDUP_WINDOW_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_RECENT_VISIT_DIGESTS)
+    .map(([fingerprint, at]) => ({ at, fingerprint }));
+
+  const tailAt = previous
+    ? upperMs - previous.visited_at <= SAME_URL_GAP_MS
+      ? previous.visited_at
+      : null
+    : tail && tail.fingerprint && upperMs - tail.at <= SAME_URL_GAP_MS
+      ? tail.at
+      : null;
+  const tailFp = previous
+    ? tailAt !== null
+      ? (previousFp ?? "")
+      : ""
+    : tailAt !== null
+      ? (tail?.fingerprint ?? "")
+      : "";
+
+  if (tailAt !== null && tailFp) {
     checkpoint.history_visit_tail = {
-      at: previous.visited_at,
-      fingerprint: fingerprint ?? await visitFingerprint(settings.source_id, previous),
+      at: tailAt,
+      fingerprint: tailFp,
+      recent: prunedRecent,
     };
-  } else if (tail && upperMs - tail.at > VISIT_GAP_MS) {
+  } else if (prunedRecent.length > 0) {
+    checkpoint.history_visit_tail = {
+      at: prunedRecent[0]!.at,
+      fingerprint: "",
+      recent: prunedRecent,
+    };
+  } else if (tail) {
     checkpoint.history_visit_tail = null;
   }
   await idbPutPending(rows, checkpoint);

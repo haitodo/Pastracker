@@ -5,9 +5,9 @@ use chrono_tz::Tz;
 
 use crate::analytics::{
     build_effective_spans_from_rows, format_date_subtitle_ja, format_hhmm,
-    format_month_day_ja, gap_label, inactive_state_label, logical_date_for_utc, logical_day_bounds,
-    merge_live_web_sessions, subtract_interval_set, timeline_device_matches, total_duration_ms,
-    union_intervals, weekday_ja, EffectiveSpan,
+    format_month_day_ja, gap_label, history_visits, inactive_state_label, logical_date_for_utc,
+    logical_day_bounds, merge_live_web_sessions, subtract_interval_set, timeline_device_matches,
+    total_duration_ms, union_intervals, weekday_ja, EffectiveSpan,
 };
 use crate::db::LocalStore;
 use crate::models::*;
@@ -235,10 +235,25 @@ pub fn compute_timeline_day_view(
     let android_sec = (total_duration_ms(&and_union) / 1000) as u32;
     let active_sec = (total_duration_ms(&all_active_union) / 1000) as u32;
 
-    // Load sanitized visits for block attachment
+    // Load deduplicated, sanitized visits for block attachment
     let domains_meta = store.load_domains_meta_map()?;
     let mut day_visits: Vec<WebVisitItemView> = Vec::new();
-    for visit in store.query_web_visits(start_at, observed_end, None, None, None, 2000)? {
+    let visit_groups = history_visits(
+        store,
+        start_at,
+        observed_end,
+        None,
+        None,
+        None,
+        tz,
+        day_cutoff_hour,
+        2000,
+        vec![],
+    )?;
+    for group in visit_groups {
+        let Some(visit) = group.into_iter().next() else {
+            continue;
+        };
         let device = devices
             .get(&visit.source_id)
             .map(String::as_str)
@@ -920,10 +935,23 @@ fn build_block_steps(spans: &[SanitizedSpan], tz: Tz) -> Vec<TimelineBlockStep> 
 
         if let Some(last) = accs.last_mut() {
             let same_entity = last.entity_key == sp.entity_key && last.device == sp.device;
-            let same_detail = last.detail_title == cleaned_title && last.url == sp.url;
+            let same_detail = match (&last.url, &sp.url) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => last.detail_title == cleaned_title,
+                _ => false,
+            };
             let gap = sp.start_at - last.end_at;
             if same_entity && same_detail && gap <= STEP_MERGE_GAP_MS {
                 last.end_at = last.end_at.max(sp.end_at);
+                if let Some(t) = cleaned_title {
+                    let prefer = last.detail_title.as_deref().is_none_or(|cur| {
+                        crate::web_history::has_unread_count_prefix(cur)
+                            && !crate::web_history::has_unread_count_prefix(&t)
+                    });
+                    if prefer {
+                        last.detail_title = Some(t);
+                    }
+                }
                 continue;
             }
         }

@@ -305,7 +305,11 @@ impl PrivacyEngine {
             out_url.push('?');
             out_url.push_str(&kept_pairs.join("&"));
         }
+        let mut domain = host;
         if let std::borrow::Cow::Owned(clean) = crate::web_history::canonical_url(&out_url) {
+            if let Some(canon_host) = crate::web_history::url_host(&clean) {
+                domain = canon_host.to_string();
+            }
             out_url = clean;
         }
         if !self.rules.defaults.strip_all_fragments {
@@ -322,7 +326,7 @@ impl PrivacyEngine {
         SanitizedWebResult {
             dropped: false,
             url: Some(out_url),
-            domain: Some(host),
+            domain: Some(domain),
             title: clean_title,
             actions,
         }

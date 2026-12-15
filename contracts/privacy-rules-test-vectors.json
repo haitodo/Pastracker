@@ -24,9 +24,99 @@
       "url": "https://www.google.com/search?num=10&sa=N&sca_esv=abc&udm=2&q=desk+chair&biw=1800&bih=900&dpr=1&start=20&filter=1&x=a%2Bb&x=c",
       "title": "Search",
       "expected_dropped": false,
-      "expected_url": "https://www.google.com/search?udm=2&q=desk+chair&start=20&filter=1&x=a%2Bb&x=c",
+      "expected_url": "https://www.google.com/search?q=desk+chair&filter=1&start=20&udm=2&x=a%2Bb&x=c",
       "expected_domain": "www.google.com",
       "expected_title": "Search"
+    },
+    {
+      "name": "amazon_product_gp_and_lang_prefix_and_recommendation_params",
+      "url": "https://amazon.co.jp/-/en/Widget-Name/dp/B012345678/ref=pd_rhf_dp?pd_rd_w=abc&pf_rd_r=XYZ&content-id=amzn1.sym.1&tag=aff-22&th=1",
+      "title": "Widget",
+      "expected_dropped": false,
+      "expected_url": "https://www.amazon.co.jp/dp/B012345678",
+      "expected_domain": "www.amazon.co.jp",
+      "expected_title": "Widget"
+    },
+    {
+      "name": "amazon_gp_product_and_reviews_subpage_distinction",
+      "url": "https://www.amazon.co.jp/gp/product/B012345678/ref=ox_sc_act_title_1?psc=1&smid=AN1VRQENFRJN5",
+      "title": "Widget",
+      "expected_dropped": false,
+      "expected_url": "https://www.amazon.co.jp/dp/B012345678?smid=AN1VRQENFRJN5&psc=1",
+      "expected_domain": "www.amazon.co.jp",
+      "expected_title": "Widget"
+    },
+    {
+      "name": "amazon_product_reviews_not_rewritten_to_product_root",
+      "url": "https://www.amazon.co.jp/dp/B012345678/reviews?pageNumber=2",
+      "title": "Reviews",
+      "expected_dropped": false,
+      "expected_url": "https://www.amazon.co.jp/dp/B012345678/reviews?pageNumber=2",
+      "expected_domain": "www.amazon.co.jp",
+      "expected_title": "Reviews"
+    },
+    {
+      "name": "amazon_search_strips_timestamp_and_ref_keeps_query_and_page",
+      "url": "https://www.amazon.co.jp/s?k=ergonomic+chair&crid=12345&qid=1734267000&sprefix=ergo&page=2&ref_=nb_sb_noss",
+      "title": "Amazon Search",
+      "expected_dropped": false,
+      "expected_url": "https://www.amazon.co.jp/s?k=ergonomic+chair&page=2",
+      "expected_domain": "www.amazon.co.jp",
+      "expected_title": "Amazon Search"
+    },
+    {
+      "name": "google_search_omnibox_params_and_host_alias_canonicalize",
+      "url": "https://google.co.jp/search?sourceid=chrome&ie=UTF-8&oq=rust+la&gs_lcrp=EgZjaHJvbWU&uact=5&udm=2&q=rust+lang",
+      "title": "rust lang",
+      "expected_dropped": false,
+      "expected_url": "https://www.google.co.jp/search?q=rust+lang&udm=2",
+      "expected_domain": "www.google.co.jp",
+      "expected_title": "rust lang"
+    },
+    {
+      "name": "bing_search_strips_edge_telemetry_keeps_query_and_paging",
+      "url": "https://bing.com/search?q=pastracker&cvid=abc123&FORM=QBRE&PC=U531&qs=n&first=11",
+      "title": "Bing",
+      "expected_dropped": false,
+      "expected_url": "https://www.bing.com/search?q=pastracker&first=11",
+      "expected_domain": "www.bing.com",
+      "expected_title": "Bing"
+    },
+    {
+      "name": "youtube_short_link_canonicalizes_to_watch_url",
+      "url": "https://youtu.be/dQw4w9WgXcQ?t=42&si=share123&feature=shared",
+      "title": "Video",
+      "expected_dropped": false,
+      "expected_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+      "expected_domain": "www.youtube.com",
+      "expected_title": "Video"
+    },
+    {
+      "name": "youtube_mobile_strips_pp_and_orders_v_first",
+      "url": "https://m.youtube.com/watch?pp=ygUIcnVzdGxhbmc%3D&t=42&v=dQw4w9WgXcQ&ab_channel=Rust",
+      "title": "Video",
+      "expected_dropped": false,
+      "expected_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+      "expected_domain": "www.youtube.com",
+      "expected_title": "Video"
+    },
+    {
+      "name": "twitter_mobile_status_canonicalizes_to_x",
+      "url": "https://mobile.twitter.com/rustlang/status/1234567890/?s=20&t=short123",
+      "title": "Post",
+      "expected_dropped": false,
+      "expected_url": "https://x.com/rustlang/status/1234567890",
+      "expected_domain": "x.com",
+      "expected_title": "Post"
+    },
+    {
+      "name": "rakuten_item_strips_tracking_keeps_variant",
+      "url": "https://item.rakuten.co.jp/shop/item-01/?scid=af_pc&l-id=top&variantId=blue",
+      "title": "Item",
+      "expected_dropped": false,
+      "expected_url": "https://item.rakuten.co.jp/shop/item-01/?variantId=blue",
+      "expected_domain": "item.rakuten.co.jp",
+      "expected_title": "Item"
     },
     {
       "name": "lookalike_host_is_not_normalized",

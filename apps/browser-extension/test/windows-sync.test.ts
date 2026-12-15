@@ -128,9 +128,9 @@ describe("Windows browser integration", () => {
     expect(app.send.mock.calls.map(c => c[1].records[0].origin_visit_id)).toEqual(["1", "2"]);
   });
 
-  it("collapses adjacent sanitized reloads in time order, keeping revisits, origins and pauses", async () => {
+  it("collapses adjacent sanitized reloads within 15m in time order, keeping revisits, origins and pauses", async () => {
     const app = await startWorker({ synced_history_policy: "record_tagged" });
-    const start = Date.now() - 200_000;
+    const start = Date.now() - 2_400_000;
     const hit = (id: number, offset: number, isLocal = true) =>
       ({ visitId: String(id), visitTime: start + offset, isLocal });
     await idbAddPausedInterval({ start_at: start + 8_000, end_at: start + 10_000 });
@@ -141,7 +141,7 @@ describe("Windows browser integration", () => {
     ]);
     app.history.getVisits
       .mockResolvedValueOnce([
-        hit(10, 132_001), hit(9, 72_000), hit(8, 12_000), hit(7, 9_000),
+        hit(10, 1_812_001), hit(9, 912_000), hit(8, 12_000), hit(7, 9_000),
         hit(6, 6_000), hit(5, 5_000, false), hit(4, 4_000), hit(2, 2_000),
       ])
       .mockResolvedValueOnce([hit(3, 3_000)])
@@ -173,15 +173,148 @@ describe("Windows browser integration", () => {
     const restarted = await startWorker(app.settings(), db);
     expect(await read(restarted, 25, [0, 10])).toBe(0);
     expect(await read(restarted, 30, [])).toBe(0);
-    expect(await read(restarted, 70, [69])).toBe(0);
+    // 14m59s (899s) after t=10 -> within 15m uninterrupted window -> collapsed!
+    expect(await read(restarted, 910, [909])).toBe(0);
     expect(restarted.request).not.toHaveBeenCalled();
-    expect(await read(restarted, 140, [130])).toBe(1);
+    // 15m01s (901s) after t=909 -> new visit!
+    expect(await read(restarted, 1820, [1810])).toBe(1);
     expect(restarted.request).toHaveBeenCalledTimes(1);
     const body = JSON.parse(restarted.request.mock.calls[0][1].body);
-    expect(body.records[0]).toMatchObject({ kind: "web_visit", origin_visit_id: "130" });
+    expect(body.records[0]).toMatchObject({ kind: "web_visit", origin_visit_id: "1810" });
     expect(JSON.stringify(body)).not.toContain(url);
-    expect(await read(restarted, 210, [])).toBe(0);
+    // >30m after t=1810 -> both tail and recent reload digests expire and are purged
+    expect(await read(restarted, 3700, [])).toBe(0);
     expect(await idbGetKv("history_visit_tail")).toBeNull();
+  });
+
+  it("suppresses Memory Saver reloads within 30m, drops auto_subframe, and preserves intentional revisits", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const db = new IDBFactory();
+    const base = new Date(2026, 5, 1, 10, 0, 0).getTime();
+    vi.setSystemTime(base + 40 * 60_000);
+    const app = await startWorker({ ...cloud, connection_mode: "cloud_only" }, db);
+    const urlA = "https://example.org/doc";
+    const urlB = "https://example.org/other";
+    const urlIframe = "https://ads.example.org/embed";
+    app.history.search.mockResolvedValueOnce([
+      { url: urlA, title: "Doc" },
+      { url: urlB, title: "Other" },
+      { url: urlIframe, title: "Embed" },
+    ]);
+    app.history.getVisits.mockImplementation(async ({ url }) => {
+      if (url === urlA) {
+        return [
+          { visitId: "1", visitTime: base + 0, isLocal: true, transition: "link" },
+          // Memory Saver reload of tab A 20m later after visiting B -> suppressed!
+          { visitId: "3", visitTime: base + 20 * 60_000, isLocal: true, transition: "reload" },
+          // Intentional link click back to A 22m later -> preserved!
+          { visitId: "5", visitTime: base + 22 * 60_000, isLocal: true, transition: "link" },
+        ];
+      }
+      if (url === urlB) {
+        return [
+          { visitId: "2", visitTime: base + 5 * 60_000, isLocal: true, transition: "link" },
+          { visitId: "4", visitTime: base + 21 * 60_000, isLocal: true, transition: "link" },
+        ];
+      }
+      return [{ visitId: "9", visitTime: base + 6 * 60_000, isLocal: true, transition: "auto_subframe" }];
+    });
+    await app.event("install");
+    const pending = (await idbListPending()).sort((a, b) => a.timestamp_ms - b.timestamp_ms);
+    expect(pending.map((r) => r.payload.origin_visit_id)).toEqual(["1", "2", "4", "5"]);
+
+    // Across worker restart: reload of B within 30m is suppressed; reload of A after 35m is recorded
+    const restarted = await startWorker(app.settings(), db);
+    vi.setSystemTime(base + 65 * 60_000);
+    restarted.history.search.mockResolvedValueOnce([{ url: urlA }, { url: urlB }]);
+    restarted.history.getVisits.mockImplementation(async ({ url }) => {
+      if (url === urlB) {
+        return [{ visitId: "6", visitTime: base + 45 * 60_000, isLocal: true, transition: "reload" }];
+      }
+      return [{ visitId: "7", visitTime: base + 58 * 60_000, isLocal: true, transition: "reload" }];
+    });
+    await restarted.message("SYNC_NOW");
+    const sent = JSON.parse(restarted.request.mock.calls[0][1].body).records.sort(
+      (a: any, b: any) => a.visited_at - b.visited_at,
+    );
+    expect(sent.map((r: any) => r.origin_visit_id)).toEqual(["1", "2", "4", "5", "7"]);
+  });
+
+  it("drops transient redirect hops and immediate SPA rewrites without dropping genuine clicks or paging", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = new Date(2026, 5, 1, 12, 0, 0).getTime();
+    vi.setSystemTime(base + 60_000);
+    const app = await startWorker();
+    const items = [
+      { url: "https://t.co/short123", title: "" },
+      { url: "https://blog.example.com/post", title: "Blog Post" },
+      { url: "http://docs.example.com/guide", title: "Guide" },
+      { url: "https://docs.example.com/guide", title: "Guide" },
+      { url: "https://app.example.com/items/42", title: "Item 42" },
+      { url: "https://app.example.com/items/42/overview", title: "Item 42" },
+      { url: "https://portal.example.com/", title: "Home" },
+      { url: "https://portal.example.com/news", title: "News" },
+      { url: "https://shop.example.com/catalog", title: "Catalog" },
+      { url: "https://shop.example.com/catalog?page=2", title: "Catalog" },
+    ];
+    app.history.search.mockResolvedValueOnce(items);
+    const visitsByUrl: Record<string, any[]> = {
+      "https://t.co/short123": [{ visitId: "10", visitTime: base + 1_000, isLocal: true }],
+      "https://blog.example.com/post": [{ visitId: "11", visitTime: base + 1_300, referringVisitId: "10", isLocal: true }],
+      "http://docs.example.com/guide": [{ visitId: "20", visitTime: base + 5_000, isLocal: true }],
+      "https://docs.example.com/guide": [{ visitId: "21", visitTime: base + 5_400, referringVisitId: "20", isLocal: true }],
+      "https://app.example.com/items/42": [{ visitId: "30", visitTime: base + 10_000, isLocal: true }],
+      "https://app.example.com/items/42/overview": [{ visitId: "31", visitTime: base + 10_400, referringVisitId: "30", isLocal: true }],
+      "https://portal.example.com/": [{ visitId: "40", visitTime: base + 15_000, isLocal: true }],
+      "https://portal.example.com/news": [{ visitId: "41", visitTime: base + 16_000, referringVisitId: "40", isLocal: true }],
+      "https://shop.example.com/catalog": [{ visitId: "50", visitTime: base + 20_000, isLocal: true }],
+      "https://shop.example.com/catalog?page=2": [{ visitId: "51", visitTime: base + 20_800, referringVisitId: "50", isLocal: true }],
+    };
+    app.history.getVisits.mockImplementation(async ({ url }) => visitsByUrl[url] ?? []);
+    await app.event("install");
+    const rows = app.send.mock.calls[0][1].records.sort((a: any, b: any) => a.visited_at - b.visited_at);
+    expect(rows.map((r: any) => r.url)).toEqual([
+      "https://blog.example.com/post",
+      "https://docs.example.com/guide",
+      "https://app.example.com/items/42/overview",
+      "https://portal.example.com/",
+      "https://portal.example.com/news",
+      "https://shop.example.com/catalog",
+      "https://shop.example.com/catalog?page=2",
+    ]);
+  });
+
+  it("canonicalizes Amazon/Google/Bing/YouTube/X variants to identical URLs before collapsing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = new Date(2026, 5, 1, 14, 0, 0).getTime();
+    vi.setSystemTime(base + 60_000);
+    const app = await startWorker();
+    const urls = [
+      "https://amazon.co.jp/-/en/Widget/dp/B012345678/ref=pd_rhf?pd_rd_w=1&pf_rd_r=2",
+      "https://www.amazon.co.jp/gp/product/B012345678?th=1&content-id=amzn1.sym.1",
+      "https://youtu.be/dQw4w9WgXcQ?si=abc&feature=shared",
+      "https://m.youtube.com/watch?pp=ygUI&v=dQw4w9WgXcQ&ab_channel=Test",
+      "https://google.co.jp/search?udm=2&q=rust&sourceid=chrome&oq=ru",
+      "https://www.google.co.jp/search?q=rust&udm=2&biw=1200",
+      "https://bing.com/search?q=pastracker&cvid=1&FORM=QBRE&PC=U531",
+      "https://www.bing.com/search?q=pastracker&cvid=2&FORM=PERE",
+      "https://mobile.twitter.com/rustlang/status/123456/?s=20&t=short",
+      "https://x.com/rustlang/status/123456",
+    ];
+    app.history.search.mockResolvedValueOnce(urls.map((url) => ({ url, title: "Title" })));
+    app.history.getVisits.mockImplementation(async ({ url }) => {
+      const idx = urls.indexOf(url);
+      return [{ visitId: String(200 + idx), visitTime: base + 1_000 * idx, isLocal: true }];
+    });
+    await app.event("install");
+    const rows = app.send.mock.calls[0][1].records.sort((a: any, b: any) => a.visited_at - b.visited_at);
+    expect(rows.map((r: any) => r.url)).toEqual([
+      "https://www.amazon.co.jp/dp/B012345678",
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "https://www.google.co.jp/search?q=rust&udm=2",
+      "https://www.bing.com/search?q=pastracker",
+      "https://x.com/rustlang/status/123456",
+    ]);
   });
 
   it("queues one row for a reload storm and records the cursor boundary exactly once", async () => {

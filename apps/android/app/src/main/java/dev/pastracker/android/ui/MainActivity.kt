@@ -447,8 +447,21 @@ private fun AndroidWebHistoryScreen(
                             details.forEach { page ->
                                 val pageUrl = page.optString("url")
                                 val pageKey = page.getString("record_id")
-                                val number = Uri.parse(pageUrl).getQueryParameter("page")?.toIntOrNull()
-                                val label = number?.let { "${it}ページ目 · " }.orEmpty()
+                                val uri = Uri.parse(pageUrl)
+                                val pageNum = listOf("page", "paged", "pg", "p")
+                                    .firstNotNullOfOrNull { uri.getQueryParameter(it)?.toIntOrNull() }
+                                    ?: Regex("/page/(\\d{1,9})(?:/|$)").find(uri.path.orEmpty())
+                                        ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                val offsetPair = if (pageNum == null) {
+                                    listOf("offset", "start", "first", "b").firstNotNullOfOrNull { key ->
+                                        uri.getQueryParameter(key)?.toIntOrNull()?.let { "$key=$it" }
+                                    }
+                                } else null
+                                val label = when {
+                                    pageNum != null -> "${pageNum}ページ目 · "
+                                    offsetPair != null -> "$offsetPair · "
+                                    else -> ""
+                                }
                                 Text(
                                     "${page.optString("time_label")} · $label$pageUrl",
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),

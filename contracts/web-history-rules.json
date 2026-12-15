@@ -1,10 +1,233 @@
 {
-  "amazon_product": {
-    "hosts": ["amazon.co.jp", "www.amazon.co.jp", "amazon.com", "www.amazon.com"],
-    "ignore": ["__mk_ja_JP", "crid", "dib", "dib_tag", "keywords", "qid", "ref_", "s", "sprefix", "sr"]
+  "schema_version": 2,
+  "host_aliases": {
+    "amazon.co.jp": "www.amazon.co.jp",
+    "amazon.com": "www.amazon.com",
+    "google.com": "www.google.com",
+    "google.co.jp": "www.google.co.jp",
+    "bing.com": "www.bing.com",
+    "youtube.com": "www.youtube.com",
+    "m.youtube.com": "www.youtube.com",
+    "www.x.com": "x.com",
+    "mobile.x.com": "x.com",
+    "twitter.com": "x.com",
+    "www.twitter.com": "x.com",
+    "mobile.twitter.com": "x.com"
   },
-  "google_search": {
-    "hosts": ["google.com", "www.google.com", "google.co.jp", "www.google.co.jp"],
-    "ignore": ["biw", "bih", "dpr", "sca_esv", "sa", "num", "ei", "ved", "sclient"]
+  "rules": [
+    {
+      "id": "amazon_product",
+      "hosts": ["amazon.co.jp", "www.amazon.co.jp", "amazon.com", "www.amazon.com"],
+      "path_kind": "amazon_product",
+      "ignore": [
+        "__mk_ja_jp",
+        "ascsubtag",
+        "content-id",
+        "crid",
+        "dchild",
+        "dib",
+        "dib_tag",
+        "ie",
+        "keywords",
+        "linkcode",
+        "linkid",
+        "qid",
+        "ref_",
+        "s",
+        "sprefix",
+        "sr",
+        "tag"
+      ],
+      "ignore_prefixes": ["pd_rd_", "pf_rd_"],
+      "ignore_pairs": ["th=1"],
+      "priority_params": ["smid", "psc"],
+      "sort_query": true
+    },
+    {
+      "id": "amazon_search",
+      "hosts": ["amazon.co.jp", "www.amazon.co.jp", "amazon.com", "www.amazon.com"],
+      "path_exact": "/s",
+      "ignore": [
+        "__mk_ja_jp",
+        "crid",
+        "dib",
+        "dib_tag",
+        "qid",
+        "ref_",
+        "sprefix",
+        "sr",
+        "xpid"
+      ],
+      "ignore_prefixes": ["pd_rd_", "pf_rd_"],
+      "ignore_pairs": [],
+      "priority_params": ["k", "keywords"],
+      "sort_query": true
+    },
+    {
+      "id": "google_search",
+      "hosts": ["google.com", "www.google.com", "google.co.jp", "www.google.co.jp"],
+      "path_exact": "/search",
+      "ignore": [
+        "aqs",
+        "bih",
+        "biw",
+        "client",
+        "dpr",
+        "ei",
+        "gs_l",
+        "gs_lcp",
+        "gs_lcrp",
+        "gs_lp",
+        "gs_ssp",
+        "ie",
+        "iflsig",
+        "num",
+        "oe",
+        "oq",
+        "rlz",
+        "sa",
+        "sca_esv",
+        "sclient",
+        "source",
+        "sourceid",
+        "sxsrf",
+        "uact",
+        "ved"
+      ],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": ["q"],
+      "sort_query": true
+    },
+    {
+      "id": "bing_search",
+      "hosts": ["bing.com", "www.bing.com"],
+      "path_exact": "/search",
+      "ignore": [
+        "cvid",
+        "form",
+        "ghc",
+        "lq",
+        "ntref",
+        "pc",
+        "pglt",
+        "pq",
+        "qs",
+        "refig",
+        "sc",
+        "shm",
+        "sk",
+        "sp"
+      ],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": ["q"],
+      "sort_query": true
+    },
+    {
+      "id": "youtube_short",
+      "hosts": ["youtu.be"],
+      "canonical_host": "www.youtube.com",
+      "path_kind": "youtube_short",
+      "ignore": [
+        "ab_channel",
+        "app",
+        "bpctr",
+        "cbrd",
+        "embeds_referring_euri",
+        "embeds_referring_origin",
+        "feature",
+        "kw",
+        "pp",
+        "rco",
+        "rv",
+        "source_ve_path",
+        "ucbcb"
+      ],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": ["v", "list", "index", "t"],
+      "sort_query": true
+    },
+    {
+      "id": "youtube_watch",
+      "hosts": ["youtube.com", "www.youtube.com", "m.youtube.com"],
+      "path_exact": "/watch",
+      "ignore": [
+        "ab_channel",
+        "app",
+        "bpctr",
+        "cbrd",
+        "embeds_referring_euri",
+        "embeds_referring_origin",
+        "feature",
+        "kw",
+        "pp",
+        "rco",
+        "rv",
+        "source_ve_path",
+        "ucbcb"
+      ],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": ["v", "list", "index", "t"],
+      "sort_query": true
+    },
+    {
+      "id": "x_status",
+      "hosts": ["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"],
+      "path_kind": "x_status",
+      "ignore": ["cxt", "mx", "s", "t"],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": [],
+      "sort_query": true
+    },
+    {
+      "id": "rakuten_item",
+      "hosts": ["item.rakuten.co.jp"],
+      "ignore": ["iasid", "icid", "l-id", "l2-id", "rafcid", "rtg", "s-id", "sc2id", "scid"],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": [],
+      "sort_query": true
+    },
+    {
+      "id": "yahoo_shopping_item",
+      "hosts": ["store.shopping.yahoo.co.jp"],
+      "ignore": ["fr", "sc_e", "sc_i"],
+      "ignore_prefixes": [],
+      "ignore_pairs": [],
+      "priority_params": [],
+      "sort_query": true
+    }
+  ],
+  "pagination": {
+    "default_params": ["page", "offset", "paged", "pg"],
+    "site_params": [
+      {
+        "hosts": ["google.com", "www.google.com", "google.co.jp", "www.google.co.jp"],
+        "path_exact": "/search",
+        "params": ["start"]
+      },
+      {
+        "hosts": ["bing.com", "www.bing.com"],
+        "path_exact": "/search",
+        "params": ["first"]
+      },
+      {
+        "hosts": ["search.rakuten.co.jp"],
+        "params": ["p"]
+      },
+      {
+        "hosts": ["search.yahoo.co.jp", "shopping.yahoo.co.jp"],
+        "params": ["b"]
+      },
+      {
+        "hosts": ["direct.sanwa.co.jp"],
+        "path_prefix": "/outlet/",
+        "params": ["paramSort", "actRows"]
+      }
+    ]
   }
 }

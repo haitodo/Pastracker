@@ -57,6 +57,30 @@ fn upgrade_rechecks_pending_backfills_with_legacy_urls_but_preserves_inflight_an
     })).unwrap();
     let result = handle_native_bridge_request(&store, req, now).unwrap();
     assert_eq!((result.accepted_count, result.persisted_count), (1, 0));
+
+    // Cross-host canonicalization (e.g. legacy amazon.co.jp -> www.amazon.co.jp) also deduplicates replays
+    let bare_host_visit = IngestRecord::WebVisit {
+        record_id: "legacy-bare".into(),
+        origin_visit_id: Some("77".into()),
+        visited_at: now - 3_000,
+        domain: "amazon.co.jp".into(),
+        url: "https://amazon.co.jp/gp/product/B012345678?pf_rd_r=1".into(),
+        title: Some("Item".into()),
+        origin_kind: 0,
+    };
+    store
+        .enqueue_and_cache("initial-edge", "windows", Some("edge"), &bare_host_visit)
+        .unwrap();
+    let cross_host_req = serde_json::from_value(serde_json::json!({
+        "type":"sync_local", "source_id":"another-reinstall", "browser_family":"edge",
+        "records":[{
+            "kind":"web_visit", "record_id":"reinstall-www", "origin_visit_id":"77",
+            "visited_at": now - 3_000, "domain":"www.amazon.co.jp",
+            "url":"https://www.amazon.co.jp/dp/B012345678", "title":"Item", "origin_kind":0
+        }]
+    })).unwrap();
+    let cross_res = handle_native_bridge_request(&store, cross_host_req, now).unwrap();
+    assert_eq!((cross_res.accepted_count, cross_res.persisted_count), (1, 0));
 }
 
 #[test]

@@ -615,13 +615,31 @@ pub fn search_psta_v1_decrypted(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
-    let domain_tag_filter: Option<[u8; 16]> = d_lower.as_deref().and_then(|dom| {
-        let hex_tag = keyring.domain_tag_hex(dom);
-        let raw = hex::decode(hex_tag).ok()?;
-        let mut arr = [0u8; 16];
-        arr.copy_from_slice(&raw[..16]);
-        Some(arr)
-    });
+    let domain_tag_filters: Vec<[u8; 16]> = d_lower
+        .as_deref()
+        .map(|dom| {
+            let mut tags = Vec::with_capacity(2);
+            let mut push_tag = |candidate: &str| {
+                let hex_tag = keyring.domain_tag_hex(candidate);
+                if let Ok(raw) = hex::decode(hex_tag) {
+                    if raw.len() >= 16 {
+                        let mut arr = [0u8; 16];
+                        arr.copy_from_slice(&raw[..16]);
+                        if !tags.contains(&arr) {
+                            tags.push(arr);
+                        }
+                    }
+                }
+            };
+            push_tag(dom);
+            if let Some(bare) = dom.strip_prefix("www.") {
+                push_tag(bare);
+            } else {
+                push_tag(&format!("www.{dom}"));
+            }
+            tags
+        })
+        .unwrap_or_default();
 
     struct DecryptedPageEntry {
         url_tag_hex: String,
@@ -634,10 +652,8 @@ pub fn search_psta_v1_decrypted(
     let mut matching_pages: HashMap<u32, DecryptedPageEntry> = HashMap::new();
     if include_web && web_limit > 0 {
         for (idx, p) in d.pages.iter().enumerate() {
-            if let Some(ref dt) = domain_tag_filter {
-                if p.domain_tag != *dt {
-                    continue;
-                }
+            if !domain_tag_filters.is_empty() && !domain_tag_filters.contains(&p.domain_tag) {
+                continue;
             }
             if has_bf && !bf256_matches(&p.bf, &q_bf) {
                 continue;
@@ -650,7 +666,7 @@ pub fn search_psta_v1_decrypted(
             };
             let dom = extract_domain_from_url(&url);
             if let Some(ref dl) = d_lower {
-                if dom != *dl && !dom.ends_with(&format!(".{dl}")) {
+                if !crate::web_history::domain_matches_filter(&dom, dl) {
                     continue;
                 }
             }
