@@ -1,5 +1,5 @@
 export type DeviceScope = "all" | "windows" | "android";
-export type NavTab = "timeline" | "apps" | "history" | "settings";
+export type NavTab = "timeline" | "apps" | "history";
 export type CategoryRole = "focus" | "communication" | "neutral" | "distraction";
 
 export interface CategoryDef {

@@ -389,7 +389,11 @@ function DailyHistoryChart({ points }: { points: CfDailyUsagePoint[] }) {
   );
 }
 
-export function CloudflareFreeTierMonitor() {
+export function CloudflareFreeTierMonitor({
+  mode = "all",
+}: {
+  mode?: "all" | "quota" | "storage";
+} = {}) {
   const [config, setConfig] = useState<CloudflareMonitorConfig | null>(null);
   const [report, setReport] = useState<CloudflareUsageReport | null>(null);
   const [archiveOverride, setArchiveOverride] = useState<CloudArchiveStatus | null>(null);
@@ -423,7 +427,7 @@ export function CloudflareFreeTierMonitor() {
       setReport(cached);
 
       // Background refresh via GraphQL only if configured & local SQLite cache > 5 minutes old (0 D1/R2/Workers cost!)
-      if (cfg.account_id && cfg.has_api_token) {
+      if (mode !== "storage" && cfg.account_id && cfg.has_api_token) {
         getCloudflareUsageReport(false)
           .then((fresh) => setReport(fresh))
           .catch(() => {});
@@ -431,7 +435,7 @@ export function CloudflareFreeTierMonitor() {
     } catch {
       // ignore outside Tauri
     }
-  }, []);
+  }, [mode]);
 
   useEffect(() => {
     void initMonitor();
@@ -556,424 +560,446 @@ export function CloudflareFreeTierMonitor() {
 
   const storage = archiveOverride ?? report?.cloud_storage ?? null;
   const isConfigured = Boolean(config?.account_id && config?.has_api_token);
+  const showQuota = mode === "all" || mode === "quota";
+  const showStorage = mode === "all" || mode === "storage";
 
   return (
-    <div className="card">
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "flex-start",
-          gap: 8,
-          flexWrap: "wrap",
-          marginBottom: 8,
-        }}
-      >
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <h2 className="section-title" style={{ margin: 0 }}>
-              Cloudflare 無料枠モニター ＆ 長期保管 (D1 + R2)
-            </h2>
-            {report && (
-              <span
-                className="badge-tag"
-                style={{
-                  color: statusColor(report.overall_status),
-                  borderColor: statusColor(report.overall_status),
-                }}
-              >
-                {statusBadgeLabel(report.overall_status)}
-              </span>
-            )}
-          </div>
-          <p className="settings-description" style={{ marginTop: 4, marginBottom: 0 }}>
-            Cloudflare 公式 GraphQL Analytics API を PC から直接参照し、D1 / R2 / Workers
-            の無料枠を一切消費せずにアカウント全体の使用率と予測ペースを監視します。
-          </p>
-        </div>
-
-        {isConfigured && (
-          <button
-            type="button"
-            className="pill-btn"
-            disabled={refreshing}
-            onClick={() => void handleRefreshGraphql(true)}
-          >
-            {refreshing ? "取得中..." : "今すぐ使用量を更新"}
-          </button>
-        )}
-      </div>
-
-      {/* Reset & Snapshot Metadata Strip */}
-      {report && (
-        <div
-          className="tabular"
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 8,
-            fontSize: 11,
-            color: "var(--text-muted)",
-            marginBottom: 8,
-          }}
-        >
-          <span>
-            日次リセット (09:00 JST): {formatResetCountdown(report.next_daily_reset_at)} · 月次リセット:{" "}
-            {formatResetCountdown(report.next_monthly_reset_at)}
-          </span>
-          <span>
-            {report.source === "graphql"
-              ? `GraphQL 取得: ${formatTimestampJa(report.fetched_at)}${report.account_id_masked ? ` (${report.account_id_masked})` : ""}`
-              : report.source === "worker_ledger_only"
-                ? "Worker 同期台帳キャッシュ（GraphQL トークン未設定）"
-                : "Analytics API 未設定"}
-          </span>
-        </div>
-      )}
-
-      {/* Threshold Alerts (70% / 85% / 95% / R2 90% Hard Brake) */}
-      {report && report.alerts.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
-          {report.alerts.map((al) => (
-            <div
-              key={`${al.metric_id}:${al.level}`}
-              style={{
-                padding: "7px 10px",
-                borderRadius: "var(--control-radius)",
-                border: `1px solid ${statusColor(al.level)}`,
-                background: "var(--bg-elevated)",
-                fontSize: 11.5,
-              }}
-            >
-              <div style={{ fontWeight: 600, color: statusColor(al.level) }}>{al.title}</div>
-              <div style={{ color: "var(--text-secondary)", marginTop: 2 }}>{al.message}</div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* 7 Free Tier Quota Bars */}
-      {report && report.metrics.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
-          {report.metrics.map((m) => (
-            <QuotaMetricRow key={m.id} metric={m} />
-          ))}
-        </div>
-      )}
-
-      {/* Workers CPU P50/P99 + Billable Usage ($0.00) KPI Strip */}
-      {(report?.workers_cpu || report?.billable) && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: report?.workers_cpu && report?.billable ? "1fr 1fr" : "1fr",
-            gap: 8,
-            marginBottom: 10,
-          }}
-        >
-          {report?.workers_cpu && (
-            <div className="inspector-kpi-box">
-              <div className="kicker">
-                Workers CPU 時間 (上限 {report.workers_cpu.cpu_limit_ms.toFixed(1)} ms/req)
-              </div>
-              <div
-                className="tabular"
-                style={{
-                  fontSize: 12.5,
-                  marginTop: 3,
-                  color: statusColor(report.workers_cpu.status),
-                }}
-              >
-                P50: {report.workers_cpu.cpu_p50_ms.toFixed(2)} ms · P99:{" "}
-                {report.workers_cpu.cpu_p99_ms.toFixed(2)} ms
-                <span style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 11 }}>
-                  (エラー {report.workers_cpu.errors_today}件)
-                </span>
-              </div>
-            </div>
-          )}
-
-          {report?.billable && (
-            <div className="inspector-kpi-box">
-              <div className="kicker">当月累積請求額 (Billable Usage API)</div>
-              <div
-                className="tabular emphasis"
-                style={{
-                  fontSize: 13,
-                  marginTop: 3,
-                  color:
-                    report.billable.current_period_usd > 0
-                      ? "var(--status-warn)"
-                      : "var(--status-live)",
-                }}
-              >
-                ${report.billable.current_period_usd.toFixed(3)} USD
-                <span style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 10.5 }}>
-                  ({formatTimestampJa(report.billable.fetched_at)} 確認)
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 30-Day Daily Usage SVG Trend Chart */}
-      {report && report.daily_history_30d.length > 0 && (
-        <div style={{ marginBottom: 10 }}>
-          <DailyHistoryChart points={report.daily_history_30d} />
-        </div>
-      )}
-
-      {/* Non-fatal GraphQL / Billable warnings */}
-      {report && report.warnings.length > 0 && (
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            marginBottom: 8,
-          }}
-        >
-          ※ {report.warnings.join(" / ")}
-        </div>
-      )}
-
-      {/* Collapsible GraphQL Analytics API Configuration */}
-      <details
-        className="settings-diag-details"
-        open={!isConfigured}
-        style={{
-          border: "1px solid var(--border-subtle)",
-          borderRadius: "var(--control-radius)",
-          padding: "6px 10px",
-          background: "var(--bg-elevated)",
-          marginBottom: 10,
-        }}
-      >
-        <summary style={{ cursor: "pointer" }}>
-          <span style={{ fontSize: 12, fontWeight: 500 }}>
-            Cloudflare GraphQL Analytics API 接続設定
-          </span>
-          <span
-            className="mono"
-            style={{
-              fontSize: 10.5,
-              color: isConfigured ? "var(--status-live)" : "var(--text-muted)",
-            }}
-          >
-            {isConfigured ? "DPAPI 設定済 ▾" : "Account ID と Read トークンを設定 ▾"}
-          </span>
-        </summary>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-          <p className="settings-description" style={{ margin: 0 }}>
-            Cloudflare ダッシュボードで <code>Account Analytics: Read</code>{" "}
-            権限のみの読み取り専用 API トークンを作成して登録してください（請求額も確認する場合は{" "}
-            <code>Billing: Read</code> を追加）。トークンは Windows DPAPI に暗号化保管されます。
-          </p>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <div>
-              <div className="kicker" style={{ marginBottom: 3 }}>
-                Cloudflare Account ID (32桁 hex)
-              </div>
-              <input
-                className="search-input mono"
-                placeholder="0123456789abcdef0123456789abcdef"
-                value={accountIdInput}
-                onChange={(e) => setAccountIdInput(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: 3,
-                }}
-              >
-                <span className="kicker">Analytics Read API Token</span>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: 10,
-                    color: config?.has_api_token ? "var(--status-live)" : "var(--text-muted)",
-                  }}
-                >
-                  {config?.has_api_token ? "DPAPI 保存済" : "未設定"}
-                </span>
-              </div>
-              <input
-                className="search-input mono"
-                type="password"
-                placeholder={
-                  config?.has_api_token
-                    ? "変更する場合のみ新しいトークンを入力"
-                    : "Account Analytics: Read トークン"
-                }
-                value={apiTokenInput}
-                onChange={(e) => setApiTokenInput(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-            <div>
-              <div className="kicker" style={{ marginBottom: 3 }}>
-                D1 Database ID (任意・内訳用)
-              </div>
-              <input
-                className="search-input mono"
-                placeholder="自動判別"
-                value={d1DbIdInput}
-                onChange={(e) => setD1DbIdInput(e.target.value)}
-              />
-            </div>
-            <div>
-              <div className="kicker" style={{ marginBottom: 3 }}>
-                R2 Bucket 名 (任意)
-              </div>
-              <input
-                className="search-input mono"
-                placeholder="pastracker-archive"
-                value={r2BucketInput}
-                onChange={(e) => setR2BucketInput(e.target.value)}
-              />
-            </div>
-            <div>
-              <div className="kicker" style={{ marginBottom: 3 }}>
-                Worker 名 (任意)
-              </div>
-              <input
-                className="search-input mono"
-                placeholder="pastracker-api"
-                value={workerScriptInput}
-                onChange={(e) => setWorkerScriptInput(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <label
+    <div className="settings-stack">
+      {showQuota && (
+        <div className="settings-card">
+          <div
             style={{
               display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 11.5,
-              color: "var(--text-secondary)",
-              cursor: "pointer",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 10,
             }}
           >
-            <input
-              type="checkbox"
-              checked={billableEnabledInput}
-              onChange={(e) => setBillableEnabledInput(e.target.checked)}
-            />
-            Billable Usage API も1日1回確認する（トークンに Billing: Read 権限がある場合）
-          </label>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3 className="settings-card-title" style={{ margin: 0 }}>
+                  無料枠の使用状況と予測ペース
+                </h3>
+                {report && (
+                  <span
+                    className="badge-tag"
+                    style={{
+                      color: statusColor(report.overall_status),
+                      border: `1px solid ${statusColor(report.overall_status)}`,
+                    }}
+                  >
+                    {statusBadgeLabel(report.overall_status)}
+                  </span>
+                )}
+              </div>
+              <p className="settings-description" style={{ marginTop: 4, marginBottom: 0 }}>
+                Cloudflare 公式 GraphQL Analytics API を PC から直接参照し、D1 / R2 / Workers
+                の無料枠を一切消費せずにアカウント全体の使用率と予測ペースを監視します。
+              </p>
+            </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="pill-btn primary"
-              disabled={refreshing}
-              onClick={() => void handleSaveConfig()}
-            >
-              {refreshing ? "確認中..." : "監視設定を保存して取得テスト"}
-            </button>
-            {config?.has_api_token && (
+            {isConfigured && (
               <button
                 type="button"
                 className="pill-btn"
-                onClick={() => void handleClearToken()}
+                disabled={refreshing}
+                onClick={() => void handleRefreshGraphql(true)}
               >
-                トークンを削除
+                {refreshing ? "取得中..." : "今すぐ使用量を更新"}
               </button>
             )}
           </div>
-        </div>
-      </details>
 
-      {/* D1 Hot Tier & R2 PSTA v1 Cold Tier Ledger */}
-      <h3 className="settings-label" style={{ marginTop: 4 }}>
-        D1 ホット層 / R2 PSTA v1 日次コールドアーカイブ
-      </h3>
-      <p className="settings-description">
-        直近90日分（容量逼迫時は自動短縮）を D1 に保持し、経過分は辞書重複排除バイナリ{" "}
-        <code>PSTA v1</code>（1日あたり約170KB・CPU 2ms未満・R2 9.0GB課金防止ハードブレーキ付き）で
-        R2 に自動移管します。
-      </p>
+          {/* Reset & Snapshot Metadata Strip */}
+          {report && (
+            <div
+              className="tabular"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+                fontSize: 11,
+                color: "var(--text-muted)",
+                marginBottom: 8,
+              }}
+            >
+              <span>
+                日次リセット (09:00 JST): {formatResetCountdown(report.next_daily_reset_at)} · 月次リセット:{" "}
+                {formatResetCountdown(report.next_monthly_reset_at)}
+              </span>
+              <span>
+                {report.source === "graphql"
+                  ? `GraphQL 取得: ${formatTimestampJa(report.fetched_at)}${report.account_id_masked ? ` (${report.account_id_masked})` : ""}`
+                  : report.source === "worker_ledger_only"
+                    ? "Worker 同期台帳キャッシュ（GraphQL トークン未設定）"
+                    : "Analytics API 未設定"}
+              </span>
+            </div>
+          )}
 
-      {storage && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: 8,
-            marginBottom: 10,
-          }}
-        >
-          <div className="inspector-kpi-box">
-            <div className="kicker">
-              D1 ホット層（直近 {storage.hot_retention_days}日
-              {storage.d1_size_bytes ? ` · ${formatCloudflareBytes(storage.d1_size_bytes)}` : ""}）
+          {/* Threshold Alerts (70% / 85% / 95% / R2 90% Hard Brake) */}
+          {report && report.alerts.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+              {report.alerts.map((al) => (
+                <div
+                  key={`${al.metric_id}:${al.level}`}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: "var(--control-radius)",
+                    border: `1px solid ${statusColor(al.level)}`,
+                    background: "var(--bg-elevated)",
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: statusColor(al.level) }}>{al.title}</div>
+                  <div style={{ color: "var(--text-secondary)", marginTop: 2 }}>{al.message}</div>
+                </div>
+              ))}
             </div>
-            <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
-              App {storage.d1_hot_counts.app_session.toLocaleString("ja-JP")} · Web{" "}
-              {storage.d1_hot_counts.web_session.toLocaleString("ja-JP")} · Visit{" "}
-              {storage.d1_hot_counts.web_visit.toLocaleString("ja-JP")}
+          )}
+
+          {/* 7 Free Tier Quota Bars */}
+          {report && report.metrics.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+              {report.metrics.map((m) => (
+                <QuotaMetricRow key={m.id} metric={m} />
+              ))}
             </div>
-          </div>
-          <div className="inspector-kpi-box">
-            <div className="kicker">
-              R2 PSTA v1 コールド層
-              {storage.r2_oldest_day || storage.r2_oldest_ym
-                ? ` (${storage.r2_oldest_day ?? storage.r2_oldest_ym}〜${storage.r2_newest_day ?? storage.r2_newest_ym ?? ""})`
-                : ""}
+          )}
+
+          {/* Workers CPU P50/P99 + Billable Usage ($0.00) KPI Strip */}
+          {(report?.workers_cpu || report?.billable) && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: report?.workers_cpu && report?.billable ? "1fr 1fr" : "1fr",
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              {report?.workers_cpu && (
+                <div className="inspector-kpi-box settings-kpi-tile">
+                  <div className="kicker">
+                    Workers CPU 時間 (上限 {report.workers_cpu.cpu_limit_ms.toFixed(1)} ms/req)
+                  </div>
+                  <div
+                    className="tabular"
+                    style={{
+                      fontSize: 12.5,
+                      marginTop: 3,
+                      color: statusColor(report.workers_cpu.status),
+                    }}
+                  >
+                    P50: {report.workers_cpu.cpu_p50_ms.toFixed(2)} ms · P99:{" "}
+                    {report.workers_cpu.cpu_p99_ms.toFixed(2)} ms
+                    <span style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 11 }}>
+                      (エラー {report.workers_cpu.errors_today}件)
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {report?.billable && (
+                <div className="inspector-kpi-box settings-kpi-tile">
+                  <div className="kicker">当月累積請求額 (Billable Usage API)</div>
+                  <div
+                    className="tabular emphasis"
+                    style={{
+                      fontSize: 13,
+                      marginTop: 3,
+                      color:
+                        report.billable.current_period_usd > 0
+                          ? "var(--status-warn)"
+                          : "var(--status-live)",
+                    }}
+                  >
+                    ${report.billable.current_period_usd.toFixed(3)} USD
+                    <span style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 10.5 }}>
+                      ({formatTimestampJa(report.billable.fetched_at)} 確認)
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
-              {storage.r2_enabled
-                ? `${storage.r2_active_manifests}日分 · ${storage.r2_total_records.toLocaleString("ja-JP")}件 (${formatBytes(storage.r2_compressed_bytes)})`
-                : "R2 バケット未バインド"}
+          )}
+
+          {/* 30-Day Daily Usage SVG Trend Chart */}
+          {report && report.daily_history_30d.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <DailyHistoryChart points={report.daily_history_30d} />
             </div>
-          </div>
+          )}
+
+          {/* Non-fatal GraphQL / Billable warnings */}
+          {report && report.warnings.length > 0 && (
+            <div
+              style={{
+                fontSize: 11,
+                color: "var(--text-muted)",
+                marginBottom: 8,
+              }}
+            >
+              ※ {report.warnings.join(" / ")}
+            </div>
+          )}
+
+          {/* Collapsible GraphQL Analytics API Configuration */}
+          <details
+            className="settings-diag-details"
+            open={!isConfigured}
+            style={{
+              border: "1px solid var(--border-subtle)",
+              borderRadius: "var(--control-radius)",
+              padding: "8px 11px",
+              background: "var(--bg-elevated)",
+            }}
+          >
+            <summary style={{ cursor: "pointer" }}>
+              <span style={{ fontSize: 12, fontWeight: 500 }}>
+                Cloudflare GraphQL Analytics API 接続設定
+              </span>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 10.5,
+                  color: isConfigured ? "var(--status-live)" : "var(--text-muted)",
+                }}
+              >
+                {isConfigured ? "DPAPI 設定済 ▾" : "Account ID と Read トークンを設定 ▾"}
+              </span>
+            </summary>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+              <p className="settings-description" style={{ margin: 0 }}>
+                Cloudflare ダッシュボードで <code>Account Analytics: Read</code>{" "}
+                権限のみの読み取り専用 API トークンを作成して登録してください（請求額も確認する場合は{" "}
+                <code>Billing: Read</code> を追加）。トークンは Windows DPAPI に暗号化保管されます。
+              </p>
+
+              <div className="settings-form-grid-2">
+                <div>
+                  <div className="kicker" style={{ marginBottom: 3 }}>
+                    Cloudflare Account ID (32桁 hex)
+                  </div>
+                  <input
+                    className="search-input mono"
+                    placeholder="0123456789abcdef0123456789abcdef"
+                    value={accountIdInput}
+                    onChange={(e) => setAccountIdInput(e.target.value)}
+                  />
+                </div>
+
+                <div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      marginBottom: 3,
+                    }}
+                  >
+                    <span className="kicker">Analytics Read API Token</span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        color: config?.has_api_token ? "var(--status-live)" : "var(--text-muted)",
+                      }}
+                    >
+                      {config?.has_api_token ? "DPAPI 保存済" : "未設定"}
+                    </span>
+                  </div>
+                  <input
+                    className="search-input mono"
+                    type="password"
+                    placeholder={
+                      config?.has_api_token
+                        ? "変更する場合のみ新しいトークンを入力"
+                        : "Account Analytics: Read トークン"
+                    }
+                    value={apiTokenInput}
+                    onChange={(e) => setApiTokenInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="settings-form-grid-3">
+                <div>
+                  <div className="kicker" style={{ marginBottom: 3 }}>
+                    D1 Database ID (任意・内訳用)
+                  </div>
+                  <input
+                    className="search-input mono"
+                    placeholder="自動判別"
+                    value={d1DbIdInput}
+                    onChange={(e) => setD1DbIdInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <div className="kicker" style={{ marginBottom: 3 }}>
+                    R2 Bucket 名 (任意)
+                  </div>
+                  <input
+                    className="search-input mono"
+                    placeholder="pastracker-archive"
+                    value={r2BucketInput}
+                    onChange={(e) => setR2BucketInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <div className="kicker" style={{ marginBottom: 3 }}>
+                    Worker 名 (任意)
+                  </div>
+                  <input
+                    className="search-input mono"
+                    placeholder="pastracker-api"
+                    value={workerScriptInput}
+                    onChange={(e) => setWorkerScriptInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={billableEnabledInput}
+                  onChange={(e) => setBillableEnabledInput(e.target.checked)}
+                />
+                Billable Usage API も1日1回確認する（トークンに Billing: Read 権限がある場合）
+              </label>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  disabled={refreshing}
+                  onClick={() => void handleSaveConfig()}
+                >
+                  {refreshing ? "確認中..." : "監視設定を保存して取得テスト"}
+                </button>
+                {config?.has_api_token && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => void handleClearToken()}
+                  >
+                    トークンを削除
+                  </button>
+                )}
+              </div>
+            </div>
+          </details>
+
+          {msg && (
+            <div role="status" className="settings-feedback" style={{ marginTop: 10 }}>
+              {msg}
+            </div>
+          )}
         </div>
       )}
 
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-        <button
-          type="button"
-          className="pill-btn"
-          disabled={archiveBusy}
-          onClick={() => void handleRefreshArchiveLedger()}
-        >
-          保管台帳を確認
-        </button>
-        <button
-          type="button"
-          className="pill-btn"
-          disabled={archiveBusy}
-          onClick={() => void handleRunArchive()}
-        >
-          {archiveBusy ? "処理中..." : "R2 日次アーカイブを実行"}
-        </button>
-      </div>
+      {showStorage && (
+        <>
+          {/* D1 Hot Tier & R2 PSTA v1 Cold Tier Ledger */}
+          <div className="settings-card">
+            <div className="settings-card-head" style={{ marginBottom: 8 }}>
+              <div>
+                <h3 className="settings-card-title">D1 ホット層 / R2 PSTA v1 日次コールドアーカイブ</h3>
+                <p className="settings-description" style={{ marginBottom: 0 }}>
+                  直近90日分（容量逼迫時は自動短縮）を D1 に保持し、経過分は辞書重複排除バイナリ{" "}
+                  <code>PSTA v1</code>（1日あたり約170KB・CPU 2ms未満・R2 9.0GB課金防止ハードブレーキ付き）で
+                  R2 に自動移管します。
+                </p>
+              </div>
+            </div>
 
-      {msg && (
-        <div style={{ fontSize: 11.5, color: "var(--stamp-text)", marginBottom: 10 }}>{msg}</div>
-      )}
+            {storage && (
+              <div className="settings-form-grid-2" style={{ marginBottom: 12 }}>
+                <div className="inspector-kpi-box settings-kpi-tile">
+                  <div className="kicker">
+                    D1 ホット層（直近 {storage.hot_retention_days}日
+                    {storage.d1_size_bytes ? ` · ${formatCloudflareBytes(storage.d1_size_bytes)}` : ""}）
+                  </div>
+                  <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
+                    App {storage.d1_hot_counts.app_session.toLocaleString("ja-JP")} · Web{" "}
+                    {storage.d1_hot_counts.web_session.toLocaleString("ja-JP")} · Visit{" "}
+                    {storage.d1_hot_counts.web_visit.toLocaleString("ja-JP")}
+                  </div>
+                </div>
+                <div className="inspector-kpi-box settings-kpi-tile">
+                  <div className="kicker">
+                    R2 PSTA v1 コールド層
+                    {storage.r2_oldest_day || storage.r2_oldest_ym
+                      ? ` (${storage.r2_oldest_day ?? storage.r2_oldest_ym}〜${storage.r2_newest_day ?? storage.r2_newest_ym ?? ""})`
+                      : ""}
+                  </div>
+                  <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
+                    {storage.r2_enabled
+                      ? `${storage.r2_active_manifests}日分 · ${storage.r2_total_records.toLocaleString("ja-JP")}件 (${formatBytes(storage.r2_compressed_bytes)})`
+                      : "R2 バケット未バインド"}
+                  </div>
+                </div>
+              </div>
+            )}
 
-      <h3 className="settings-label">NDJSON データエクスポート</h3>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <button type="button" className="pill-btn" onClick={() => void handleExport("local")}>
-          ローカル履歴を出力 (30日)
-        </button>
-        <button type="button" className="pill-btn" onClick={() => void handleExport("cloud")}>
-          クラウド全期間を出力 (D1 + R2 PSTA)
-        </button>
-      </div>
-      {exportMsg && (
-        <div style={{ fontSize: 11.5, color: "var(--stamp-text)", marginTop: 6 }}>{exportMsg}</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={archiveBusy}
+                onClick={() => void handleRefreshArchiveLedger()}
+              >
+                保管台帳を確認
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                disabled={archiveBusy}
+                onClick={() => void handleRunArchive()}
+              >
+                {archiveBusy ? "処理中..." : "R2 日次アーカイブを実行"}
+              </button>
+            </div>
+
+            {!showQuota && msg && (
+              <div role="status" className="settings-feedback" style={{ marginTop: 10 }}>
+                {msg}
+              </div>
+            )}
+          </div>
+
+          {/* NDJSON Export */}
+          <div className="settings-card">
+            <h3 className="settings-card-title">NDJSON データエクスポート</h3>
+            <p className="settings-description">
+              記録された活動ログを標準的な NDJSON 形式で書き出します。バックアップや外部集計に利用できます。
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="pill-btn" onClick={() => void handleExport("local")}>
+                ローカル履歴を出力 (30日)
+              </button>
+              <button type="button" className="pill-btn" onClick={() => void handleExport("cloud")}>
+                クラウド全期間を出力 (D1 + R2 PSTA)
+              </button>
+            </div>
+            {exportMsg && (
+              <div role="status" className="settings-feedback" style={{ marginTop: 8 }}>
+                {exportMsg}
+              </div>
+            )}
+          </div>
+        </>
       )}
     </div>
   );

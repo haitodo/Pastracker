@@ -13,7 +13,13 @@ function connectionStatus(status: NativeMessagingStatus) {
   return { label: "接続確認済み", color: "var(--status-live)" };
 }
 
-export function BrowserIntegration({ initial }: { initial?: NativeMessagingStatus }) {
+export function BrowserIntegration({
+  initial,
+  onStatusChange,
+}: {
+  initial?: NativeMessagingStatus;
+  onStatusChange?: (next: NativeMessagingStatus) => void;
+}) {
   const [status, setStatus] = useState(initial);
   const [customId, setCustomId] = useState("");
   const [message, setMessage] = useState("");
@@ -27,13 +33,16 @@ export function BrowserIntegration({ initial }: { initial?: NativeMessagingStatu
     const stop = refreshWhileVisible(async () => {
       try {
         const next = await getNativeMessagingStatus();
-        if (!cancelled) setStatus(next);
+        if (!cancelled) {
+          setStatus(next);
+          onStatusChange?.(next);
+        }
       } catch {
         if (!cancelled) setMessage("連携状態を取得できませんでした。");
       }
     });
     return () => { cancelled = true; stop(); };
-  }, [busy]);
+  }, [busy, onStatusChange]);
 
   async function change(action: "enable" | "disable" | "check", id?: string) {
     setBusy(true);
@@ -43,6 +52,7 @@ export function BrowserIntegration({ initial }: { initial?: NativeMessagingStatu
         : action === "enable" ? await registerNativeMessaging(id)
         : await getNativeMessagingStatus();
       setStatus(next);
+      onStatusChange?.(next);
       if (action === "enable" && next.registered) {
         setCustomId("");
         setMessage("ブラウザ連携を有効にしました。");

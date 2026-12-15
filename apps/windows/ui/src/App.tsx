@@ -27,7 +27,8 @@ import { refreshWhileVisible } from "./liveRefresh";
 import { ActivityTimelinePanel } from "./components/ActivityTimelinePanel";
 import { DetailPanel, type DetailSelection } from "./components/DetailPanel";
 import { InspectorPlaceholder } from "./components/InspectorPlaceholder";
-import { MoonIcon, NavTabIcon, SunIcon } from "./components/NavIcons";
+import { MoonIcon, NavTabIcon, SettingsIcon, SunIcon } from "./components/NavIcons";
+import { SettingsModal, type SettingsSection } from "./components/SettingsModal";
 import {
   clampEffectiveSidebarWidth,
   clampSidebarConfigWidth,
@@ -52,14 +53,12 @@ import {
   type TimelineDayViewModel,
 } from "./types";
 import { AppsSitesView } from "./views/AppsSitesView";
-import { SettingsView } from "./views/SettingsView";
 import { WebHistoryView } from "./views/WebHistoryView";
 
 const navigation = [
   ["timeline", "タイムライン"],
   ["apps", "アプリ・サイト"],
   ["history", "履歴検索"],
-  ["settings", "設定"],
 ] as const satisfies ReadonlyArray<readonly [NavTab, string]>;
 
 const THEME_STORAGE_KEY = "pastracker.theme";
@@ -101,6 +100,19 @@ export function App() {
   const [categories, setCategories] = useState<CategoryDef[]>(() => bootTimeline?.categories ?? []);
   const [refreshTick, setRefreshTick] = useState(0);
   const [showPauseMenu, setShowPauseMenu] = useState(false);
+  const [settingsState, setSettingsState] = useState<{
+    open: boolean;
+    section: SettingsSection;
+  }>({ open: false, section: "general" });
+
+  const openSettings = useCallback((section: SettingsSection = "general") => {
+    setShowPauseMenu(false);
+    setSettingsState({ open: true, section });
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
 
   const [healthAlerts, setHealthAlerts] = useState<RemoteHealthAlert[]>([]);
   const [dismissedAlertKeys, setDismissedAlertKeys] = useState<string[]>([]);
@@ -389,19 +401,32 @@ export function App() {
     setTab(next);
   }, [tab]);
 
-  // キーボードショートカット Ctrl+1..4（サイドバー順と一致）
+  // キーボードショートカット Ctrl+1..3（画面切替）、Ctrl+,（設定ウィンドウ開閉）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key >= "1" && e.key <= "4") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key >= "1" && e.key <= "3") {
+        e.preventDefault();
+        closeSettings();
         changeTab(navigation[Number(e.key) - 1][0]);
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "," || e.key === "4")) {
+        e.preventDefault();
+        setShowPauseMenu(false);
+        setSettingsState((prev) =>
+          prev.open ? { ...prev, open: false } : { open: true, section: "general" },
+        );
       } else if (e.key === "Escape") {
+        if (settingsState.open) {
+          e.preventDefault();
+          closeSettings();
+          return;
+        }
         setSelection(null);
         setShowPauseMenu(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [changeTab]);
+  }, [changeTab, closeSettings, settingsState.open]);
 
   const handleChangeDayCutoff = async (nextHour: number) => {
     setDayCutoffHour(nextHour);
@@ -458,7 +483,7 @@ export function App() {
     (a) => !dismissedAlertKeys.includes(a.alert_key),
   );
 
-  const deviceControls = tab !== "settings" && tab !== "history" && (
+  const deviceControls = tab !== "history" && (
     <div className="segmented" role="group" aria-label="対象デバイス">
       {(
         [
@@ -495,7 +520,7 @@ export function App() {
             <button
               key={id}
               type="button"
-              className={`nav-btn ${id === "settings" ? "nav-settings" : ""}`}
+              className="nav-btn"
               aria-current={tab === id ? "page" : undefined}
               aria-label={label}
               title={`${label} (Ctrl+${idx + 1})`}
@@ -509,16 +534,6 @@ export function App() {
         <div className="sidebar-spacer" />
 
         <div className="rail-bottom">
-          <button
-            type="button"
-            className="rail-icon-btn"
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-            title={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
-            aria-label={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
-          >
-            {theme === "dark" ? <SunIcon /> : <MoonIcon />}
-          </button>
-
           {/* ライブ記録ステータス + 時間指定一時停止ポップオーバー */}
           <div className={`live-widget ${isPaused ? "paused" : ""}`}>
             {showPauseMenu && (
@@ -601,6 +616,30 @@ export function App() {
               {isPaused ? "停止" : liveCompact}
             </span>
           </div>
+
+          <button
+            type="button"
+            className="rail-icon-btn"
+            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            title={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
+            aria-label={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
+          >
+            {theme === "dark" ? <SunIcon /> : <MoonIcon />}
+          </button>
+
+          <button
+            type="button"
+            className={`rail-icon-btn rail-settings-btn ${settingsState.open ? "active" : ""}`}
+            onClick={() =>
+              settingsState.open ? closeSettings() : openSettings("general")
+            }
+            title="設定 (Ctrl+,)"
+            aria-label="設定"
+            aria-haspopup="dialog"
+            aria-expanded={settingsState.open}
+          >
+            <SettingsIcon />
+          </button>
         </div>
       </aside>
 
@@ -728,24 +767,6 @@ export function App() {
               }
             />
           )}
-          {tab === "settings" && (
-            <SettingsView
-              theme={theme}
-              dayCutoffHour={dayCutoffHour}
-              sidebarDefaults={sidebarState.defaults}
-              sidebarWidths={sidebarState.widths}
-              onChangeTheme={setTheme}
-              onChangeDayCutoff={(hr) => void handleChangeDayCutoff(hr)}
-              onChangeSidebarDefault={handleChangeSidebarDefault}
-              onResetSidebarDefaults={handleResetSidebarDefaults}
-              onSynced={(alerts) => {
-                setSyncNotice(null);
-                refreshSyncedAppIcons();
-                setHealthAlerts(alerts);
-                void refreshAfterChange();
-              }}
-            />
-          )}
         </main>
 
         {/* 右コンテキストペイン（リサイズ対応の詳細インスペクタ） */}
@@ -798,6 +819,28 @@ export function App() {
           </aside>
         )}
       </div>
+
+      {/* 左下から開く2ペイン設定ウィンドウ */}
+      {settingsState.open && (
+        <SettingsModal
+          initialSection={settingsState.section}
+          theme={theme}
+          dayCutoffHour={dayCutoffHour}
+          sidebarDefaults={sidebarState.defaults}
+          sidebarWidths={sidebarState.widths}
+          onChangeTheme={setTheme}
+          onChangeDayCutoff={(hr) => void handleChangeDayCutoff(hr)}
+          onChangeSidebarDefault={handleChangeSidebarDefault}
+          onResetSidebarDefaults={handleResetSidebarDefaults}
+          onSynced={(alerts) => {
+            setSyncNotice(null);
+            refreshSyncedAppIcons();
+            setHealthAlerts(alerts);
+            void refreshAfterChange();
+          }}
+          onClose={closeSettings}
+        />
+      )}
     </div>
   );
 }
