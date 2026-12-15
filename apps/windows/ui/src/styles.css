@@ -62,6 +62,23 @@
   --status-warn: #fbbf24;
   --status-danger: #f87171;
   --status-live: #22c55e;
+
+  /* Stock-Tool Chart Palette (Obsidian Terminal Teal) */
+  --chart-surface: #040506;
+  --chart-line: #20b8a0;
+  --chart-line-bright: #2dd4bf;
+  --chart-grad-top-opacity: 0.30;
+  --chart-grad-mid-opacity: 0.09;
+  --chart-grid: rgba(255, 255, 255, 0.065);
+  --chart-grid-base: rgba(255, 255, 255, 0.11);
+  --chart-avg: rgba(255, 255, 255, 0.24);
+  --chart-crosshair: rgba(255, 255, 255, 0.30);
+  --chart-pill-bg: #20b8a0;
+  --chart-pill-fg: #031512;
+  --chart-up: #2dd4bf;
+  --chart-up-soft: rgba(32, 184, 160, 0.14);
+  --chart-down: #f87171;
+  --chart-down-soft: rgba(248, 113, 113, 0.14);
 }
 
 [data-theme="light"] {
@@ -104,6 +121,23 @@
   --status-warn: #b45309;
   --status-danger: #dc2626;
   --status-live: #16a34a;
+
+  /* Stock-Tool Chart Palette (Daylight Precision Teal) */
+  --chart-surface: #ffffff;
+  --chart-line: #0d9488;
+  --chart-line-bright: #0f766e;
+  --chart-grad-top-opacity: 0.20;
+  --chart-grad-mid-opacity: 0.055;
+  --chart-grid: rgba(15, 23, 42, 0.07);
+  --chart-grid-base: rgba(15, 23, 42, 0.14);
+  --chart-avg: rgba(15, 23, 42, 0.24);
+  --chart-crosshair: rgba(15, 23, 42, 0.32);
+  --chart-pill-bg: #0d9488;
+  --chart-pill-fg: #ffffff;
+  --chart-up: #0f766e;
+  --chart-up-soft: rgba(13, 148, 136, 0.11);
+  --chart-down: #dc2626;
+  --chart-down-soft: rgba(220, 38, 38, 0.10);
 }
 
 *,
@@ -1073,10 +1107,316 @@ input.activity-timeline-date {
   cursor: pointer;
 }
 
+.rank-table td.rank-trend {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  line-height: 0;
+}
+
 @container (max-width: 505px) {
   .rank-trend {
     display: none;
   }
+}
+
+/* ==========================================================================
+ * Stock-Tool Trend Charts (Apps & Sites 14d Sparkline + 30d Detail Chart)
+ * ========================================================================== */
+.stock-sparkline {
+  display: block;
+  overflow: visible;
+}
+
+.stock-grad-top {
+  stop-color: var(--chart-line);
+  stop-opacity: var(--chart-grad-top-opacity);
+}
+
+.stock-grad-mid {
+  stop-color: var(--chart-line);
+  stop-opacity: var(--chart-grad-mid-opacity);
+}
+
+.stock-grad-bottom {
+  stop-color: var(--chart-line);
+  stop-opacity: 0;
+}
+
+.stock-spark-baseline {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.stock-sparkline.is-empty .stock-spark-baseline {
+  stroke: var(--border-subtle);
+  stroke-dasharray: 2 2;
+}
+
+.stock-spark-line {
+  stroke: var(--chart-line);
+  stroke-width: 1.75;
+  transition: stroke 120ms ease;
+}
+
+.stock-dot-halo {
+  fill: var(--chart-line);
+  opacity: 0.18;
+  transition: opacity 120ms ease, fill 120ms ease;
+}
+
+.stock-dot-core {
+  fill: var(--chart-line);
+  transition: fill 120ms ease;
+}
+
+.stock-dot-muted {
+  fill: var(--text-muted);
+  opacity: 0.45;
+}
+
+.rank-table tr.clickable:hover .stock-spark-line,
+.stock-sparkline.is-selected .stock-spark-line {
+  stroke: var(--chart-line-bright);
+}
+
+.rank-table tr.clickable:hover .stock-dot-core,
+.stock-sparkline.is-selected .stock-dot-core {
+  fill: var(--chart-line-bright);
+}
+
+.rank-table tr.clickable:hover .stock-dot-halo,
+.stock-sparkline.is-selected .stock-dot-halo {
+  fill: var(--chart-line-bright);
+  opacity: 0.28;
+}
+
+.stock-chart-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--control-radius);
+  background: var(--chart-surface);
+  overflow: hidden;
+}
+
+.stock-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px 4px;
+  background: var(--bg-card);
+}
+
+.stock-chart-title {
+  font-size: 11.5px;
+  font-weight: var(--font-weight-emphasis);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.stock-range-seg {
+  padding: 1px;
+  gap: 1px;
+}
+
+.stock-range-seg .seg-btn {
+  min-height: 20px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
+.stock-chart-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 0 10px 8px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.stock-chart-quote {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.stock-chart-primary {
+  font-size: 16px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.stock-chart-date {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.stock-delta-pill {
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-weight: var(--font-weight-emphasis);
+  white-space: nowrap;
+}
+
+.stock-delta-pill.up {
+  color: var(--chart-up);
+  background: var(--chart-up-soft);
+}
+
+.stock-delta-pill.down {
+  color: var(--chart-down);
+  background: var(--chart-down-soft);
+}
+
+.stock-delta-pill.flat {
+  color: var(--text-muted);
+  background: var(--bg-well);
+}
+
+.stock-chart-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.stock-chart-plot {
+  position: relative;
+  background: var(--chart-surface);
+  padding: 4px 4px 2px;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+  outline: none;
+}
+
+.stock-chart-plot:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--chart-line);
+}
+
+.stock-chart-svg {
+  display: block;
+  overflow: visible;
+}
+
+.stock-grid-line {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.stock-grid-line.is-base {
+  stroke: var(--chart-grid-base);
+}
+
+.stock-avg-line {
+  stroke: var(--chart-avg);
+  stroke-width: 1;
+  stroke-dasharray: 2.5 3;
+}
+
+.stock-avg-label {
+  fill: var(--text-muted);
+  font-size: 8.5px;
+  opacity: 0.9;
+  paint-order: stroke;
+  stroke: var(--chart-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.stock-axis-label {
+  fill: var(--text-muted);
+  font-size: 9px;
+  font-variant-numeric: lining-nums tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+.stock-detail-line {
+  stroke: var(--chart-line);
+  stroke-width: 1.9;
+  transition: opacity 100ms ease;
+}
+
+.stock-detail-line.is-empty {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.stock-detail-line.is-dimmed {
+  opacity: 0.32;
+}
+
+.stock-area {
+  transition: opacity 100ms ease;
+}
+
+.stock-area.is-dimmed {
+  opacity: 0.28;
+}
+
+.stock-terminal-dot.is-dimmed {
+  opacity: 0.35;
+}
+
+.stock-xaxis-layer.is-dimmed {
+  opacity: 0.32;
+}
+
+.stock-crosshair-line {
+  stroke: var(--chart-crosshair);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+.stock-crosshair-line.is-horizontal {
+  opacity: 0.65;
+}
+
+.stock-active-halo {
+  fill: var(--chart-line-bright);
+  opacity: 0.24;
+}
+
+.stock-active-dot {
+  fill: var(--chart-line-bright);
+  stroke: var(--chart-surface);
+  stroke-width: 1.75;
+}
+
+.stock-live-pill-bg {
+  fill: var(--chart-pill-bg);
+}
+
+.stock-live-pill-text {
+  fill: var(--chart-pill-fg);
+  font-size: 8.5px;
+  font-weight: 600;
+  font-variant-numeric: lining-nums tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+.stock-date-pill-bg {
+  fill: var(--bg-elevated);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.stock-date-pill-text {
+  fill: var(--text-primary);
+  font-size: 8.5px;
+  font-weight: 500;
+  font-variant-numeric: lining-nums tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }
 
 /* ==========================================================================

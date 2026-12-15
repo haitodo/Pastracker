@@ -11,11 +11,13 @@ import {
   type EntityDetailViewModel,
 } from "../types";
 import { SiteGroupedBreakdown } from "./SiteGroupedBreakdown";
+import { StockTrendChart } from "./StockTrendChart";
 
 interface Props {
   detail: EntityDetailViewModel;
   categories?: CategoryDef[];
   period: DetailPeriod;
+  dayCutoffHour?: number;
   onChangePeriod: (period: DetailPeriod) => void;
   onInspectDomain?: (domainKey: string) => void;
   headerAction?: ReactNode;
@@ -152,6 +154,7 @@ export function DetailInspector({
   detail,
   categories,
   period,
+  dayCutoffHour = 4,
   onChangePeriod,
   onInspectDomain,
   headerAction,
@@ -173,7 +176,6 @@ export function DetailInspector({
     detail.category_id ??
     LEGACY_CAT_OPTIONS.find((c) => c.key === detail.category)?.categoryId ??
     "other";
-  const max30 = Math.max(60, ...detail.last_30d_sec);
   const isBrowser = Boolean(detail.is_browser);
   const siteGroups = detail.site_groups ?? [];
   const pageUsages = detail.page_usages ?? [];
@@ -235,39 +237,14 @@ export function DetailInspector({
           </div>
         </div>
 
-        {/* 過去30日間の推移グラフ */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "baseline",
-              marginBottom: 6,
-            }}
-          >
-            <span className="emphasis" style={{ fontSize: 12.5 }}>過去30日間の推移</span>
-            <span className="tabular" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-              {detail.active_days_30d}日 · 平均 {formatDuration(detail.avg_daily_30d_sec)}
-            </span>
-          </div>
-          <svg viewBox="0 0 270 58" width="100%" height="58">
-            {detail.last_30d_sec.map((v, i) => {
-              const bh = Math.max(v > 0 ? 3 : 1, (v / max30) * 52);
-              return (
-                <rect
-                  key={i}
-                  x={i * 9}
-                  y={56 - bh}
-                  width="6"
-                  height={bh}
-                  rx="2"
-                  fill={v > 0 ? detail.brand_color : "var(--bg-well)"}
-                  opacity={v > 0 ? 0.88 : 1}
-                />
-              );
-            })}
-          </svg>
-        </div>
+        {/* 過去30日間の推移チャート */}
+        <StockTrendChart
+          values={detail.last_30d_sec}
+          activeDays30d={detail.active_days_30d}
+          avgDaily30dSec={detail.avg_daily_30d_sec}
+          dayCutoffHour={dayCutoffHour}
+          entityResetKey={detail.key}
+        />
 
         {/* サイト別 / ページ別 / ウィンドウ別内訳（ブラウザ時はドメイングルーピング） */}
         <SiteGroupedBreakdown

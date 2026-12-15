@@ -24,6 +24,7 @@ interface PanelProps {
   onSelect: (selection: DetailSelection | null) => void;
   pinned: boolean;
   categories: CategoryDef[];
+  dayCutoffHour?: number;
   onChanged: () => Promise<void>;
 }
 
@@ -119,11 +120,11 @@ export function DetailPanel({ scope, dayCutoffHour, refreshTrigger, ...props }: 
     return () => { cancelled = true; };
   }, [selection, dayCutoffHour, scope, refreshTrigger]);
 
-  return <DetailPanelContent {...props} detail={detail} />;
+  return <DetailPanelContent {...props} dayCutoffHour={dayCutoffHour} detail={detail} />;
 }
 
 export function DetailPanelContent({
-  selection, onSelect, pinned, categories, onChanged, detail,
+  selection, onSelect, pinned, categories, dayCutoffHour = 4, onChanged, detail,
 }: PanelProps & { detail: DetailState }) {
   const { period, historyItem, backTarget } = selection;
   const hasTopDetail = Boolean(historyItem);
@@ -158,6 +159,7 @@ export function DetailPanelContent({
           headerAction={hasTopDetail ? null : action}
           categories={categories}
           period={period}
+          dayCutoffHour={dayCutoffHour}
           onChangePeriod={(next) => onSelect({ ...selection, period: next })}
           onInspectDomain={(domain) => onSelect({
             key: domain, period, backTarget: { key: detail.key, label: detail.display_name },

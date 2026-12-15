@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { EntityIcon } from "../components/EntityIcon";
+import { StockSparkline } from "../components/StockTrendChart";
 import {
   formatCategoryLabel,
   formatDuration,
@@ -138,17 +139,13 @@ export function AppsSitesView({ data, period, selectedKey, onChangePeriod, onSel
               <tr>
                 <th style={{ width: 28 }}>#</th>
                 <th>名称</th>
-                <th className="rank-trend" style={{ width: 102 }}>過去14日間</th>
+                <th className="rank-trend" style={{ width: 126 }}>過去14日間</th>
                 <th style={{ width: 68, textAlign: "right" }}>利用回数</th>
                 <th style={{ width: 112, textAlign: "right" }}>利用時間</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((item) => {
-                const sMax = Math.max(1, ...item.sparkline_14d);
-                const pts = item.sparkline_14d
-                  .map((v, idx) => `${(idx * (84 / 13)).toFixed(1)},${(20 - (v / sMax) * 17).toFixed(1)}`)
-                  .join(" ");
                 const barPct = (item.duration_sec / maxSec) * 100;
                 return (
                   <tr
@@ -184,18 +181,10 @@ export function AppsSitesView({ data, period, selectedKey, onChangePeriod, onSel
                       </div>
                     </td>
                     <td className="rank-trend">
-                      <svg viewBox="0 0 86 22" width="86" height="22">
-                        {pts && (
-                          <polyline
-                            points={pts}
-                            fill="none"
-                            stroke={selectedKey === item.key ? "var(--stamp)" : "var(--cat-social)"}
-                            strokeWidth="1.6"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          />
-                        )}
-                      </svg>
+                      <StockSparkline
+                        values={item.sparkline_14d}
+                        selected={selectedKey === item.key}
+                      />
                     </td>
                     <td className="tabular" style={{ textAlign: "right", fontSize: 12, color: "var(--text-secondary)" }}>
                       {item.visits}回
