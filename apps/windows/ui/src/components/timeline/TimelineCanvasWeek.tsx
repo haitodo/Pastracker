@@ -445,9 +445,15 @@ export function TimelineCanvasWeek({
                   const showSecondRow = isActivity && height >= 34 && widthRatio >= 0.65;
                   const showExpandedApps =
                     isActivity && height >= 64 && widthRatio >= 0.7 && items.length > 1;
-                  const maxExtraRows = showExpandedApps
-                    ? Math.min(4, Math.max(1, Math.floor((height - 40) / 16)))
+                  const availableExtraSlots = showExpandedApps
+                    ? Math.floor((height - 46 + 2.5) / 15)
                     : 0;
+                  const maxExtraRows =
+                    availableExtraSlots <= 0
+                      ? 0
+                      : secondaryItems.length <= availableExtraSlots
+                        ? secondaryItems.length
+                        : Math.max(1, availableExtraSlots - 1);
 
                   const ariaSummary = isActivity
                     ? `${appHeadline}${secondaryItems.length > 0 ? ` ほか${secondaryItems.length}件` : ""}（${block.category_name}） ${duration}（${formatAnchorClock(block.start_at)} – ${formatAnchorClock(block.end_at)}）`

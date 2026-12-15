@@ -335,12 +335,28 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
   }));
   assert.match(weekZoomedHtml, /class="tl-week-block-icons"/);
 
-  // High-zoom Day view renders inline chronological step breakdown inside tall multi-step blocks
+  // High-zoom Day view fills tall blocks with all steps that fit without an arbitrary 7-step cap
+  const twelveSteps = Array.from({ length: 12 }, (_, idx) => ({
+    id: `step:tall:${idx}`,
+    start_at: atMin(300 + idx * 5),
+    end_at: atMin(305 + idx * 5),
+    start_label: `09:${String(idx * 5).padStart(2, "0")}`,
+    end_label: `09:${String((idx + 1) * 5).padStart(2, "0")}`,
+    duration_sec: 300,
+    entity_key: idx % 2 === 0 ? "vscode" : "claude",
+    display_name: idx % 2 === 0 ? "VS Code" : "Claude",
+    entity_type: "app",
+    brand_color: idx % 2 === 0 ? "#4154B3" : "#0D9488",
+    detail_title: `Task ${idx + 1}`,
+    url: null,
+    device: "windows",
+  }));
   const multiStepBlock = {
     ...atStandard[0],
     start_at: atMin(300),
-    end_at: atMin(340),
-    duration_sec: 2400,
+    end_at: atMin(360),
+    duration_sec: 3600,
+    steps: twelveSteps,
   };
   const dayHighZoomHtml = renderToStaticMarkup(createElement(TimelineCanvasDay, {
     data: {
@@ -352,22 +368,23 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
       end_at: dayStart + 86_400_000,
       as_of_ms: atMin(420),
       is_today: true,
-      active_sec: 2400,
-      windows_sec: 2400,
+      active_sec: 3600,
+      windows_sec: 3600,
       android_sec: 0,
       pause_state: { is_paused: false, pause_started_at: null, pause_until: null },
       categories: [],
       blocks: [multiStepBlock],
-      summary: { total_tracked_sec: 2400, total_idle_sec: 0, active_block_count: 1, start_label: "09:00", end_label: "09:40", category_donut: [], top_entities: [] },
+      summary: { total_tracked_sec: 3600, total_idle_sec: 0, active_block_count: 1, start_label: "09:00", end_label: "10:00", category_donut: [], top_entities: [] },
     },
     mutedCategories: new Set(),
     showIdle: true,
-    customPxPerHour: 240,
+    customPxPerHour: 320,
     selectedBlockKey: null,
     onSelectBlock: () => {},
   }));
   assert.match(dayHighZoomHtml, /class="tl-cal-inline-steps"/);
-  assert.match(dayHighZoomHtml, /Claude/);
+  assert.match(dayHighZoomHtml, /Task 12/);
+  assert.doesNotMatch(dayHighZoomHtml, /件の切替/);
   assert.doesNotMatch(dayHighZoomHtml, /tl-gutter-zoom-hit|tl-cal-zoom-btn|ダブルクリックで展開/);
   assert.doesNotMatch(weekHtml, /tl-gutter-zoom-hit/);
 

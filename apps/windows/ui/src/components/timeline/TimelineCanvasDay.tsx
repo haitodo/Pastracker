@@ -559,11 +559,19 @@ export function TimelineCanvasDay({
               );
               const isMixedCategory = block.categoryBreakdown.length > 1;
               const steps = block.steps ?? [];
-              const maxInlineSteps =
+              const stepHeaderOverhead = isMixedCategory ? 76 : 68;
+              const stepRowPitch = 17; // 14px row height + 3px vertical gap
+              const availableStepSlots =
                 showDetailedSteps && height >= 84 && !isNarrow && steps.length > 1
-                  ? Math.min(7, Math.max(2, Math.floor((height - 62) / 21)))
+                  ? Math.floor((height - stepHeaderOverhead + 3) / stepRowPitch)
                   : 0;
-              const visibleSteps = maxInlineSteps > 0 ? steps.slice(0, maxInlineSteps) : [];
+              const visibleStepCount =
+                availableStepSlots <= 0
+                  ? 0
+                  : steps.length <= availableStepSlots
+                    ? steps.length
+                    : Math.max(1, availableStepSlots - 1);
+              const visibleSteps = visibleStepCount > 0 ? steps.slice(0, visibleStepCount) : [];
               const extraStepsCount = steps.length - visibleSteps.length;
 
               return (
