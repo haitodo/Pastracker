@@ -810,6 +810,7 @@ pub fn search_psta_v1_decrypted(
                 }
             }
 
+            let visit_idx = ev_u32(d.bytes, off + 44);
             web_hits.push(WebVisitRecord {
                 record_id: read_event_record_id(&d, off, flags),
                 source_id: src.source_id.clone(),
@@ -818,7 +819,11 @@ pub fn search_psta_v1_decrypted(
                 title: eff_title,
                 visited_at: vt,
                 origin_kind,
-                origin_visit_id: None,
+                origin_visit_id: d
+                    .pool
+                    .get(visit_idx as usize)
+                    .and_then(|id| std::str::from_utf8(id).ok())
+                    .map(str::to_owned),
             });
         } else if kind_code == PSTA_KIND_APP_SESSION && !app_done {
             let secondary_idx = ev_u32(d.bytes, off + 40);
@@ -1585,6 +1590,7 @@ mod tests {
         .unwrap();
         assert_eq!(web_hits.len(), 1);
         assert_eq!(web_hits[0].domain, "github.com");
+        assert_eq!(web_hits[0].origin_visit_id.as_deref(), Some("42"));
         assert_eq!(app_hits.len(), 0);
 
         let (web_hits2, app_hits2) = search_psta_v1_decrypted(

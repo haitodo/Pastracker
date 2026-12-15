@@ -10,8 +10,8 @@ import {
   idbAssignBatch,
   idbFinalizeBatch,
   idbGetKv,
-  idbListPausedIntervals,
   idbListPending,
+  idbLoadHistoryState,
   idbPendingCount,
   idbPutPending,
   idbQuarantineCount,
@@ -26,6 +26,7 @@ const ALARM_SYNC = "sync_batch";
 const ALARM_LOCAL_RETRY = "retry_windows";
 const ALARM_RESUME = "pause_auto_resume";
 const SAFE_LAG_MS = 5_000;
+const VISIT_GAP_MS = 60_000;
 const MAX_INTERVAL_MS = 86_400_000;
 const MAX_BATCH_BYTES = 240 * 1024;
 const LOCAL_FLUSH_DEBOUNCE_MS = 2_500;
@@ -449,19 +450,33 @@ async function startSessionFromTab(
   scheduleDebouncedLocalFlush();
 }
 
+interface HistoryVisit {
+  url: string;
+  domain: string;
+  title: string | null;
+  visited_at: number;
+  origin_kind: number;
+  origin_visit_id: string;
+}
+
+// Keep only a source-scoped digest past ACK, never a second copy of the last URL.
+function visitFingerprint(sourceId: string, visit: HistoryVisit): Promise<string> {
+  return deterministicId(sourceId, `visit_tail:${visit.origin_kind}:${visit.url}`);
+}
+
 async function harvestHistoryDiff(): Promise<number> {
   const nowMs = Date.now();
   const settings = await checkAndAutoResume(nowMs);
   const upperMs = nowMs - SAFE_LAG_MS;
 
-  let cursorMs = await idbGetKv<number>("history_cursor_ms");
-  if (cursorMs === null) {
-    cursorMs = nowMs - settings.initial_backfill_hours * 3_600_000;
+  const { cursorMs: storedCursor, tail, pausedIntervals: pauses } = await idbLoadHistoryState();
+  const cursorMs = storedCursor ?? nowMs - settings.initial_backfill_hours * 3_600_000;
+  if (storedCursor === null) {
     await idbSetKv("history_cursor_ms", cursorMs);
   }
   if (upperMs <= cursorMs) return 0;
 
-  const pausedIntervals = await idbListPausedIntervals();
+  const pausedIntervals = pauses.filter((p) => p.end_at >= cursorMs - VISIT_GAP_MS);
   if (settings.pause_started_at !== null) {
     pausedIntervals.push({ start_at: settings.pause_started_at, end_at: nowMs });
   }
@@ -491,18 +506,20 @@ async function harvestHistoryDiff(): Promise<number> {
     if (batch.length < 500 || minLastVisit <= cursorMs || minLastVisit >= pageEndMs) {
       break;
     }
-    pageEndMs = minLastVisit + 1;
+    // Overlap the last millisecond where possible, but always make progress.
+    pageEndMs = minLastVisit + 1 < pageEndMs ? minLastVisit + 1 : minLastVisit;
   }
 
-  const rows: PendingLogRow[] = [];
+  const candidates: HistoryVisit[] = [];
   for (const [rawUrl, item] of seenUrls.entries()) {
     const san = privacyEngine.sanitizeWeb(rawUrl, item.title ?? null);
     if (san.dropped || !san.url || !san.domain) continue;
 
     const visits = await chrome.history.getVisits({ url: rawUrl });
     for (const v of visits) {
-      const vt = Math.round(v.visitTime ?? 0);
-      if (vt < cursorMs || vt > upperMs) continue;
+      // Use the same half-open range as history.search, before rounding fractional ms.
+      if (v.visitTime === undefined || v.visitTime < cursorMs || v.visitTime >= upperMs) continue;
+      const vt = Math.round(v.visitTime);
 
       if (pausedIntervals.some((p) => vt >= p.start_at && vt <= p.end_at)) {
         continue;
@@ -517,27 +534,67 @@ async function harvestHistoryDiff(): Promise<number> {
         originKind = 2;
       }
 
-      const recId = await deterministicId(settings.source_id, `web_visit:${v.visitId}:${vt}`);
-      rows.push({
-        record_id: recId,
-        kind: "web_visit",
-        timestamp_ms: vt,
-        assigned_batch_id: null,
-        payload: {
-          record_id: recId,
-          kind: "web_visit",
-          url: san.url,
-          domain: san.domain,
-          title: san.title,
-          visited_at: vt,
-          origin_kind: originKind,
-          origin_visit_id: String(v.visitId),
-        },
+      candidates.push({
+        url: san.url,
+        domain: san.domain,
+        title: san.title,
+        visited_at: vt,
+        origin_kind: originKind,
+        origin_visit_id: String(v.visitId),
       });
     }
   }
 
-  await idbPutPending(rows, "history_cursor_ms", upperMs);
+  // getVisits groups by raw URL. Restore navigation order before collapsing reloads
+  // so A → B → A survives, including when tracking parameters were stripped.
+  candidates.sort((a, b) =>
+    a.visited_at - b.visited_at || Number(a.origin_visit_id) - Number(b.origin_visit_id));
+  const uninterrupted = (from: number, to: number) =>
+    from <= to && to - from <= VISIT_GAP_MS &&
+    !pausedIntervals.some((p) => p.start_at <= to && p.end_at >= from);
+  let previous: HistoryVisit | undefined;
+  let fingerprint: string | undefined;
+  const rows: PendingLogRow[] = [];
+  for (const visit of candidates) {
+    let repeat = false;
+    if (previous) {
+      repeat = previous.url === visit.url && previous.origin_kind === visit.origin_kind &&
+        uninterrupted(previous.visited_at, visit.visited_at);
+      if (!repeat) fingerprint = undefined;
+    } else if (tail && uninterrupted(tail.at, visit.visited_at)) {
+      fingerprint = await visitFingerprint(settings.source_id, visit);
+      repeat = tail.fingerprint === fingerprint;
+    }
+    previous = visit;
+    if (repeat) {
+      if (rows.length && visit.title) rows[rows.length - 1].payload.title ??= visit.title;
+      continue;
+    }
+
+    const recId = await deterministicId(
+      settings.source_id, `web_visit:${visit.origin_visit_id}:${visit.visited_at}`,
+    );
+    rows.push({
+      record_id: recId,
+      kind: "web_visit",
+      timestamp_ms: visit.visited_at,
+      assigned_batch_id: null,
+      payload: { record_id: recId, kind: "web_visit", ...visit },
+    });
+  }
+
+  // Advance the cursor and the last *observed* visit even for an all-reload batch.
+  // The queue and both values must survive MV3 suspension as one atomic commit.
+  const checkpoint: Record<string, unknown> = { history_cursor_ms: upperMs };
+  if (previous && upperMs - previous.visited_at <= VISIT_GAP_MS) {
+    checkpoint.history_visit_tail = {
+      at: previous.visited_at,
+      fingerprint: fingerprint ?? await visitFingerprint(settings.source_id, previous),
+    };
+  } else if (tail && upperMs - tail.at > VISIT_GAP_MS) {
+    checkpoint.history_visit_tail = null;
+  }
+  await idbPutPending(rows, checkpoint);
   return rows.length;
 }
 

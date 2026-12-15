@@ -1,3 +1,4 @@
+import type { PstaVisitSearchHit as EncryptedVisitSearchItem } from "./psta";
 import {
   type ColdManifestDescriptor,
   type EncryptedAppTitleSearchItem,
@@ -551,17 +552,6 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
   });
 }
 
-interface EncryptedVisitSearchItem {
-  record_id: string;
-  source_id: string;
-  url_tag: string;
-  domain_tag: string;
-  enc_url: string;
-  enc_title: string | null;
-  visited_at: number;
-  origin_kind: number;
-}
-
 function parseBloomQueryParams(u: URL): {
   qBf: Bloom256;
   hasBfMask: boolean;
@@ -612,6 +602,7 @@ function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): Encrypt
       enc_title: encTitle ? bytesToBase64Url(encTitle) : null,
       visited_at: Number(r.visited_at),
       origin_kind: Number(r.origin_kind ?? 0),
+      origin_visit_id: (r.origin_visit_id as string | null) ?? undefined,
     });
   }
   return out;
@@ -759,7 +750,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
             stmt: env.DB.prepare(
               `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
                       COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                      wv.visited_at, wv.origin_kind
+                      wv.visited_at, wv.origin_kind, wv.origin_visit_id
                FROM web_visits wv
                JOIN web_pages wp ON wp.page_id = wv.page_id
                JOIN sources s ON s.source_no = wv.source_no
@@ -783,7 +774,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
           stmt: env.DB.prepare(
             `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
                     COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                    wv.visited_at, wv.origin_kind
+                    wv.visited_at, wv.origin_kind, wv.origin_visit_id
              FROM web_visits wv
              JOIN web_pages wp ON wp.page_id = wv.page_id
              JOIN sources s ON s.source_no = wv.source_no

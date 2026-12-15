@@ -1429,8 +1429,18 @@ pub fn compute_entity_detail_for_period(
                 *active_by_url.entry(u.clone()).or_insert(0) += p.duration_sec;
             }
         }
-        let visits =
-            store.query_web_visits(from_30, to_now, None, Some(&canonical_key), None, 15)?;
+        let visits = history_visits(
+            store,
+            from_30,
+            to_now,
+            None,
+            Some(&canonical_key),
+            None,
+            tz,
+            day_cutoff_hour,
+            15,
+            vec![],
+        )?;
         visits
             .into_iter()
             .filter_map(|v| {
@@ -1489,6 +1499,141 @@ pub fn compute_entity_detail_for_period(
     }))
 }
 
+fn repeated_visit(
+    newer: &WebVisitRecord,
+    older: &WebVisitRecord,
+    tz: Tz,
+    cutoff: u8,
+    pauses: &[(i64, i64)],
+    prefiltered: bool,
+) -> bool {
+    const VISIT_GAP_MS: i64 = 60_000;
+    let gap = newer.visited_at.saturating_sub(older.visited_at);
+    if gap > VISIT_GAP_MS
+        || newer.origin_kind != older.origin_kind
+        || newer.url != older.url
+        || newer.origin_visit_id.as_deref() == Some("android_share")
+        || older.origin_visit_id.as_deref() == Some("android_share")
+    {
+        return false;
+    }
+    if newer.source_id != older.source_id {
+        // A backfill may have a different extension source/record ID. Require
+        // the original browser visit ID and the exact same millisecond.
+        return gap == 0
+            && newer.origin_visit_id == older.origin_visit_id
+            && newer
+                .origin_visit_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty());
+    }
+    // A filtered cloud response can omit the middle page of A → B → A.
+    // Only infer adjacency from consecutive browser visit IDs in that case.
+    if prefiltered {
+        let number = |v: &WebVisitRecord| v.origin_visit_id.as_deref()?.parse::<u64>().ok();
+        match (number(older), number(newer)) {
+            (Some(a), Some(b)) if a.checked_add(1) == Some(b) => {}
+            _ => return false,
+        }
+    }
+    logical_date_for_utc(newer.visited_at, tz, cutoff)
+        == logical_date_for_utc(older.visited_at, tz, cutoff)
+        && !pauses
+            .iter()
+            .any(|&(s, e)| s <= newer.visited_at && e >= older.visited_at)
+}
+
+/// Merge sorted cloud hits with the indexed SQLite cursor. Fold legacy reloads
+/// before applying the display limit, leaving the event log and exports intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn history_visits(
+    store: &LocalStore,
+    from_ms: i64,
+    to_ms: i64,
+    query: Option<&str>,
+    domain: Option<&str>,
+    origin_kind: Option<u8>,
+    tz: Tz,
+    day_cutoff_hour: u8,
+    limit: usize,
+    mut cloud: Vec<WebVisitRecord>,
+) -> rusqlite::Result<Vec<WebVisitRecord>> {
+    let mut out: Vec<WebVisitRecord> = Vec::new();
+    if limit == 0 {
+        return Ok(out);
+    }
+    let pauses = store.load_paused_intervals(from_ms)?;
+    let filtered = origin_kind.is_some()
+        || [query, domain]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
+    let mut adjacent = false;
+    let mut last_remote = false;
+    let mut accept = |candidate: Option<WebVisitRecord>, remote: bool| {
+        let Some(mut visit) =
+            candidate.filter(|v| origin_kind.is_none_or(|kind| v.origin_kind == kind))
+        else {
+            adjacent = false;
+            return out.len() < limit;
+        };
+        let prefiltered = filtered && (remote || last_remote);
+        last_remote = remote;
+        if let Some(last) = out.last_mut().filter(|last| {
+            adjacent && repeated_visit(last, &visit, tz, day_cutoff_hour, &pauses, prefiltered)
+        }) {
+            // As in the extension, retain the first visit and a useful title.
+            if last.source_id == visit.source_id {
+                visit.title = visit.title.or_else(|| last.title.take());
+                *last = visit;
+            } else if last.title.is_none() {
+                last.title = visit.title;
+            }
+            return true;
+        }
+        if out.len() == limit {
+            return false;
+        }
+        adjacent = true;
+        out.push(visit);
+        true
+    };
+
+    // Reverse of scan_web_visits order so that pop() yields the next newest row.
+    let order = |a: &WebVisitRecord, b: &WebVisitRecord| {
+        a.visited_at
+            .cmp(&b.visited_at)
+            .then_with(|| b.domain.cmp(&a.domain))
+            .then_with(|| b.source_id.cmp(&a.source_id))
+            .then_with(|| b.record_id.cmp(&a.record_id))
+    };
+    cloud.sort_unstable_by(order);
+    let exhausted =
+        store.scan_web_visits(from_ms, to_ms, query, domain, None, |local, matches| {
+            while cloud.last().is_some_and(|v| order(v, &local).is_gt()) {
+                if !accept(cloud.pop(), true) {
+                    return false;
+                }
+            }
+            // Prefer the local visit ID, which older Workers omit from search hits.
+            if cloud.last().is_some_and(|v| v.record_id == local.record_id) {
+                let remote = cloud.pop();
+                if !matches {
+                    return accept(remote, true);
+                }
+            }
+            accept(matches.then_some(local), false)
+        })?;
+    if exhausted {
+        for remote in cloud.into_iter().rev() {
+            if !accept(Some(remote), true) {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn enrich_web_visit_records(
     store: &LocalStore,
     visits: Vec<WebVisitRecord>,
@@ -1497,6 +1642,9 @@ pub fn enrich_web_visit_records(
     tz: Tz,
     day_cutoff_hour: u8,
 ) -> rusqlite::Result<Vec<WebVisitItemView>> {
+    if visits.is_empty() {
+        return Ok(Vec::new());
+    }
     let sessions = store.query_web_sessions(from_ms.max(to_ms - 31 * 86_400_000), to_ms)?;
     let mut active_by_url: HashMap<String, u32> = HashMap::new();
     for s in sessions {
@@ -1750,13 +1898,17 @@ pub fn search_unified_history(
         && (origin_kind_filter.is_none() || origin_kind_filter == Some(0));
 
     let visits = if include_web {
-        store.query_web_visits(
+        history_visits(
+            store,
             from_ms,
             to_ms,
             query,
             domain_filter,
             origin_kind_filter,
+            tz,
+            day_cutoff_hour,
             limit,
+            vec![],
         )?
     } else {
         Vec::new()

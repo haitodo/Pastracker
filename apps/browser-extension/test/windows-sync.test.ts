@@ -1,7 +1,7 @@
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectionMode } from "../src/connection";
-import { idbListPending, idbPendingCount, idbPutPending } from "../src/idb";
+import { idbAddPausedInterval, idbGetKv, idbListPending, idbPendingCount, idbPutPending } from "../src/idb";
 
 const cloud = {
   ingest_endpoint: "https://example.invalid",
@@ -9,9 +9,9 @@ const cloud = {
   e2ee_master_key: "test passphrase",
 };
 
-async function startWorker(initial?: Record<string, unknown>) {
+async function startWorker(initial?: Record<string, unknown>, database = new IDBFactory()) {
   vi.resetModules();
-  vi.stubGlobal("indexedDB", new IDBFactory());
+  vi.stubGlobal("indexedDB", database);
   vi.stubGlobal("IDBKeyRange", IDBKeyRange);
   let settings = initial;
   const alarms = new Map();
@@ -80,6 +80,86 @@ afterEach(() => {
 });
 
 describe("Windows browser integration", () => {
+  it("collapses adjacent sanitized reloads in time order, keeping revisits, origins and pauses", async () => {
+    const app = await startWorker({ synced_history_policy: "record_tagged" });
+    const start = Date.now() - 200_000;
+    const hit = (id: number, offset: number, isLocal = true) =>
+      ({ visitId: String(id), visitTime: start + offset, isLocal });
+    await idbAddPausedInterval({ start_at: start + 8_000, end_at: start + 10_000 });
+    app.history.search.mockResolvedValueOnce([
+      { url: "https://example.org/a#section", title: "Article" },
+      { url: "https://example.org/b" },
+      { url: "https://example.org/a?utm_source=ad" },
+    ]);
+    app.history.getVisits
+      .mockResolvedValueOnce([
+        hit(10, 132_001), hit(9, 72_000), hit(8, 12_000), hit(7, 9_000),
+        hit(6, 6_000), hit(5, 5_000, false), hit(4, 4_000), hit(2, 2_000),
+      ])
+      .mockResolvedValueOnce([hit(3, 3_000)])
+      .mockResolvedValueOnce([hit(1, 1_000)]);
+    await app.event("install");
+    const rows = app.send.mock.calls[0][1].records.sort((a, b) => a.visited_at - b.visited_at);
+    expect(rows.map((r) => r.origin_visit_id)).toEqual(["1", "3", "4", "5", "6", "8", "10"]);
+    expect(rows[0]).toMatchObject({ url: "https://example.org/a", title: "Article" });
+    expect(rows[3].origin_kind).toBe(1);
+  });
+
+  it("retains the last observation across worker restarts, ACKs and empty scans", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const db = new IDBFactory();
+    const start = Date.now();
+    const url = "https://example.org/article";
+    const read = async (app: Awaited<ReturnType<typeof startWorker>>, seconds: number, times: number[]) => {
+      vi.setSystemTime(start + seconds * 1_000 + 5_000);
+      app.history.search.mockResolvedValueOnce([{ url }]);
+      app.history.getVisits.mockResolvedValueOnce(times.map((t) => ({
+        visitId: String(t), visitTime: start + t * 1_000, isLocal: true,
+      })));
+      return (await app.message("SYNC_NOW")).synced;
+    };
+    const app = await startWorker({ ...cloud, connection_mode: "cloud_only" }, db);
+    expect(await read(app, 10, [0, 10])).toBe(1);
+    expect(await idbPendingCount()).toBe(0);
+    expect(JSON.stringify(await idbGetKv("history_visit_tail"))).not.toContain(url);
+    const restarted = await startWorker(app.settings(), db);
+    expect(await read(restarted, 25, [0, 10])).toBe(0);
+    expect(await read(restarted, 30, [])).toBe(0);
+    expect(await read(restarted, 70, [69])).toBe(0);
+    expect(restarted.request).not.toHaveBeenCalled();
+    expect(await read(restarted, 140, [130])).toBe(1);
+    expect(restarted.request).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(restarted.request.mock.calls[0][1].body);
+    expect(body.records[0]).toMatchObject({ kind: "web_visit", origin_visit_id: "130" });
+    expect(JSON.stringify(body)).not.toContain(url);
+    expect(await read(restarted, 210, [])).toBe(0);
+    expect(await idbGetKv("history_visit_tail")).toBeNull();
+  });
+
+  it("queues one row for a reload storm and records the cursor boundary exactly once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const app = await startWorker({ ...cloud, connection_mode: "cloud_only" });
+    const boundary = Date.now() - 5_000;
+    const reloads = Array.from({ length: 1000 }, (_, i) => ({
+      visitId: String(1000 - i), visitTime: boundary - i - 0.25, isLocal: true,
+    }));
+    const other = { visitId: "1001", visitTime: boundary, isLocal: true };
+    app.history.search.mockResolvedValue([
+      { url: "https://example.org/reload" }, { url: "https://example.org/next" },
+    ]);
+    app.history.getVisits.mockImplementation(async ({ url }) => url.endsWith("/next") ? [other] : reloads);
+    await app.event("install");
+    const pending = await idbListPending();
+    expect(pending.map((row) => row.payload.origin_visit_id)).toEqual(["1"]);
+    vi.setSystemTime(Date.now() + 1_000);
+    expect((await app.message("SYNC_NOW")).synced).toBe(2);
+    const sent = JSON.parse(app.request.mock.calls[0][1].body).records;
+    expect(sent.map((row) => row.origin_visit_id).sort()).toEqual(["1", "1001"]);
+    vi.setSystemTime(Date.now() + 1_000);
+    expect((await app.message("SYNC_NOW")).synced).toBe(0);
+    expect(app.request).toHaveBeenCalledTimes(1);
+  });
+
   it("installs with zero settings, imports local visits and reuses the profile ID", async () => {
     const app = await startWorker();
     app.history.search.mockResolvedValueOnce([{ url: "https://example.org/" }]);

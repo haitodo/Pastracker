@@ -26,6 +26,89 @@ fn native_messaging_frame_roundtrip_preserves_utf8_json() {
 }
 
 #[test]
+fn repeated_backfills_are_acknowledged_once_and_do_not_refill_the_cloud_queue() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let now = 1_765_340_000_000i64;
+    let visit = |record: &str, id: &str| {
+        serde_json::json!({
+            "kind": "web_visit", "record_id": record, "origin_visit_id": id,
+            "url": "https://example.org/a#fragment", "domain": "example.org",
+            "visited_at": now - 10_000, "origin_kind": 0, "title": "Article"
+        })
+    };
+    let ingest = |source: &str, family: &str, records: Vec<serde_json::Value>| {
+        let request = serde_json::from_value(serde_json::json!({
+            "type": "sync_local", "source_id": source, "browser_family": family,
+            "records": records
+        }))
+        .unwrap();
+        let response = handle_native_bridge_request(&store, request, now).unwrap();
+        assert!(response.ok && response.rejected.is_empty());
+        assert_eq!(response.accepted_count, records.len());
+        response.persisted_count
+    };
+    let first = visit("record-1", "123");
+    let mut backfill = visit("record-2", "123");
+    backfill["url"] = "https://example.org/a?utm_source=test".into();
+    assert_eq!(ingest("profile-one", "edge", vec![first.clone()]), 1);
+    assert_eq!(ingest("profile-two", "edge", vec![backfill.clone()]), 0);
+    let info = store
+        .get_local_browser_source("profile-two")
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.total_ingested, 0);
+    assert_eq!(info.last_through_at, now);
+
+    let ring = E2eeKeyring::from_secret(&E2eeKeyring::generate_master_key()).unwrap();
+    let batch = SansIoSync::prepare_multi_ingest_batch(
+        &store,
+        &ring,
+        "windows-host",
+        "windows",
+        "normal",
+        vec![],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(batch.total_records, 1);
+    assert_eq!(batch.items[0].source_id, "profile-one");
+    store
+        .finalize_committed_batch(&batch.items[0].batch_id, &[], now)
+        .unwrap();
+    assert_eq!(ingest("profile-one", "edge", vec![first]), 0);
+    assert_eq!(ingest("profile-two", "edge", vec![backfill]), 0);
+    assert_eq!(store.queue_counts().unwrap().0, 0);
+
+    // A different profile's visit ID, browser, origin, URL or time is independent.
+    let mut remote = visit("record-4", "123");
+    remote["origin_kind"] = 1.into();
+    let mut other = visit("record-5", "123");
+    other["url"] = "https://example.org/b".into();
+    let mut later = visit("record-6", "123");
+    later["visited_at"] = (now - 1_000).into();
+    assert_eq!(
+        ingest(
+            "profile-two",
+            "edge",
+            vec![visit("record-3", "456"), remote, other, later]
+        ),
+        4
+    );
+    assert_eq!(
+        ingest("profile-three", "chrome", vec![visit("record-7", "123")]),
+        1
+    );
+    assert_eq!(store.queue_counts().unwrap().0, 5);
+    assert_eq!(
+        store
+            .query_web_visits(0, now, None, None, None, 100)
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[test]
 fn local_first_bridge_unifies_offline_analytics_live_tabs_pause_privacy_and_delegated_sync() {
     let store = LocalStore::open_in_memory().unwrap();
     let win_sid = "src-windows-pc-01";

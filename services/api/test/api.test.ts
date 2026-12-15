@@ -732,6 +732,7 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
           records: [
             keyring.encryptWebVisitRecord({
               record_id: "wv-july-keep",
+              origin_visit_id: "101",
               url: "https://blog.cloudflare.com/r2-ga/",
               domain: "blog.cloudflare.com",
               title: "山田太郎の確定申告メモとCloudflare R2設計",
@@ -756,6 +757,7 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
             }),
             keyring.encryptWebVisitRecord({
               record_id: "wv-dec-hot",
+              origin_visit_id: "102",
               url: "https://workers.cloudflare.com/",
               domain: "workers.cloudflare.com",
               title: "Cloudflare Workers E2EE ドキュメント",
@@ -850,7 +852,10 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       r2_partitions_scanned: number;
     };
     expect(searchCfJson.r2_partitions_scanned).toBe(1);
-    expect(searchCfJson.web_items.map((i) => i.record_id)).toEqual(["wv-dec-hot", "wv-july-keep"]);
+    expect(searchCfJson.web_items).toMatchObject([
+      { record_id: "wv-dec-hot", origin_visit_id: "102" },
+      { record_id: "wv-july-keep", origin_visit_id: "101" },
+    ]);
 
     // Search for non-existent term "KubernetesCluster" -> skips BOTH R2 partitions (ZERO R2 GETs!)
     const qK8s = keyring.computeQueryBloom("KubernetesCluster");

@@ -473,16 +473,14 @@ pub fn handle_native_bridge_request(
                 }
             }
 
-            let persisted_count =
-                store.enqueue_and_cache_batch(&source_id, "windows", Some(&bf), &to_persist)?;
             let through_at = req.through_at.unwrap_or(now_ms);
-            store.upsert_local_browser_source(
+            let persisted_count = store.ingest_local_browser_batch(
                 &source_id,
                 &bf,
                 &name,
                 now_ms,
                 through_at,
-                persisted_count,
+                &to_persist,
             )?;
 
             // Update or clear live active web session slot for instant UI reflection

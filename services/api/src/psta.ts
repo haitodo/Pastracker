@@ -76,6 +76,7 @@ export interface PstaVisitSearchHit {
   enc_title: string | null;
   visited_at: number;
   origin_kind: number;
+  origin_visit_id?: string;
 }
 
 export interface PstaAppTitleSearchHit {
@@ -919,6 +920,7 @@ export function searchPstaV1(
           ? bytesToBase64Url(d.pool[secondaryIdx]!)
           : null;
 
+      const visitIdx = d.dv.getUint32(off + 44, true);
       webHits.push({
         record_id: readEventRecordId(d, off, flags),
         source_id: src.sourceId,
@@ -928,6 +930,7 @@ export function searchPstaV1(
         enc_title: overrideTitle ?? page.encTitleB64,
         visited_at: vt,
         origin_kind: originKind,
+        origin_visit_id: d.pool[visitIdx] ? UTF8_DEC.decode(d.pool[visitIdx]) : undefined,
       });
     } else if (kindCode === PSTA_KIND_APP_SESSION && !appDone) {
       const secondaryIdx = d.dv.getUint32(off + 40, true);

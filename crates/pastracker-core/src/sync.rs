@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::analytics::{enrich_history_search_items, search_unified_history, CoalescedAppTitleSession};
+use crate::analytics::{
+    CoalescedAppTitleSession, enrich_history_search_items, history_visits, search_unified_history,
+};
 use crate::app_names::{observed_name, valid_name};
 use crate::cf_analytics::{save_cached_cloud_storage, CloudStorageSummary};
 use crate::crypto::E2eeKeyring;
@@ -1706,6 +1708,10 @@ impl SansIoSync {
         )
     }
 
+    fn history_fetch_limit(limit: usize) -> usize {
+        (limit.clamp(1, 250) * 3).min(500)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_cloud_history_search_url_v2(
         keyring: &E2eeKeyring,
@@ -1720,7 +1726,7 @@ impl SansIoSync {
         stream_blobs: bool,
         skip_r2: bool,
     ) -> String {
-        let fetch_limit = (limit.clamp(1, 250) * 3).min(500);
+        let fetch_limit = Self::history_fetch_limit(limit);
         let clean_kind = match kind.trim().to_ascii_lowercase().as_str() {
             "web" => "web",
             "app" => "app",
@@ -1782,6 +1788,8 @@ impl SansIoSync {
             enc_title: Option<String>,
             visited_at: i64,
             origin_kind: u8,
+            #[serde(default)]
+            origin_visit_id: Option<String>,
         }
         #[derive(Deserialize)]
         struct RawEncryptedAppTitleItem {
@@ -1859,7 +1867,7 @@ impl SansIoSync {
                 title,
                 visited_at: it.visited_at,
                 origin_kind: it.origin_kind,
-                origin_visit_id: None,
+                origin_visit_id: it.origin_visit_id,
             });
             if web_out.len() >= limit {
                 break;
@@ -2017,8 +2025,11 @@ impl SansIoSync {
             });
         };
 
+        // Keep the bounded candidate window already requested from the Worker.
+        // Truncating before combining visits can hide an intervening navigation.
+        let fetch_limit = Self::history_fetch_limit(limit);
         let (cloud_web, cloud_apps, server_r2_scanned) =
-            Self::decrypt_cloud_history_response(ring, json, query, domain, limit)?;
+            Self::decrypt_cloud_history_response(ring, json, query, domain, fetch_limit)?;
         let r2_partitions_scanned = server_r2_scanned + cold_psta_blobs.len();
 
         let kind_norm = kind.trim().to_ascii_lowercase();
@@ -2050,7 +2061,7 @@ impl SansIoSync {
 
         // Streamed zero-Worker-CPU cold `PSTA v1` partitions
         for blob in cold_psta_blobs {
-            let need_web = include_web && merged_web.len() < limit * 2;
+            let need_web = include_web && merged_web.len() < fetch_limit;
             let need_app = include_app && merged_apps.len() < raw_scan_cap;
             if !need_web && !need_app {
                 break;
@@ -2065,7 +2076,7 @@ impl SansIoSync {
                 query,
                 domain,
                 origin_kind,
-                limit,
+                fetch_limit,
                 raw_scan_cap,
             ) {
                 for w in p_web {
@@ -2082,14 +2093,19 @@ impl SansIoSync {
         }
 
         if include_web {
-            let local_web = store
-                .query_web_visits(from_ms, to_ms, query, domain, origin_kind, limit)
-                .map_err(|e| e.to_string())?;
-            for w in local_web {
-                if web_seen.insert(w.record_id.clone()) {
-                    merged_web.push(w);
-                }
-            }
+            merged_web = history_visits(
+                store,
+                from_ms,
+                to_ms,
+                query,
+                domain,
+                origin_kind,
+                tz,
+                day_cutoff_hour,
+                limit,
+                merged_web,
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         if include_app {

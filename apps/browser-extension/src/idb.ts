@@ -29,6 +29,12 @@ export interface PausedInterval {
   end_at: number;
 }
 
+interface HistoryState {
+  cursorMs: number | null;
+  tail: { at: number; fingerprint: string } | null;
+  pausedIntervals: PausedInterval[];
+}
+
 const DB_NAME = "pastracker_browser_ext_v1";
 const DB_VERSION = 1;
 
@@ -86,13 +92,12 @@ export async function idbSetKv<T>(key: string, value: T): Promise<void> {
  */
 export async function idbPutPending(
   rows: PendingLogRow[],
-  cursorKey?: string,
-  cursorVal?: unknown,
+  checkpoint?: Record<string, unknown>,
 ): Promise<void> {
-  if (rows.length === 0 && !cursorKey) return;
+  if (rows.length === 0 && !checkpoint) return;
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const stores = cursorKey ? ["pending_logs", "kv"] : ["pending_logs"];
+    const stores = checkpoint ? ["pending_logs", "kv"] : ["pending_logs"];
     const tx = db.transaction(stores, "readwrite");
     const ps = tx.objectStore("pending_logs");
     for (const r of rows) {
@@ -131,11 +136,15 @@ export async function idbPutPending(
         });
       };
     }
-    if (cursorKey) {
-      tx.objectStore("kv").put({ key: cursorKey, value: cursorVal });
+    if (checkpoint) {
+      const kv = tx.objectStore("kv");
+      for (const [key, value] of Object.entries(checkpoint)) {
+        if (value === null) kv.delete(key);
+        else kv.put({ key, value });
+      }
     }
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
 }
 
@@ -211,13 +220,20 @@ export async function idbAddPausedInterval(interval: PausedInterval): Promise<vo
   });
 }
 
-export async function idbListPausedIntervals(): Promise<PausedInterval[]> {
+export async function idbLoadHistoryState(): Promise<HistoryState> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction("paused_intervals", "readonly");
-    const req = tx.objectStore("paused_intervals").getAll();
-    req.onsuccess = () => resolve((req.result as PausedInterval[]) ?? []);
-    req.onerror = () => reject(req.error);
+    const tx = db.transaction(["kv", "paused_intervals"], "readonly");
+    const kv = tx.objectStore("kv");
+    const cursor = kv.get("history_cursor_ms");
+    const tail = kv.get("history_visit_tail");
+    const intervals = tx.objectStore("paused_intervals").getAll();
+    tx.oncomplete = () => resolve({
+      cursorMs: cursor.result?.value ?? null,
+      tail: tail.result?.value ?? null,
+      pausedIntervals: intervals.result,
+    });
+    tx.onabort = () => reject(tx.error);
   });
 }
 

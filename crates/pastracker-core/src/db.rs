@@ -1449,6 +1449,87 @@ impl LocalStore {
 
     // ---------- Local Native Messaging Browser Sources & Live Web Sessions ----------
 
+    pub(crate) fn ingest_local_browser_batch(
+        &self,
+        source_id: &str,
+        browser_family: &str,
+        name: &str,
+        now_ms: i64,
+        through_at: i64,
+        records: &[IngestRecord],
+    ) -> rusqlite::Result<usize> {
+        // Serialize the lookup and both writes even if two native hosts start together.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut persisted = 0;
+        for rec in records {
+            if let IngestRecord::WebVisit {
+                visited_at,
+                domain,
+                url,
+                origin_kind,
+                origin_visit_id,
+                record_id,
+                title,
+            } = rec
+            {
+                // A reinstall changes source_id and record_id, but reimports the same
+                // browser visits. Seek idx_cached_visits_time, never scan the backfill.
+                let mut lookup = tx.prepare_cached(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM cached_web_visits v
+                       WHERE v.visited_at = ?1 AND v.domain = ?2 AND v.url = ?3 AND v.origin_kind = ?4
+                         AND ((v.source_id = ?5 AND v.record_id = ?6 AND (v.title IS NOT NULL OR ?7 IS NULL))
+                           OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id = ?5 AND v.record_id <> ?6)
+                           OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id <> ?5
+                               AND EXISTS (SELECT 1 FROM local_browser_sources b
+                                           WHERE b.source_id = v.source_id AND b.browser_family = ?9)))
+                     )",
+                )?;
+                let replay: bool = lookup.query_row(
+                    params![
+                        visited_at,
+                        domain,
+                        url,
+                        origin_kind,
+                        source_id,
+                        record_id,
+                        title,
+                        origin_visit_id,
+                        browser_family
+                    ],
+                    |row| row.get(0),
+                )?;
+                if replay {
+                    continue;
+                }
+            }
+            Self::enqueue_pending_tx(&tx, Some(source_id), Some(browser_family), rec)?;
+            Self::insert_cached_record(
+                &tx,
+                source_id,
+                "windows",
+                Some(browser_family),
+                rec,
+                NameSource::Local,
+            )?;
+            persisted += 1;
+        }
+        Self::upsert_local_browser_source_tx(
+            &tx,
+            source_id,
+            browser_family,
+            name,
+            now_ms,
+            through_at,
+            persisted,
+        )?;
+        tx.commit()?;
+        Ok(persisted)
+    }
+
     pub fn upsert_local_browser_source(
         &self,
         source_id: &str,
@@ -1459,6 +1540,27 @@ impl LocalStore {
         ingested_delta: usize,
     ) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        Self::upsert_local_browser_source_tx(
+            &tx,
+            source_id,
+            browser_family,
+            name,
+            now_ms,
+            through_at,
+            ingested_delta,
+        )?;
+        tx.commit()
+    }
+
+    fn upsert_local_browser_source_tx(
+        tx: &rusqlite::Transaction<'_>,
+        source_id: &str,
+        browser_family: &str,
+        name: &str,
+        now_ms: i64,
+        through_at: i64,
+        ingested_delta: usize,
+    ) -> rusqlite::Result<()> {
         tx.execute(
             "INSERT INTO local_browser_sources
                (source_id, browser_family, name, first_linked_at, last_seen_at, last_through_at, total_ingested)
@@ -1482,7 +1584,6 @@ impl LocalStore {
             "INSERT OR IGNORE INTO sync_state (key, value) VALUES (?1, 'windows')",
             [format!("source_os:{source_id}")],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -2262,13 +2363,44 @@ impl LocalStore {
         origin_kind_filter: Option<u8>,
         limit: usize,
     ) -> rusqlite::Result<Vec<WebVisitRecord>> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        self.scan_web_visits(
+            from_ms,
+            to_ms,
+            query,
+            domain_filter,
+            origin_kind_filter,
+            |rec, matches| {
+                if matches {
+                    out.push(rec);
+                }
+                out.len() < limit
+            },
+        )?;
+        Ok(out)
+    }
+
+    // Keep non-matches visible to history grouping: a filtered-out navigation
+    // between two matching URLs still separates two genuine visits.
+    pub(crate) fn scan_web_visits(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        query: Option<&str>,
+        domain_filter: Option<&str>,
+        origin_kind_filter: Option<u8>,
+        mut consume: impl FnMut(WebVisitRecord, bool) -> bool,
+    ) -> rusqlite::Result<bool> {
         // Uses idx_cached_visits_time (visited_at DESC, domain) for O(log N) reverse chronological seek!
         let mut stmt = self.conn.prepare_cached(
             "SELECT record_id, source_id, url, domain, title, visited_at, origin_kind, origin_visit_id
              FROM cached_web_visits
              WHERE visited_at >= ?1 AND visited_at < ?2
                AND (?3 IS NULL OR origin_kind = ?3)
-             ORDER BY visited_at DESC",
+             ORDER BY visited_at DESC, domain, source_id, record_id",
         )?;
         let q_lower = query
             .map(|s| s.trim().to_lowercase())
@@ -2277,7 +2409,6 @@ impl LocalStore {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut out = Vec::new();
         for row in stmt.query_map(params![from_ms, to_ms, origin_kind_filter], |r| {
             Ok(WebVisitRecord {
                 record_id: r.get(0)?,
@@ -2291,24 +2422,20 @@ impl LocalStore {
             })
         })? {
             let rec = row?;
-            if let Some(ref d) = d_lower {
+            let matches_domain = d_lower.as_ref().is_none_or(|d| {
                 let rd = rec.domain.to_ascii_lowercase();
-                if rd != *d && !rd.ends_with(&format!(".{d}")) {
-                    continue;
-                }
-            }
-            if let Some(ref q) = q_lower {
-                let hay_title = rec.title.as_deref().unwrap_or("").to_lowercase();
-                if !url_text_matches_query(&rec.url, q) && !hay_title.contains(q) {
-                    continue;
-                }
-            }
-            out.push(rec);
-            if out.len() >= limit {
-                break;
+                rd == *d || rd.ends_with(&format!(".{d}"))
+            });
+            let matches = matches_domain
+                && q_lower.as_ref().is_none_or(|q| {
+                    let hay_title = rec.title.as_deref().unwrap_or("").to_lowercase();
+                    url_text_matches_query(&rec.url, q) || hay_title.contains(q)
+                });
+            if !consume(rec, matches) {
+                return Ok(false);
             }
         }
-        Ok(out)
+        Ok(true)
     }
 
     pub fn query_titled_app_sessions(
