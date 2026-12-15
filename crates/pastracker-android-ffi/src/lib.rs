@@ -8,7 +8,7 @@ use jni::JNIEnv;
 
 use pastracker_core::analytics::{
     compute_activity_timeline, compute_apps_sites_view, compute_entity_detail,
-    logical_date_for_utc, parse_tz, search_unified_history,
+    compute_entity_detail_for_period, logical_date_for_utc, parse_tz, search_unified_history,
 };
 use pastracker_core::android_events::AndroidUsageStateMachine;
 use pastracker_core::cf_analytics::{
@@ -16,9 +16,10 @@ use pastracker_core::cf_analytics::{
     load_monitor_config, parse_graphql_usage_response, save_cached_usage_report,
     save_monitor_config, should_refresh_usage_cache, CF_USAGE_UI_CACHE_TTL_MS,
 };
-use pastracker_core::id::deterministic_record_id;
+use pastracker_core::id::{deterministic_record_id, new_uuid_v4};
 use pastracker_core::models::{
-    CoverageUpdate, DeviceScope, IngestRecord, UnifiedHistorySearchResponse,
+    CategoryDef, CategoryRole, CoverageUpdate, DeviceScope, IngestRecord,
+    UnifiedHistorySearchResponse,
 };
 use pastracker_core::psta::verify_psta_sha256;
 use pastracker_core::sync::{normalize_cloud_base_url, SansIoSync};
@@ -412,6 +413,122 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeListC
     to_jstring(&mut env, &out)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeUpsertCategoryJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    id: JString,
+    name: JString,
+    subtitle: JString,
+    color_hex: JString,
+    role: JString,
+    sort_order: jint,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let id_opt = read_opt_jstr(&mut env, &id);
+    let name_s = read_jstr(&mut env, &name);
+    let subtitle_s = read_jstr(&mut env, &subtitle);
+    let color_s = read_jstr(&mut env, &color_hex);
+    let role_opt = read_opt_jstr(&mut env, &role);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(existing) = store.list_categories() else {
+        return to_jstring(&mut env, "");
+    };
+    let resolved_id = id_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cat_{}", &new_uuid_v4()[..8]));
+    let existing_cat = existing.iter().find(|c| c.id == resolved_id);
+    let next_order = if sort_order >= 0 {
+        sort_order
+    } else {
+        existing_cat
+            .map(|c| c.sort_order)
+            .unwrap_or_else(|| existing.iter().map(|c| c.sort_order).max().unwrap_or(0) + 1)
+    };
+    let resolved_role = role_opt
+        .as_deref()
+        .map(CategoryRole::parse)
+        .or_else(|| existing_cat.map(|c| c.role))
+        .unwrap_or(CategoryRole::Neutral);
+    let def = CategoryDef {
+        id: resolved_id,
+        name: name_s,
+        subtitle: subtitle_s,
+        color_hex: color_s,
+        role: resolved_role,
+        sort_order: next_order,
+        is_system: existing_cat.map(|c| c.is_system).unwrap_or(false),
+    };
+    if store.upsert_category(&def, now_ms).is_err() {
+        return to_jstring(&mut env, "");
+    }
+    let out = store
+        .list_categories()
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| "[]".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeDeleteCategoryJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    category_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let cid = read_jstr(&mut env, &category_id);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    if store.delete_category(&cid, now_ms).is_err() {
+        return to_jstring(&mut env, "");
+    }
+    let out = store
+        .list_categories()
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| "[]".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeReorderCategoriesJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    ordered_ids_json: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let raw_ids = read_jstr(&mut env, &ordered_ids_json);
+    let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw_ids) else {
+        return to_jstring(&mut env, "");
+    };
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "");
+    };
+    if store.reorder_categories(&ids, now_ms).is_err() {
+        return to_jstring(&mut env, "");
+    }
+    let out = store
+        .list_categories()
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| "[]".to_string());
+    to_jstring(&mut env, &out)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetAppsSitesViewJson(
     mut env: JNIEnv,
@@ -467,6 +584,214 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetEn
         .and_then(|vm| serde_json::to_string(&vm).ok())
         .unwrap_or_else(|| "null".to_string());
     to_jstring(&mut env, &out)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetEntityDetailForPeriodJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    entity_key: JString,
+    anchor_date: JString,
+    period: JString,
+    day_cutoff_hour: jint,
+    scope: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &entity_key);
+    let date_opt = read_opt_jstr(&mut env, &anchor_date);
+    let period_s = read_opt_jstr(&mut env, &period).unwrap_or_else(|| "all".to_string());
+    let scope_s = read_jstr(&mut env, &scope);
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let date = resolve_date(date_opt, cutoff, now_ms);
+
+    let out = LocalStore::open(&path)
+        .and_then(|s| {
+            compute_entity_detail_for_period(
+                &s,
+                &key,
+                date,
+                &period_s,
+                tz,
+                cutoff,
+                parse_scope(&scope_s),
+            )
+        })
+        .ok()
+        .flatten()
+        .and_then(|vm| serde_json::to_string(&vm).ok())
+        .unwrap_or_else(|| "null".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeUpdateEntityMeta(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    entity_type: JString,
+    key: JString,
+    display_name: JString,
+    category: jint,
+    category_id: JString,
+    brand_color: JString,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let et = read_jstr(&mut env, &entity_type);
+    let k = read_jstr(&mut env, &key);
+    let name_opt = read_opt_jstr(&mut env, &display_name);
+    let cat_id_opt = read_opt_jstr(&mut env, &category_id);
+    let color_opt = read_opt_jstr(&mut env, &brand_color);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    if store
+        .upsert_entity_meta(
+            &et,
+            &k,
+            Some("android"),
+            name_opt.as_deref(),
+            category.clamp(0, 3) as u8,
+            cat_id_opt.as_deref(),
+            color_opt.as_deref(),
+            now_ms,
+        )
+        .is_ok()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSetAppName(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    key: JString,
+    name: JString,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let k = read_jstr(&mut env, &key);
+    let name_opt = read_opt_jstr(&mut env, &name);
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "DB open error");
+    };
+    match store.set_app_custom_name(&k, name_opt.as_deref(), now_ms) {
+        Ok(()) => to_jstring(&mut env, ""),
+        Err(err) => to_jstring(&mut env, &err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearchUnifiedHistoryLocalV2Json(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    query: JString,
+    kind: JString,
+    domain: JString,
+    days: jint,
+    origin_kind: jint,
+    day_cutoff_hour: jint,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let q = read_jstr(&mut env, &query);
+    let k = read_jstr(&mut env, &kind);
+    let dom = read_opt_jstr(&mut env, &domain);
+    let origin = if origin_kind >= 0 {
+        Some(origin_kind as u8)
+    } else {
+        None
+    };
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let from_ms = if days <= 0 {
+        0
+    } else {
+        now_ms - (days.clamp(1, 3_650) as i64) * 86_400_000
+    };
+    let tz = parse_tz("Asia/Tokyo");
+
+    let out = LocalStore::open(&path)
+        .and_then(|s| {
+            search_unified_history(
+                &s,
+                from_ms,
+                now_ms + 60_000,
+                Some(&q),
+                dom.as_deref(),
+                &k,
+                origin,
+                tz,
+                cutoff,
+                200,
+            )
+        })
+        .ok()
+        .map(|items| UnifiedHistorySearchResponse {
+            items,
+            r2_partitions_scanned: 0,
+        })
+        .and_then(|resp| serde_json::to_string(&resp).ok())
+        .unwrap_or_else(|| "{\"items\":[],\"r2_partitions_scanned\":0}".to_string());
+    to_jstring(&mut env, &out)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildCloudHistorySearchUrlV2(
+    mut env: JNIEnv,
+    _class: JClass,
+    master_key: JString,
+    base_url: JString,
+    from_ms: jlong,
+    to_ms: jlong,
+    kind: JString,
+    query: JString,
+    domain: JString,
+    origin_kind: jint,
+    limit: jint,
+) -> jstring {
+    let mk = read_jstr(&mut env, &master_key);
+    let base = read_jstr(&mut env, &base_url);
+    let k = read_jstr(&mut env, &kind);
+    let q = read_jstr(&mut env, &query);
+    let dom = read_opt_jstr(&mut env, &domain);
+    let origin = if origin_kind >= 0 {
+        Some(origin_kind as u8)
+    } else {
+        None
+    };
+    let Ok(keyring) = E2eeKeyring::from_secret(&mk) else {
+        return to_jstring(&mut env, "");
+    };
+    let Some(norm_base) = normalize_cloud_base_url(&base) else {
+        return to_jstring(&mut env, "");
+    };
+    let skip_r2 = q.trim().is_empty() && dom.is_none();
+    let url = SansIoSync::build_cloud_history_search_url_v2(
+        &keyring,
+        &norm_base,
+        from_ms,
+        to_ms,
+        &k,
+        Some(&q),
+        dom.as_deref(),
+        origin,
+        limit.clamp(1, 250) as usize,
+        true,
+        skip_r2,
+    );
+    to_jstring(&mut env, &url)
 }
 
 #[unsafe(no_mangle)]
@@ -1065,6 +1390,69 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePutCa
     } else {
         0
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeMergeCloudHistoryWithCachedPstaV2Json(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    master_key: JString,
+    resp_json: JString,
+    from_ms: jlong,
+    to_ms: jlong,
+    kind: JString,
+    query: JString,
+    domain: JString,
+    origin_kind: jint,
+    day_cutoff_hour: jint,
+    limit: jint,
+    now_ms: jlong,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let mk = read_jstr(&mut env, &master_key);
+    let resp = read_jstr(&mut env, &resp_json);
+    let k = read_jstr(&mut env, &kind);
+    let q = read_jstr(&mut env, &query);
+    let dom = read_opt_jstr(&mut env, &domain);
+    let origin = if origin_kind >= 0 {
+        Some(origin_kind as u8)
+    } else {
+        None
+    };
+    let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
+    let tz = parse_tz("Asia/Tokyo");
+    let Ok(store) = LocalStore::open(&path) else {
+        return to_jstring(&mut env, "{\"items\":[],\"r2_partitions_scanned\":0}");
+    };
+    let keyring = E2eeKeyring::from_secret(&mk).ok();
+    let manifests = SansIoSync::extract_matched_manifests_from_search_response(&resp);
+    let mut cold_blobs = Vec::with_capacity(manifests.len());
+    for m in &manifests {
+        if let Ok(Some(blob)) = store.get_cached_psta_blob(&m.manifest_id, &m.sha256_hex, now_ms) {
+            cold_blobs.push(blob);
+        }
+    }
+    let out = SansIoSync::merge_and_enrich_cloud_history_with_psta(
+        &store,
+        keyring.as_ref(),
+        Some(&resp),
+        &cold_blobs,
+        from_ms,
+        to_ms,
+        &k,
+        Some(&q),
+        dom.as_deref(),
+        origin,
+        tz,
+        cutoff,
+        limit.clamp(1, 250) as usize,
+    )
+    .ok()
+    .and_then(|r| serde_json::to_string(&r).ok())
+    .unwrap_or_else(|| "{\"items\":[],\"r2_partitions_scanned\":0}".to_string());
+    to_jstring(&mut env, &out)
 }
 
 #[allow(clippy::too_many_arguments)]

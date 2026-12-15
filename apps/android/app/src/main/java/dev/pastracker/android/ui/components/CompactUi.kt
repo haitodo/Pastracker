@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,14 +35,16 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
 import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 
-internal val PanelShape = RoundedCornerShape(8.dp)
-internal val ControlShape = RoundedCornerShape(6.dp)
+internal val PanelShape = RoundedCornerShape(10.dp)
+internal val ControlShape = RoundedCornerShape(7.dp)
+internal val PillShape = RoundedCornerShape(999.dp)
 
 @Composable
 internal fun CompactPanel(
@@ -50,13 +53,21 @@ internal fun CompactPanel(
 ) {
     val colors = LocalPastrackerColors.current
     Column(
-        modifier = Modifier.fillMaxWidth().background(colors.card, PanelShape)
-            .border(1.dp, colors.borderSubtle, PanelShape).padding(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.card, PanelShape)
+            .border(1.dp, colors.borderSubtle, PanelShape)
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (title != null) {
-            Text(title, fontFamily = SansFont, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary)
+            Text(
+                title,
+                fontFamily = SansFont,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+            )
         }
         content()
     }
@@ -72,38 +83,60 @@ internal fun CompactAction(
     outlined: Boolean = false,
     highlighted: Boolean = false,
     warning: Boolean = false,
+    danger: Boolean = false,
+    compactTouch: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPastrackerColors.current
     val foreground = when {
-        !enabled -> colors.textMuted.copy(alpha = 0.65f)
+        !enabled -> colors.textMuted.copy(alpha = 0.55f)
+        danger -> colors.statusDanger
         warning -> colors.devAndroidText
         highlighted -> colors.stampText
         else -> colors.textSecondary
     }
     val background = when {
+        danger -> colors.statusDanger.copy(alpha = 0.14f)
         warning -> colors.devAndroidSoft
         highlighted -> colors.stampSoft
         outlined -> colors.card
         else -> Color.Transparent
     }
-    val outline = if (outlined) Modifier.border(1.dp, colors.borderStrong, ControlShape) else Modifier
+    val outline = when {
+        danger -> Modifier.border(1.dp, colors.statusDanger.copy(alpha = 0.45f), ControlShape)
+        outlined -> Modifier.border(1.dp, colors.borderStrong, ControlShape)
+        else -> Modifier
+    }
+    val minTouch = if (compactTouch) 36.dp else 44.dp
     Box(
-        modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).clip(ControlShape)
+        modifier
+            .defaultMinSize(minWidth = minTouch, minHeight = minTouch)
+            .clip(ControlShape)
             .semantics { if (label == null && description != null) contentDescription = description }
             .clickable(enabled = enabled, onClickLabel = description, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            Modifier.defaultMinSize(minWidth = 32.dp, minHeight = 32.dp)
-                .background(background, ControlShape).then(outline)
-                .padding(horizontal = if (label != null) 9.dp else 4.dp),
+            Modifier
+                .defaultMinSize(minWidth = 30.dp, minHeight = 30.dp)
+                .background(background, ControlShape)
+                .then(outline)
+                .padding(horizontal = if (label != null) 9.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
         ) {
-            if (icon != null) OutlineIcon(icon, foreground)
-            if (label != null) Text(label, fontFamily = SansFont, fontSize = 12.sp, fontWeight = FontWeight.Medium,
-                color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (icon != null) OutlineIcon(icon, foreground, Modifier.size(15.dp))
+            if (label != null) {
+                Text(
+                    label,
+                    fontFamily = SansFont,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = foreground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -114,28 +147,52 @@ internal fun <T> CompactSegments(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    height: Dp = 32.dp,
+    dotColor: ((T) -> Color?)? = null,
 ) {
     val colors = LocalPastrackerColors.current
-    Box(modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.fillMaxWidth().height(32.dp).background(colors.well, ControlShape)
-            .border(1.dp, colors.borderSubtle, ControlShape))
+    Box(modifier.heightIn(min = maxOf(height, 36.dp)), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(height)
+                .background(colors.well, ControlShape)
+                .border(1.dp, colors.borderSubtle, ControlShape),
+        )
         Row(Modifier.fillMaxWidth().selectableGroup()) {
             options.forEach { (value, label) ->
                 val active = value == selected
                 Box(
-                    Modifier.weight(1f).heightIn(min = 48.dp).clip(ControlShape)
+                    Modifier
+                        .weight(1f)
+                        .heightIn(min = maxOf(height, 36.dp))
+                        .clip(ControlShape)
                         .selectable(active, role = Role.Tab) { onSelect(value) }
-                        .padding(horizontal = 3.dp),
+                        .padding(horizontal = 2.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        Modifier.fillMaxWidth().heightIn(min = 26.dp)
-                            .background(if (active) colors.stampSoft else Color.Transparent, ControlShape),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(height - 6.dp)
+                            .background(if (active) colors.stampSoft else Color.Transparent, ControlShape)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                     ) {
-                        Text(label, fontFamily = SansFont, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                        val dot = dotColor?.invoke(value)
+                        if (dot != null) {
+                            Box(Modifier.size(6.dp).background(dot, CircleShape))
+                        }
+                        Text(
+                            label,
+                            fontFamily = SansFont,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (active) colors.stampText else colors.textSecondary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -153,93 +210,247 @@ internal fun CompactListRow(
 ) {
     val colors = LocalPastrackerColors.current
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 46.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         leading?.invoke()
         Column(Modifier.weight(1f)) {
-            Text(title, color = colors.textPrimary, fontFamily = SansFont, fontSize = 13.sp,
-                fontWeight = FontWeight.Medium, maxLines = if (expanded) Int.MAX_VALUE else 2,
-                overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = colors.textSecondary, fontFamily = SansFont, fontSize = 11.sp,
-                maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                title,
+                color = colors.textPrimary,
+                fontFamily = SansFont,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                subtitle,
+                color = colors.textSecondary,
+                fontFamily = SansFont,
+                fontSize = 11.sp,
+                maxLines = if (expanded) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-        if (value != null) Text(value, color = colors.textPrimary, fontFamily = MonoFont,
-            fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        if (value != null) {
+            Text(
+                value,
+                color = colors.textPrimary,
+                fontFamily = MonoFont,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }
 
-internal enum class AppIcon { Timeline, Apps, Web, Settings, Previous, Next, Refresh, Pause, Play, Search }
+internal enum class AppIcon {
+    Timeline,
+    Apps,
+    Web,
+    Settings,
+    Previous,
+    Next,
+    Back,
+    Close,
+    Refresh,
+    Pause,
+    Play,
+    Search,
+    ZoomIn,
+    ZoomOut,
+    Sliders,
+    Check,
+    Copy,
+    ExternalLink,
+    Sun,
+    Moon,
+    ArrowUp,
+    ArrowDown,
+    Fit,
+}
 
 @Composable
 internal fun OutlineIcon(icon: AppIcon, tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
     Canvas(modifier) {
         val unit = size.minDimension / 24f
-        val stroke = 1.7f * unit
-        fun point(x: Int, y: Int) = Offset(x * unit, y * unit)
-        fun line(x1: Int, y1: Int, x2: Int, y2: Int) =
-            drawLine(tint, point(x1, y1), point(x2, y2), stroke, StrokeCap.Round)
-        fun ring(x: Int, y: Int, radius: Int) =
-            drawCircle(tint, radius * unit, point(x, y), style = Stroke(stroke))
-        fun box(x: Int, y: Int, width: Int, height: Int) = drawRoundRect(
-            tint, point(x, y), Size(width * unit, height * unit), CornerRadius(2 * unit), style = Stroke(stroke),
+        val stroke = 1.75f * unit
+        fun pt(x: Float, y: Float) = Offset(x * unit, y * unit)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) =
+            drawLine(tint, pt(x1, y1), pt(x2, y2), stroke, StrokeCap.Round)
+        fun ring(x: Float, y: Float, radius: Float) =
+            drawCircle(tint, radius * unit, pt(x, y), style = Stroke(stroke))
+        fun box(x: Float, y: Float, width: Float, height: Float) = drawRoundRect(
+            tint,
+            pt(x, y),
+            Size(width * unit, height * unit),
+            CornerRadius(2.2f * unit),
+            style = Stroke(stroke),
         )
 
         when (icon) {
             AppIcon.Timeline -> {
-                ring(12, 12, 9)
-                line(12, 7, 12, 12)
-                line(12, 12, 16, 14)
+                ring(12f, 12f, 9f)
+                line(12f, 7f, 12f, 12f)
+                line(12f, 12f, 16f, 14f)
             }
             AppIcon.Apps -> {
-                box(3, 3, 7, 7)
-                box(14, 3, 7, 7)
-                box(3, 14, 7, 7)
-                box(14, 14, 7, 7)
+                box(3f, 3f, 7f, 7f)
+                box(14f, 3f, 7f, 7f)
+                box(3f, 14f, 7f, 7f)
+                box(14f, 14f, 7f, 7f)
             }
             AppIcon.Web -> {
-                box(3, 4, 18, 16)
-                line(3, 9, 21, 9)
-                line(7, 14, 16, 14)
-                line(7, 17, 12, 17)
+                box(3f, 4f, 18f, 16f)
+                line(3f, 9f, 21f, 9f)
+                line(7f, 14f, 16f, 14f)
+                line(7f, 17f, 12f, 17f)
             }
             AppIcon.Settings -> {
-                line(4, 6, 8, 6)
-                ring(10, 6, 2)
-                line(12, 6, 20, 6)
-                line(4, 12, 14, 12)
-                ring(16, 12, 2)
-                line(18, 12, 20, 12)
-                line(4, 18, 6, 18)
-                ring(8, 18, 2)
-                line(10, 18, 20, 18)
+                // Gear / cog outline matching desktop settings icon
+                ring(12f, 12f, 3.2f)
+                ring(12f, 12f, 7.2f)
+                line(12f, 2.5f, 12f, 4.8f)
+                line(12f, 19.2f, 12f, 21.5f)
+                line(2.5f, 12f, 4.8f, 12f)
+                line(19.2f, 12f, 21.5f, 12f)
+                line(5.3f, 5.3f, 6.9f, 6.9f)
+                line(17.1f, 17.1f, 18.7f, 18.7f)
+                line(18.7f, 5.3f, 17.1f, 6.9f)
+                line(6.9f, 17.1f, 5.3f, 18.7f)
+            }
+            AppIcon.Sliders -> {
+                line(4f, 6f, 8f, 6f)
+                ring(10f, 6f, 2f)
+                line(12f, 6f, 20f, 6f)
+                line(4f, 12f, 14f, 12f)
+                ring(16f, 12f, 2f)
+                line(18f, 12f, 20f, 12f)
+                line(4f, 18f, 6f, 18f)
+                ring(8f, 18f, 2f)
+                line(10f, 18f, 20f, 18f)
             }
             AppIcon.Previous -> {
-                line(14, 6, 8, 12)
-                line(8, 12, 14, 18)
+                line(14f, 6f, 8f, 12f)
+                line(8f, 12f, 14f, 18f)
             }
             AppIcon.Next -> {
-                line(10, 6, 16, 12)
-                line(16, 12, 10, 18)
+                line(10f, 6f, 16f, 12f)
+                line(16f, 12f, 10f, 18f)
+            }
+            AppIcon.Back -> {
+                line(19f, 12f, 5f, 12f)
+                line(11f, 6f, 5f, 12f)
+                line(5f, 12f, 11f, 18f)
+            }
+            AppIcon.Close -> {
+                line(6f, 6f, 18f, 18f)
+                line(18f, 6f, 6f, 18f)
             }
             AppIcon.Refresh -> {
-                drawArc(tint, 0f, 310f, false, point(4, 4), Size(16 * unit, 16 * unit), style = Stroke(stroke))
-                line(20, 4, 20, 10)
-                line(14, 10, 20, 10)
+                drawArc(
+                    tint,
+                    startAngle = -35f,
+                    sweepAngle = 295f,
+                    useCenter = false,
+                    topLeft = pt(4.5f, 4.5f),
+                    size = Size(15 * unit, 15 * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                line(19.5f, 4.5f, 19.5f, 9.5f)
+                line(14.5f, 9.5f, 19.5f, 9.5f)
             }
             AppIcon.Pause -> {
-                line(9, 6, 9, 18)
-                line(15, 6, 15, 18)
+                line(9f, 6f, 9f, 18f)
+                line(15f, 6f, 15f, 18f)
             }
             AppIcon.Play -> {
-                line(8, 5, 18, 12)
-                line(18, 12, 8, 19)
-                line(8, 19, 8, 5)
+                line(8f, 5f, 18f, 12f)
+                line(18f, 12f, 8f, 19f)
+                line(8f, 19f, 8f, 5f)
             }
             AppIcon.Search -> {
-                ring(10, 10, 6)
-                line(15, 15, 20, 20)
+                ring(10.5f, 10.5f, 6f)
+                line(15.2f, 15.2f, 20f, 20f)
+            }
+            AppIcon.ZoomIn -> {
+                ring(10.5f, 10.5f, 6.2f)
+                line(15.3f, 15.3f, 20f, 20f)
+                line(8f, 10.5f, 13f, 10.5f)
+                line(10.5f, 8f, 10.5f, 13f)
+            }
+            AppIcon.ZoomOut -> {
+                ring(10.5f, 10.5f, 6.2f)
+                line(15.3f, 15.3f, 20f, 20f)
+                line(8f, 10.5f, 13f, 10.5f)
+            }
+            AppIcon.Check -> {
+                line(5f, 12.5f, 9.5f, 17f)
+                line(9.5f, 17f, 19f, 7f)
+            }
+            AppIcon.Copy -> {
+                box(9f, 9f, 11f, 11f)
+                line(5f, 15f, 5f, 5f)
+                line(5f, 5f, 15f, 5f)
+            }
+            AppIcon.ExternalLink -> {
+                line(14f, 4f, 20f, 4f)
+                line(20f, 4f, 20f, 10f)
+                line(10f, 14f, 20f, 4f)
+                line(19f, 14f, 19f, 19f)
+                line(19f, 19f, 5f, 19f)
+                line(5f, 19f, 5f, 5f)
+                line(5f, 5f, 10f, 5f)
+            }
+            AppIcon.Sun -> {
+                ring(12f, 12f, 4f)
+                line(12f, 2.5f, 12f, 4.5f)
+                line(12f, 19.5f, 12f, 21.5f)
+                line(2.5f, 12f, 4.5f, 12f)
+                line(19.5f, 12f, 21.5f, 12f)
+                line(5.2f, 5.2f, 6.8f, 6.8f)
+                line(17.2f, 17.2f, 18.8f, 18.8f)
+                line(18.8f, 5.2f, 17.2f, 6.8f)
+                line(6.8f, 17.2f, 5.2f, 18.8f)
+            }
+            AppIcon.Moon -> {
+                drawArc(
+                    tint,
+                    startAngle = 30f,
+                    sweepAngle = 250f,
+                    useCenter = false,
+                    topLeft = pt(4.5f, 4.5f),
+                    size = Size(15 * unit, 15 * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                line(16.5f, 17.2f, 11.5f, 12f)
+                line(11.5f, 12f, 14.5f, 5.5f)
+            }
+            AppIcon.ArrowUp -> {
+                line(12f, 18f, 12f, 6f)
+                line(7f, 11f, 12f, 6f)
+                line(17f, 11f, 12f, 6f)
+            }
+            AppIcon.ArrowDown -> {
+                line(12f, 6f, 12f, 18f)
+                line(7f, 13f, 12f, 18f)
+                line(17f, 13f, 12f, 18f)
+            }
+            AppIcon.Fit -> {
+                line(4f, 9f, 4f, 4f)
+                line(4f, 4f, 9f, 4f)
+                line(20f, 9f, 20f, 4f)
+                line(20f, 4f, 15f, 4f)
+                line(4f, 15f, 4f, 20f)
+                line(4f, 20f, 9f, 20f)
+                line(20f, 15f, 20f, 20f)
+                line(20f, 20f, 15f, 20f)
             }
         }
     }

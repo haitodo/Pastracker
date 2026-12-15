@@ -7,8 +7,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,16 +23,21 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
+import dev.pastracker.android.ui.theme.SansFont
+import dev.pastracker.android.ui.theme.initialsFor
+import dev.pastracker.android.ui.theme.mixColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private object AppIconBitmapCache {
-    private val cache = LruCache<String, ImageBitmap>(64)
+    private val cache = LruCache<String, ImageBitmap>(96)
     private val misses = HashSet<String>()
 
     @Synchronized
@@ -49,9 +54,14 @@ private object AppIconBitmapCache {
 
     @Synchronized
     fun markMiss(key: String) {
-        if (misses.size < 256) {
+        if (misses.size < 384) {
             misses.add(key)
         }
+    }
+
+    @Synchronized
+    fun clearMisses() {
+        misses.clear()
     }
 
     fun loadOrExtract(context: Context, entityKey: String): ImageBitmap? {
@@ -80,10 +90,15 @@ private object AppIconBitmapCache {
     }
 }
 
+internal fun refreshCachedAppIcons() {
+    AppIconBitmapCache.clearMisses()
+}
+
 @Composable
 internal fun AppEntityBadge(
     entityKey: String?,
     brandColor: Color,
+    displayName: String = "",
     size: Dp = 22.dp,
     fallbackDotSize: Dp = 8.dp,
 ) {
@@ -99,6 +114,8 @@ internal fun AppEntityBadge(
         }
     }
 
+    val radius = maxOf(4.dp, size * 0.24f)
+    val shape = RoundedCornerShape(radius)
     val currentIcon = icon
     if (currentIcon != null) {
         Image(
@@ -107,11 +124,29 @@ internal fun AppEntityBadge(
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(size)
-                .clip(RoundedCornerShape(maxOf(4.dp, size * 0.24f))),
+                .clip(shape),
         )
     } else {
-        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(fallbackDotSize).background(brandColor, CircleShape))
+        val label = displayName.ifBlank { entityKey.orEmpty().substringAfterLast(':').removePrefix("www.") }
+        val monogram = initialsFor(label)
+        val badgeBg = mixColor(Color(0xFF0F172A), brandColor, 0.84f)
+        val fontSp = maxOf(7.5f, size.value * 0.42f).sp
+        Box(
+            Modifier
+                .size(size)
+                .clip(shape)
+                .background(badgeBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = monogram,
+                color = Color.White,
+                fontFamily = SansFont,
+                fontSize = fontSp,
+                lineHeight = fontSp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
         }
     }
 }

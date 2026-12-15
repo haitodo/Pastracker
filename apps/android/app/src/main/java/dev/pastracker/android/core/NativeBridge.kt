@@ -57,6 +57,29 @@ object NativeBridge {
 
     external fun nativeListCategoriesJson(dbPath: String): String
 
+    external fun nativeUpsertCategoryJson(
+        dbPath: String,
+        id: String?,
+        name: String,
+        subtitle: String,
+        colorHex: String,
+        role: String?,
+        sortOrder: Int,
+        nowMs: Long,
+    ): String
+
+    external fun nativeDeleteCategoryJson(
+        dbPath: String,
+        categoryId: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeReorderCategoriesJson(
+        dbPath: String,
+        orderedIdsJson: String,
+        nowMs: Long,
+    ): String
+
     external fun nativeGetAppsSitesViewJson(
         dbPath: String,
         anchorDate: String?,
@@ -73,6 +96,57 @@ object NativeBridge {
         dayCutoffHour: Int,
         scope: String,
         nowMs: Long,
+    ): String
+
+    external fun nativeGetEntityDetailForPeriodJson(
+        dbPath: String,
+        entityKey: String,
+        anchorDate: String?,
+        period: String?,
+        dayCutoffHour: Int,
+        scope: String,
+        nowMs: Long,
+    ): String
+
+    external fun nativeUpdateEntityMeta(
+        dbPath: String,
+        entityType: String,
+        key: String,
+        displayName: String?,
+        category: Int,
+        categoryId: String?,
+        brandColor: String?,
+        nowMs: Long,
+    ): Boolean
+
+    external fun nativeSetAppName(
+        dbPath: String,
+        key: String,
+        name: String?,
+        nowMs: Long,
+    ): String
+
+    external fun nativeSearchUnifiedHistoryLocalV2Json(
+        dbPath: String,
+        query: String,
+        kind: String,
+        domain: String?,
+        days: Int,
+        originKind: Int,
+        dayCutoffHour: Int,
+        nowMs: Long,
+    ): String
+
+    external fun nativeBuildCloudHistorySearchUrlV2(
+        masterKey: String,
+        baseUrl: String,
+        fromMs: Long,
+        toMs: Long,
+        kind: String,
+        query: String,
+        domain: String?,
+        originKind: Int,
+        limit: Int,
     ): String
 
     external fun nativeSearchUnifiedHistoryLocalJson(
@@ -198,6 +272,21 @@ object NativeBridge {
         blobBytes: ByteArray,
         nowMs: Long,
     ): Boolean
+
+    external fun nativeMergeCloudHistoryWithCachedPstaV2Json(
+        dbPath: String,
+        masterKey: String,
+        respJson: String,
+        fromMs: Long,
+        toMs: Long,
+        kind: String,
+        query: String,
+        domain: String?,
+        originKind: Int,
+        dayCutoffHour: Int,
+        limit: Int,
+        nowMs: Long,
+    ): String
 
     external fun nativeMergeCloudHistoryWithCachedPstaJson(
         dbPath: String,

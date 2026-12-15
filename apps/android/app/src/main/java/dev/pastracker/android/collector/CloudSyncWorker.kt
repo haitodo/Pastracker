@@ -242,69 +242,55 @@ class CloudSyncWorker(
             kind: String,
             days: Int,
             dayCutoffHour: Int,
+            domain: String? = null,
+            originKind: Int = -1,
         ): JSONObject {
             val nowMs = System.currentTimeMillis()
             val dbPath = PastrackerApplication.dbPath(context)
             val useCloud = days <= 0 || days > 30
+            fun searchLocal(): JSONObject = runCatching {
+                JSONObject(
+                    NativeBridge.nativeSearchUnifiedHistoryLocalV2Json(
+                        dbPath,
+                        query,
+                        kind,
+                        domain,
+                        days,
+                        originKind,
+                        dayCutoffHour,
+                        nowMs,
+                    ),
+                )
+            }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+
             if (!useCloud) {
-                return runCatching {
-                    JSONObject(
-                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
-                            dbPath,
-                            query,
-                            kind,
-                            days,
-                            dayCutoffHour,
-                            nowMs,
-                        ),
-                    )
-                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+                return searchLocal()
             }
 
             val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
             val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
             val appSyncToken = KeystoreVault.loadSecret(context, "app_sync_token")?.takeIf { it.isNotBlank() }
             if (rawEndpoint == null || appSyncToken == null) {
-                return runCatching {
-                    JSONObject(
-                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
-                            dbPath,
-                            query,
-                            kind,
-                            days,
-                            dayCutoffHour,
-                            nowMs,
-                        ),
-                    )
-                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+                return searchLocal()
             }
 
             val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint)
             val masterKey = loadOrInitMasterKey(context)
             val fromMs = if (days <= 0) 0L else nowMs - days.coerceIn(1, 3650).toLong() * 86_400_000L
             val toMs = nowMs + 60_000L
-            val searchUrl = NativeBridge.nativeBuildCloudHistorySearchUrl(
+            val searchUrl = NativeBridge.nativeBuildCloudHistorySearchUrlV2(
                 masterKey,
                 rawEndpoint,
                 fromMs,
                 toMs,
                 kind,
                 query,
-                160,
+                domain,
+                originKind,
+                200,
             )
             if (baseUrl.isEmpty() || searchUrl.isEmpty()) {
-                return runCatching {
-                    JSONObject(
-                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
-                            dbPath,
-                            query,
-                            kind,
-                            days,
-                            dayCutoffHour,
-                            nowMs,
-                        ),
-                    )
-                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
+                return searchLocal()
             }
 
             return runCatching {
@@ -317,16 +303,7 @@ class CloudSyncWorker(
                     if (!resp.isSuccessful) null else resp.body?.string()
                 }
                 if (respBody.isNullOrEmpty()) {
-                    JSONObject(
-                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
-                            dbPath,
-                            query,
-                            kind,
-                            days,
-                            dayCutoffHour,
-                            nowMs,
-                        ),
-                    )
+                    searchLocal()
                 } else {
                     // Stream & cache cold PSTA v1 blobs into 32 MB local SQLite LRU cache (0 ms Worker CPU!)
                     val manifestsArr = runCatching { JSONObject(respBody).optJSONArray("matched_manifests") }.getOrNull()
@@ -356,7 +333,7 @@ class CloudSyncWorker(
                     }
 
                     JSONObject(
-                        NativeBridge.nativeMergeCloudHistoryWithCachedPstaJson(
+                        NativeBridge.nativeMergeCloudHistoryWithCachedPstaV2Json(
                             dbPath,
                             masterKey,
                             respBody,
@@ -364,26 +341,15 @@ class CloudSyncWorker(
                             toMs,
                             kind,
                             query,
+                            domain,
+                            originKind,
                             dayCutoffHour,
-                            160,
+                            200,
                             nowMs,
                         ),
                     )
                 }
-            }.getOrElse {
-                runCatching {
-                    JSONObject(
-                        NativeBridge.nativeSearchUnifiedHistoryLocalJson(
-                            dbPath,
-                            query,
-                            kind,
-                            days,
-                            dayCutoffHour,
-                            nowMs,
-                        ),
-                    )
-                }.getOrElse { JSONObject().put("items", org.json.JSONArray()).put("r2_partitions_scanned", 0) }
-            }
+            }.getOrElse { searchLocal() }
         }
 
         fun getCachedCloudflareUsageReport(context: Context): JSONObject {
