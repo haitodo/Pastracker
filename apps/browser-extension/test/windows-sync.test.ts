@@ -80,6 +80,54 @@ afterEach(() => {
 });
 
 describe("Windows browser integration", () => {
+  it("normalizes known variants before queuing, preserving product, query, mode and page changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 1, 12));
+    const app = await startWorker();
+    const start = Date.now() - 45_000;
+    const urls = [
+      "https://www.amazon.co.jp/widget/dp/B012345678/ref=sr_1_2?sr=1-2",
+      "https://www.amazon.co.jp/widget/dp/B012345678/ref=sr_1_2?sr=1-2&th=1",
+      "https://www.amazon.co.jp/dp/B012345679?th=1",
+      "https://www.google.com/search?biw=100&q=a",
+      "https://www.google.com/search?q=a&biw=120&dpr=2",
+      "https://www.google.com/search?q=a&udm=2",
+      "https://www.google.com/search?q=b&udm=2",
+      "https://direct.sanwa.co.jp/outlet/123?page=3",
+      "https://direct.sanwa.co.jp/outlet/123?page=5",
+    ];
+    app.history.search.mockResolvedValueOnce(urls.map(url => ({ url, title: "Same title" })));
+    app.history.getVisits.mockImplementation(async ({url}) => {
+      const n = urls.indexOf(url);
+      return [{ visitId: String(100 + n), visitTime: start + 1000 * n, isLocal: true }];
+    });
+    await app.event("install");
+    const rows = app.send.mock.calls[0][1].records.sort((a, b) => a.visited_at - b.visited_at);
+    expect(rows.map(r => r.url)).toEqual([
+      "https://www.amazon.co.jp/dp/B012345678", "https://www.amazon.co.jp/dp/B012345679",
+      "https://www.google.com/search?q=a", ...urls.slice(5),
+    ]);
+  });
+
+  it("starts a new visit at the Windows logical day boundary, even across two harvests", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const boundary = new Date(2026, 5, 1, 6).getTime();
+    vi.setSystemTime(boundary);
+    const app = await startWorker();
+    app.send.mockImplementation((_name, payload, reply) => reply({
+      ok: true, accepted_count: payload.records.length, day_cutoff_hour: 6,
+    }));
+    app.history.search.mockResolvedValue([{ url: "https://example.org/page" }]);
+    app.history.getVisits.mockResolvedValue([
+      { visitId: "1", visitTime: boundary - 10000, isLocal: true },
+      { visitId: "2", visitTime: boundary, isLocal: true },
+    ]);
+    await app.event("install");
+    vi.setSystemTime(boundary + 10000);
+    await app.message("SYNC_NOW");
+    expect(app.send.mock.calls.map(c => c[1].records[0].origin_visit_id)).toEqual(["1", "2"]);
+  });
+
   it("collapses adjacent sanitized reloads in time order, keeping revisits, origins and pauses", async () => {
     const app = await startWorker({ synced_history_policy: "record_tagged" });
     const start = Date.now() - 200_000;

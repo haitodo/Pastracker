@@ -1042,6 +1042,55 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(chromeRec?.browser_tag).toBe(chromeTag);
   });
 
+  it("acknowledges browser backfills once across installs, scoped by device, browser and visit", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const post = (path: string, token: string, payload: unknown) =>
+      worker.fetch(new Request("https://app.example.com" + path, {
+        method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }), env);
+    const register = async (id: string) => {
+      const result = await post("/v1/admin/sources", appToken, {
+        device_id: "device-" + id, device_name: id, os: "windows", device_type: "desktop",
+        source_id: "windows-" + id, source_type: "windows_os", name: id,
+      });
+      return (await result.json() as { token_once: string }).token_once;
+    };
+    const win = await register("first");
+    const at = Date.now() - 120000;
+    const visit = (id: string, origin = "42", ms = at, path = "a", kind = 0) =>
+      keyring.encryptWebVisitRecord({
+        record_id: id, url: "https://example.org/" + path, domain: "example.org",
+        visited_at: ms, origin_visit_id: origin, origin_kind: kind,
+      });
+    const submit = async (token: string, source: string, batch: string, rows: ReturnType<typeof visit>[], browser = "edge") => {
+      const res = await post("/v1/ingest", token, {
+        schema_version: 3, batch_id: "batch-" + batch, source_id: "browser-" + source,
+        source_type: "browser_ext", browser_tag: keyring.browserTagHex(browser), records: rows,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ accepted_count: rows.length, rejected: [] });
+    };
+    const check = (n: number) => {
+      expect(raw.prepare("SELECT count(*) AS n FROM web_visits").get()).toMatchObject({ n });
+      expect(raw.prepare("SELECT hot_web_visits AS n FROM cloud_storage_state").get()).toMatchObject({ n });
+    };
+    await submit(win, "initial", "first", [visit("original")]);
+    const backfill = [visit("new-source"), visit("new-source-again"), visit("new-id", "43"),
+      visit("other-url", "42", at, "b"), visit("other-origin", "42", at, "a", 1),
+      visit("other-ms", "42", at + 1)];
+    await submit(win, "reinstalled", "second", backfill);
+    await submit(win, "reinstalled", "second", backfill);
+    check(5);
+    await submit(win, "reinstalled", "third", [visit("retry-with-new-record-id", "43")]);
+    check(5);
+    await submit(win, "chrome", "fourth", [visit("different-browser")], "chrome");
+    await submit(await register("second"), "other", "fifth", [visit("different-device")]);
+    check(7);
+    await submit(win, "initial", "sixth", [visit("missing1", ""), visit("missing2", "")]);
+    check(9);
+  });
+
   it("resumes a partially committed Windows v2 upload and exchanges deltas with Android v1", async () => {
     const { env, appToken, keyring } = await setupEnv();
     const now = Date.now();

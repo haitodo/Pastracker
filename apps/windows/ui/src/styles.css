@@ -3844,7 +3844,30 @@ input.activity-timeline-date {
 .history-badges {
   display: flex;
   justify-content: end;
+  align-items: center;
   gap: 4px;
+}
+
+.history-pages {
+  grid-column: 2 / -1;
+  min-width: 0;
+  margin: 0 0 4px;
+  padding: 0 0 0 10px;
+  border-left: 2px solid var(--border-subtle);
+  list-style: none;
+}
+
+.history-pages li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+}
+
+.history-pages .history-copy:hover .history-url {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .history-row .pill-btn {

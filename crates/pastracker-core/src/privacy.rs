@@ -305,6 +305,9 @@ impl PrivacyEngine {
             out_url.push('?');
             out_url.push_str(&kept_pairs.join("&"));
         }
+        if let std::borrow::Cow::Owned(clean) = crate::web_history::canonical_url(&out_url) {
+            out_url = clean;
+        }
         if !self.rules.defaults.strip_all_fragments {
             if let Some(frag) = parsed.fragment() {
                 out_url.push('#');

@@ -2092,8 +2092,8 @@ impl SansIoSync {
             }
         }
 
-        if include_web {
-            merged_web = history_visits(
+        let web_groups = if include_web {
+            history_visits(
                 store,
                 from_ms,
                 to_ms,
@@ -2105,8 +2105,10 @@ impl SansIoSync {
                 limit,
                 merged_web,
             )
-            .map_err(|e| e.to_string())?;
-        }
+            .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
 
         if include_app {
             let local_apps = store
@@ -2140,7 +2142,7 @@ impl SansIoSync {
 
         let items = enrich_history_search_items(
             store,
-            merged_web,
+            web_groups,
             merged_apps,
             query,
             from_ms,

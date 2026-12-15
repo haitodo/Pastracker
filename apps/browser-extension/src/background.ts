@@ -42,6 +42,7 @@ interface ExtensionSettings {
   e2ee_master_key: string;
   synced_history_policy: "exclude" | "record_tagged";
   initial_backfill_hours: number; // 0 | 24 (default) | 168
+  day_cutoff_hour: number;
   pause_started_at: number | null;
   pause_until: number | null;
   last_sync_at: number | null;
@@ -58,6 +59,7 @@ interface NativeHostResponse {
   ok: boolean;
   protocol_version?: number;
   host_version?: string;
+  day_cutoff_hour?: number;
   windows_source_id?: string | null;
   accepted_count?: number;
   persisted_count?: number;
@@ -144,6 +146,7 @@ async function loadSettings(): Promise<ExtensionSettings> {
     e2ee_master_key: cur?.e2ee_master_key ?? "",
     synced_history_policy: cur?.synced_history_policy ?? "exclude",
     initial_backfill_hours: cur?.initial_backfill_hours ?? 24,
+    day_cutoff_hour: cur?.day_cutoff_hour ?? 4,
     pause_started_at: cur?.pause_started_at ?? null,
     pause_until: cur?.pause_until ?? null,
     last_sync_at: cur?.last_sync_at ?? null,
@@ -186,6 +189,7 @@ async function applyNativeHostState(
   if (resp.host_version) {
     settings.native_host_version = resp.host_version;
   }
+  if (resp.day_cutoff_hour !== undefined) settings.day_cutoff_hour = resp.day_cutoff_hour;
   if (resp.pause_state) {
     const hp = resp.pause_state;
     if (hp.is_paused) {
@@ -549,9 +553,13 @@ async function harvestHistoryDiff(): Promise<number> {
   // so A → B → A survives, including when tracking parameters were stripped.
   candidates.sort((a, b) =>
     a.visited_at - b.visited_at || Number(a.origin_visit_id) - Number(b.origin_visit_id));
-  const uninterrupted = (from: number, to: number) =>
-    from <= to && to - from <= VISIT_GAP_MS &&
-    !pausedIntervals.some((p) => p.start_at <= to && p.end_at >= from);
+  const uninterrupted = (from: number, to: number) => {
+    if (from > to || to - from > VISIT_GAP_MS) return false;
+    const boundary = new Date(to);
+    boundary.setHours(settings.day_cutoff_hour, 0, 0, 0);
+    return !(from < boundary.getTime() && boundary.getTime() <= to) &&
+      !pausedIntervals.some((p) => p.start_at <= to && p.end_at >= from);
+  };
   let previous: HistoryVisit | undefined;
   let fingerprint: string | undefined;
   const rows: PendingLogRow[] = [];

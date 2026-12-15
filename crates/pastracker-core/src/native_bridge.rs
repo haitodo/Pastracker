@@ -64,6 +64,8 @@ pub struct NativeBridgeResponse {
     pub ok: bool,
     pub protocol_version: u32,
     pub host_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_cutoff_hour: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_source_id: Option<String>,
     pub accepted_count: usize,
@@ -84,6 +86,7 @@ impl NativeBridgeResponse {
             ok: false,
             protocol_version: NATIVE_BRIDGE_PROTOCOL_VERSION,
             host_version: env!("CARGO_PKG_VERSION").to_string(),
+            day_cutoff_hour: None,
             windows_source_id: None,
             accepted_count: 0,
             persisted_count: 0,
@@ -215,6 +218,8 @@ pub fn handle_native_bridge_request(
         .filter(|&ts| (host_now_ms - ts).abs() <= 60_000)
         .unwrap_or(host_now_ms);
     let win_sid = store.get_kv("windows_source_id")?;
+    let day_cutoff_hour = store.get_kv("day_cutoff_hour")?
+        .and_then(|v| v.parse::<u8>().ok()).filter(|h| *h <= 12).or(Some(4));
     if let Some(ref wsid) = win_sid {
         let _ = store.resume_if_due_or_manual(wsid, "windows", now_ms, false);
     }
@@ -244,6 +249,7 @@ pub fn handle_native_bridge_request(
                 ok: true,
                 protocol_version: NATIVE_BRIDGE_PROTOCOL_VERSION,
                 host_version: env!("CARGO_PKG_VERSION").to_string(),
+                day_cutoff_hour,
                 windows_source_id: win_sid,
                 accepted_count: 0,
                 persisted_count: 0,
@@ -261,6 +267,7 @@ pub fn handle_native_bridge_request(
                 ok: true,
                 protocol_version: NATIVE_BRIDGE_PROTOCOL_VERSION,
                 host_version: env!("CARGO_PKG_VERSION").to_string(),
+                day_cutoff_hour,
                 windows_source_id: win_sid,
                 accepted_count: 0,
                 persisted_count: 0,
@@ -282,6 +289,7 @@ pub fn handle_native_bridge_request(
                 ok: true,
                 protocol_version: NATIVE_BRIDGE_PROTOCOL_VERSION,
                 host_version: env!("CARGO_PKG_VERSION").to_string(),
+                day_cutoff_hour,
                 windows_source_id: win_sid,
                 accepted_count: 0,
                 persisted_count: 0,
@@ -524,6 +532,7 @@ pub fn handle_native_bridge_request(
                 ok: true,
                 protocol_version: NATIVE_BRIDGE_PROTOCOL_VERSION,
                 host_version: env!("CARGO_PKG_VERSION").to_string(),
+                day_cutoff_hour,
                 windows_source_id: win_sid,
                 accepted_count,
                 persisted_count,

@@ -27,6 +27,59 @@ fn history(store: &LocalStore, query: Option<&str>, limit: usize) -> Vec<String>
 }
 
 #[test]
+fn page_runs_are_expandable_before_limit_and_respect_search_meaning_and_elapsed_time() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let mut records = Vec::new();
+    for (index, path) in [
+        "catalog?page=1&q=desk", "catalog?page=2&q=desk", "catalog?page=3&q=desk",
+        "catalog?page=4&q=chair", "catalog?page=5&q=chair&id=1", "catalog?page=6&q=chair&id=2",
+    ].iter().enumerate() {
+        let n = index + 1;
+        let at = n as i64 * 10_000;
+        let mut item = visit(&format!("v{n}"), path, at, &n.to_string(), 0);
+        if let IngestRecord::WebVisit { title, .. } = &mut item {
+            *title = Some("Catalog".into());
+        }
+        records.push(item);
+        records.push(IngestRecord::WebSession {
+            record_id: format!("s{n}"), browser_family: Some("edge".into()),
+            url: format!("https://example.org/{path}"), domain: "example.org".into(),
+            title: None, start_at: at + 20, end_at: at + 5020, quality: 0, is_continued: 0,
+        });
+    }
+    store.enqueue_and_cache_batch("edge", "windows", Some("edge"), &records).unwrap();
+    let items = search_unified_history(
+        &store, 0, 100_000, None, None, "web", None, Tokyo, 4, 4,
+    ).unwrap();
+    assert_eq!(items.len(), 4);
+    let run = &items[3];
+    assert_eq!((run.start_at, run.end_at, run.active_sec), (10_000, 30_000, 15));
+    assert_eq!(run.pages.len(), 3);
+    assert!(run.url.as_deref().unwrap().ends_with("page=3&q=desk"));
+    assert!(run.pages[2].url.ends_with("page=1&q=desk"));
+    assert_eq!(history(&store, Some("page=2"), 1), ["v2"]);
+    assert_eq!(store.queue_counts().unwrap().0, 12);
+}
+
+#[test]
+fn replay_sorted_before_original_does_not_break_a_reload_chain_or_merge_google_modes() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let add = |src: &str, record: &str, at, id: &str, params: &str| {
+        store.enqueue_and_cache(src, "windows", Some("edge"), &IngestRecord::WebVisit {
+            record_id: record.into(), url: format!("https://www.google.com/search?q=chair{params}"),
+            domain: "www.google.com".into(), title: Some("Search".into()),
+            visited_at: at, origin_kind: 0, origin_visit_id: Some(id.into()),
+        }).unwrap();
+    };
+    add("z-original", "search", 1000, "11", "&biw=100");
+    add("a-reinstall", "copy", 5000, "12", "&udm=2&biw=100");
+    add("z-original", "image", 5000, "12", "&udm=2&biw=100");
+    add("z-original", "reload", 14418, "13", "&udm=2&biw=500");
+    assert_eq!(history(&store, None, 1), ["image"]);
+    assert_eq!(history(&store, None, 20), ["image", "search"]);
+}
+
+#[test]
 fn legacy_reloads_fold_before_limit_without_losing_revisits_or_changing_exports() {
     let store = LocalStore::open_in_memory().unwrap();
     let records = [

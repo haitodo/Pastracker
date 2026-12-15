@@ -444,6 +444,7 @@ export interface HistorySearchItemView {
   time_label: string;
   title: string;
   subtitle: string;
+  pages?: Array<{ record_id: string; visited_at: number; time_label: string; url: string }>;
   url?: string | null;
   domain?: string | null;
   app_key?: string | null;

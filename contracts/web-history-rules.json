@@ -1,0 +1,10 @@
+{
+  "amazon_product": {
+    "hosts": ["amazon.co.jp", "www.amazon.co.jp", "amazon.com", "www.amazon.com"],
+    "ignore": ["__mk_ja_JP", "crid", "dib", "dib_tag", "keywords", "qid", "ref_", "s", "sprefix", "sr"]
+  },
+  "google_search": {
+    "hosts": ["google.com", "www.google.com", "google.co.jp", "www.google.co.jp"],
+    "ignore": ["biw", "bih", "dpr", "sca_esv", "sa", "num", "ei", "ved", "sclient"]
+  }
+}

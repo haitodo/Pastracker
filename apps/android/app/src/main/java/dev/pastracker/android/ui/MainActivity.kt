@@ -422,7 +422,10 @@ private fun AndroidWebHistoryScreen(
                     val prefix = if (isApp) "利用 " else "閲覧 "
                     " · $prefix${formatDurationShort(activeSec)}"
                 } else ""
-                val metaLine = "${v.optString("logical_date")} ${v.optString("time_label")}$durPart · $subtitle"
+                val pages = v.optJSONArray("pages")
+                val pageCount = pages?.length() ?: 0
+                val countPart = if (pageCount > 1) " · ${pageCount}ページ" else ""
+                val metaLine = "${v.optString("logical_date")} ${v.optString("time_label")}$countPart$durPart · $subtitle"
 
                 Column(Modifier.background(colors.card)) {
                     Column(
@@ -435,42 +438,75 @@ private fun AndroidWebHistoryScreen(
                         CompactListRow(title, metaLine, expanded = expanded)
                     }
                     if (expanded) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (!isApp && (url.startsWith("https://") || url.startsWith("http://"))) {
-                                CompactAction(
-                                    label = "ブラウザで開く",
-                                    description = "既定のブラウザでURLを開く",
-                                    highlighted = true,
-                                    outlined = true,
-                                ) {
-                                    runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        context.startActivity(intent)
-                                    }
-                                }
+                        val details = pages.toObjectList()
+                        if (details.isEmpty()) {
+                            HistoryActions(context, if (isApp) title else url, isApp, copiedId == rowKey) {
+                                copiedId = rowKey
                             }
-                            val copyTarget = if (isApp) title else url
-                            if (copyTarget.isNotEmpty()) {
-                                CompactAction(
-                                    label = if (copiedId == rowKey) "コピー済" else if (isApp) "タイトルをコピー" else "URLをコピー",
-                                    description = "クリップボードにコピー",
-                                    outlined = true,
-                                ) {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("pastracker", copyTarget))
-                                    copiedId = rowKey
+                        } else {
+                            details.forEach { page ->
+                                val pageUrl = page.optString("url")
+                                val pageKey = page.getString("record_id")
+                                val number = Uri.parse(pageUrl).getQueryParameter("page")?.toIntOrNull()
+                                val label = number?.let { "${it}ページ目 · " }.orEmpty()
+                                Text(
+                                    "${page.optString("time_label")} · $label$pageUrl",
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                    color = colors.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                HistoryActions(context, pageUrl, false, copiedId == pageKey) {
+                                    copiedId = pageKey
                                 }
                             }
                         }
                     }
                     HorizontalDivider(color = colors.borderSubtle)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryActions(
+    context: Context,
+    target: String,
+    isApp: Boolean,
+    copied: Boolean,
+    onCopied: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!isApp && (target.startsWith("https://") || target.startsWith("http://"))) {
+            CompactAction(
+                label = "ブラウザで開く",
+                description = "既定のブラウザでURLを開く",
+                highlighted = true,
+                outlined = true,
+            ) {
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
+            }
+        }
+        if (target.isNotEmpty()) {
+            CompactAction(
+                label = if (copied) "コピー済" else if (isApp) "タイトルをコピー" else "URLをコピー",
+                description = "クリップボードにコピー",
+                outlined = true,
+            ) {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("pastracker", target))
+                onCopied()
             }
         }
     }

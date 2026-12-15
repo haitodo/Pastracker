@@ -12,6 +12,7 @@ pub mod privacy;
 pub mod psta;
 pub mod sync;
 pub mod timeline_blocks;
+mod web_history;
 
 pub use crypto::E2eeKeyring;
 pub use db::LocalStore;

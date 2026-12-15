@@ -80,6 +80,16 @@ impl LocalStore {
         }
 
         let store = Self { conn };
+        store.conn.create_scalar_function(
+            "history_url",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let raw = ctx.get::<String>(0)?;
+                Ok(crate::web_history::canonical_url(&raw).into_owned())
+            },
+        )?;
         store.ensure_default_categories()?;
         Ok(store)
     }
@@ -1219,6 +1229,7 @@ impl LocalStore {
         default_source_id: &str,
         limit: usize,
     ) -> rusqlite::Result<Option<(String, Option<String>, Vec<IngestRecord>)>> {
+        self.remove_pending_browser_replays()?;
         let head: Option<(Option<String>, Option<String>)> = self
             .conn
             .query_row(
@@ -1313,6 +1324,7 @@ impl LocalStore {
         max_sources: usize,
         limit_per_source: usize,
     ) -> rusqlite::Result<Vec<(String, Option<String>, Vec<IngestRecord>)>> {
+        self.remove_pending_browser_replays()?;
         let mut src_stmt = self.conn.prepare_cached(
             "SELECT COALESCE(NULLIF(source_id, ''), ?1) AS eff_sid, MAX(browser_family)
              FROM pending_logs
@@ -1449,6 +1461,54 @@ impl LocalStore {
 
     // ---------- Local Native Messaging Browser Sources & Live Web Sessions ----------
 
+    // A fresh extension can talk to an older native host during an upgrade.
+    // Only discard a pre-link copy while an earlier, equivalent local visit
+    // exists. Never alter the contents of an assigned batch (including retries).
+    fn remove_pending_browser_replays(&self) -> rusqlite::Result<()> {
+        let possible: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_logs p JOIN local_browser_sources b USING(source_id)
+             WHERE p.assigned_batch_id IS NULL AND p.kind='web_visit'
+               AND p.timestamp_ms < b.first_linked_at)",
+            [], |r| r.get(0),
+        )?;
+        if !possible {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut find = tx.prepare(
+            "SELECT p.source_id, p.timestamp_ms, p.record_id
+             FROM pending_logs p JOIN local_browser_sources b USING(source_id)
+             JOIN cached_web_visits v ON v.source_id=p.source_id AND v.visited_at=p.timestamp_ms
+                AND v.record_id=p.record_id
+             WHERE p.assigned_batch_id IS NULL AND p.kind='web_visit'
+               AND p.timestamp_ms < b.first_linked_at
+               AND v.origin_visit_id<>'' AND v.origin_visit_id NOT GLOB '*[^0-9]*'
+               AND EXISTS (
+                   SELECT 1 FROM cached_web_visits old
+                   JOIN local_browser_sources prior ON prior.source_id=old.source_id
+                   WHERE old.visited_at=v.visited_at AND old.domain=v.domain
+                     AND old.origin_kind=v.origin_kind AND old.origin_visit_id=v.origin_visit_id
+                     AND prior.browser_family=b.browser_family AND prior.first_linked_at<b.first_linked_at
+                     AND (old.title IS v.title OR v.title IS NULL)
+                     AND (old.url=v.url OR history_url(old.url)=history_url(v.url))
+                     AND NOT EXISTS(SELECT 1 FROM quarantine_logs q WHERE q.record_id=old.record_id)
+               )",
+        )?;
+        let copies = find.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(find);
+        for (source, at, id) in copies {
+            tx.prepare_cached("DELETE FROM pending_logs WHERE record_id=?1 AND assigned_batch_id IS NULL")?
+                .execute([&id])?;
+            tx.prepare_cached("DELETE FROM cached_web_visits WHERE source_id=?1 AND visited_at=?2 AND record_id=?3")?
+                .execute(params![source, at, id])?;
+        }
+        tx.commit()
+    }
+
     pub(crate) fn ingest_local_browser_batch(
         &self,
         source_id: &str,
@@ -1480,7 +1540,8 @@ impl LocalStore {
                 let mut lookup = tx.prepare_cached(
                     "SELECT EXISTS (
                        SELECT 1 FROM cached_web_visits v
-                       WHERE v.visited_at = ?1 AND v.domain = ?2 AND v.url = ?3 AND v.origin_kind = ?4
+                       WHERE v.visited_at = ?1 AND v.domain = ?2 AND v.origin_kind = ?4
+                         AND (v.url = ?3 OR history_url(v.url) = ?3)
                          AND ((v.source_id = ?5 AND v.record_id = ?6 AND (v.title IS NOT NULL OR ?7 IS NULL))
                            OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id = ?5 AND v.record_id <> ?6)
                            OR (v.origin_visit_id = NULLIF(?8, '') AND v.source_id <> ?5

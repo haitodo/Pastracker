@@ -311,7 +311,7 @@ async function processSingleSourceBatch(
   const batchIdBlob = encodeIdBlob(body.batch_id);
   const [sourceRes, existingBatchRes] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, d.os, d.last_seen_at AS device_last_seen_at,
+      `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, s.created_at, d.os, d.last_seen_at AS device_last_seen_at,
               EXISTS(SELECT 1 FROM health_alerts ha WHERE ha.source_no = s.source_no AND ha.resolved_at IS NULL) AS has_open_alert
        FROM sources s JOIN devices d ON d.device_id = s.device_id
        WHERE s.source_no = ?1`,
@@ -328,6 +328,7 @@ async function processSingleSourceBatch(
         device_id: string;
         source_type: string;
         browser_tag: unknown;
+        created_at: number;
         os: string;
         device_last_seen_at: number;
         has_open_alert: number;
@@ -637,7 +638,11 @@ async function processSingleSourceBatch(
 
       const bf = r.bf ? normalizeBloom256(r.bf) : null;
       const pbitsBlob = typeof r.pbits_b64 === "string" ? base64UrlToBytes(r.pbits_b64) : null;
-      const pk = `${r.visited_at}|${r.record_id}`;
+      const browserVisitId = sourceMeta.source_type === "browser_ext" &&
+        typeof r.origin_visit_id === "string" && /^\d+$/.test(r.origin_visit_id);
+      const pk = browserVisitId
+        ? `${r.visited_at}|${r.origin_visit_id}|${r.origin_kind ?? 0}|${urlTagHexPre}`
+        : `${r.visited_at}|${r.record_id}`;
       const prev = validWebVisitMap.get(pk);
       validWebVisitMap.set(pk, {
         record_id: r.record_id,
@@ -747,7 +752,33 @@ async function processSingleSourceBatch(
 
   const validAppSessions = Array.from(validAppMap.values());
   const validWebSessions = Array.from(validWebSessMap.values());
+  const browserTag = sourceMeta.source_type === "browser_ext"
+    ? blobToBytes(sourceMeta.browser_tag) ?? detectedBrowserTagBlob : null;
   const validWebVisits = Array.from(validWebVisitMap.values());
+  if (browserTag && validWebVisits.length) {
+    // Old hosts could upload the last 24 h under a fresh source ID. Discard
+    // confirmed replays before they can overwrite newer dictionary titles.
+    const times = new Set(validWebVisits.filter(v => v.visited_at <= sourceMeta.created_at &&
+      v.origin_visit_id && /^\d+$/.test(v.origin_visit_id)).map(v => v.visited_at));
+    if (times.size) {
+      const queries = chunkArray([...times], 96).map(chunk => env.DB.prepare(
+        `SELECT v.visited_at, v.origin_visit_id, v.origin_kind, hex(p.url_tag) AS tag
+         FROM sources s JOIN web_visits v ON v.source_no=s.source_no
+         JOIN web_pages p ON p.page_id=v.page_id
+         WHERE s.device_id=?1 AND s.browser_tag=?2 AND s.source_type='browser_ext'
+           AND s.source_no<>?3 AND v.visited_at IN (${chunk.map((_, i) => `?${i + 4}`).join(",")})`,
+      ).bind(sourceMeta.device_id, browserTag, sourceMeta.source_no, ...chunk));
+      type StoredVisit = { visited_at: number; origin_visit_id: string | null; origin_kind: number; tag: string };
+      for (const result of await env.DB.batch<StoredVisit>(queries)) {
+        for (const r of result.results) {
+          if (typeof r.origin_visit_id === "string" && /^\d+$/.test(r.origin_visit_id)) {
+            validWebVisitMap.delete(`${r.visited_at}|${r.origin_visit_id}|${r.origin_kind}|${String(r.tag).toLowerCase()}`);
+          }
+        }
+      }
+      validWebVisits.splice(0, validWebVisits.length, ...validWebVisitMap.values());
+    }
+  }
   const validDeviceStates = Array.from(validStateMap.values());
   const validGaps = Array.from(validGapMap.values());
 
@@ -884,6 +915,7 @@ async function processSingleSourceBatch(
     );
   }
 
+  const visitStart = batchStmts.length;
   for (const chunk of chunkArray(validWebVisits, 14)) {
     const placeholders = chunk
       .map(
@@ -908,17 +940,34 @@ async function processSingleSourceBatch(
         r.origin_visit_id,
       );
     }
+    // Recheck in the write transaction in case another source committed
+    // concurrently. idx_web_visits_page_time seeks the exact page and ms.
+    const incoming = browserTag
+      ? `SELECT * FROM (VALUES ${placeholders}) AS incoming
+         WHERE NOT EXISTS (
+           SELECT 1 FROM web_visits old
+           JOIN sources prior ON prior.source_no=old.source_no
+           JOIN sources current ON current.source_no=incoming.column1
+           WHERE old.page_id=incoming.column4 AND old.visited_at=incoming.column2
+             AND old.origin_kind=incoming.column6 AND old.origin_visit_id=incoming.column7
+             AND incoming.column7<>'' AND incoming.column7 NOT GLOB '*[^0-9]*'
+             AND prior.source_type='browser_ext' AND prior.device_id=current.device_id
+             AND prior.browser_tag=current.browser_tag
+             AND (old.source_no<>incoming.column1 OR old.record_id<>incoming.column3)
+         )`
+      : `VALUES ${placeholders}`;
     batchStmts.push(
       env.DB.prepare(
         `INSERT INTO web_visits
            (source_no, visited_at, record_id, page_id, enc_title, origin_kind, origin_visit_id)
-         VALUES ${placeholders}
+         ${incoming}
          ON CONFLICT(source_no, visited_at, record_id) DO UPDATE SET
            enc_title = COALESCE(excluded.enc_title, web_visits.enc_title)
          WHERE web_visits.enc_title IS NULL AND excluded.enc_title IS NOT NULL`,
       ).bind(...vals),
     );
   }
+  const visitEnd = batchStmts.length;
 
   for (const chunk of chunkArray(validDeviceStates, 12)) {
     const placeholders = chunk
@@ -1062,9 +1111,15 @@ async function processSingleSourceBatch(
 
   const commitResults = await env.DB.batch(batchStmts);
   const sizeAfter = extractMaxD1SizeAfter(commitResults);
-  if (sizeAfter > 0) {
-    await env.DB.prepare(`UPDATE cloud_storage_state SET d1_size_bytes = ?1 WHERE id = 1`)
-      .bind(sizeAfter)
+  const written = commitResults.slice(visitStart, visitEnd)
+    .reduce((n, res) => n + res.meta.changes, 0);
+  const skipped = Math.max(0, validWebVisits.length - written);
+  if (sizeAfter > 0 || skipped > 0) {
+    await env.DB.prepare(
+      `UPDATE cloud_storage_state SET d1_size_bytes = COALESCE(NULLIF(?1,0), d1_size_bytes),
+       hot_web_visits=MAX(0,hot_web_visits-?2) WHERE id = 1`,
+    )
+      .bind(sizeAfter, skipped)
       .run();
   }
 

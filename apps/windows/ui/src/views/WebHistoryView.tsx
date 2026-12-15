@@ -27,6 +27,14 @@ interface Props {
   onSummaryChange?: (summary: HistoryHeaderSummary) => void;
 }
 
+// Put the page number before the URL so it remains visible in narrow windows.
+function pageLabel(url: string): string {
+  const match = /[?&](page|offset|start)=(\d{1,9})(?:&|$)/.exec(url);
+  if (!match) return url;
+  const label = match[1] === "page" ? `${match[2]}ページ目` : `${match[1]}=${match[2]}`;
+  return `${label}  ·  ${url}`;
+}
+
 export function WebHistoryView({
   dayCutoffHour,
   scope = "all",
@@ -44,6 +52,7 @@ export function WebHistoryView({
   const [r2PartitionsScanned, setR2PartitionsScanned] = useState(0);
   const [loading, setLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [immediateSeq, setImmediateSeq] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -326,6 +335,8 @@ export function WebHistoryView({
                   const url = it.url ?? "";
                   const appKey = it.app_key ?? it.subtitle;
                   const appName = it.app_name ?? it.subtitle;
+                  const pages = it.pages;
+                  const isExpanded = expanded === it.record_id;
                   return (
                     <div
                       key={`${it.item_kind}:${it.record_id}`}
@@ -409,6 +420,20 @@ export function WebHistoryView({
                             {it.origin_kind === 1 && (
                               <span className="badge-tag android">同期モバイル</span>
                             )}
+                            {pages && pages.length > 1 && (
+                              <button
+                                type="button"
+                                className="row-action-btn"
+                                aria-expanded={isExpanded}
+                                aria-controls={isExpanded ? `pages-${it.record_id}` : undefined}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setExpanded(isExpanded ? null : it.record_id);
+                                }}
+                              >
+                                {pages.length}ページ {isExpanded ? "▴" : "▾"}
+                              </button>
+                            )}
                             {it.active_sec > 0 && (
                               <span className="badge-tag tabular">
                                 閲覧 {formatDuration(it.active_sec)}
@@ -455,6 +480,35 @@ export function WebHistoryView({
                             <span>{copiedId === it.record_id ? "コピー済" : "URLコピー"}</span>
                           </button>
                         </div>
+                      )}
+                      {pages && isExpanded && (
+                        <ol
+                          id={`pages-${it.record_id}`}
+                          className="history-pages"
+                          aria-label="閲覧したページ（新しい順）"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          {pages.map((page) => (
+                            <li key={page.record_id}>
+                              <time className="tabular" dateTime={new Date(page.visited_at).toISOString()}>
+                                {page.time_label}
+                              </time>
+                              <button type="button" className="history-copy" title={page.url}
+                                onClick={() => void openExternalUrl(page.url)}>
+                                <span className="mono history-url">{pageLabel(page.url)}</span>
+                              </button>
+                              <button type="button" className="row-action-btn is-open"
+                                onClick={() => void openExternalUrl(page.url)}>
+                                <ExternalLinkIcon />開く
+                              </button>
+                              <button type="button" className="row-action-btn"
+                                onClick={() => void handleCopyText(page.record_id, page.url)}>
+                                {copiedId === page.record_id ? <CheckIcon /> : <CopyIcon />}
+                                {copiedId === page.record_id ? "コピー済" : "URLコピー"}
+                              </button>
+                            </li>
+                          ))}
+                        </ol>
                       )}
                     </div>
                   );

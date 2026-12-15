@@ -10,6 +10,7 @@ use crate::presets::{
     app_preset, browser_family_preset, detect_browser_family, deterministic_brand_color,
     domain_preset, synthetic_browser_key,
 };
+use crate::web_history::{canonical_url, same_listing};
 
 #[derive(Debug, Clone)]
 pub(crate) struct EffectiveSpan {
@@ -1443,6 +1444,7 @@ pub fn compute_entity_detail_for_period(
         )?;
         visits
             .into_iter()
+            .filter_map(|group| group.into_iter().next())
             .filter_map(|v| {
                 let san = privacy.sanitize_web(&v.url, v.title.as_deref());
                 if san.dropped {
@@ -1499,7 +1501,7 @@ pub fn compute_entity_detail_for_period(
     }))
 }
 
-fn repeated_visit(
+fn adjacent_visits(
     newer: &WebVisitRecord,
     older: &WebVisitRecord,
     tz: Tz,
@@ -1511,21 +1513,11 @@ fn repeated_visit(
     let gap = newer.visited_at.saturating_sub(older.visited_at);
     if gap > VISIT_GAP_MS
         || newer.origin_kind != older.origin_kind
-        || newer.url != older.url
+        || newer.source_id != older.source_id
         || newer.origin_visit_id.as_deref() == Some("android_share")
         || older.origin_visit_id.as_deref() == Some("android_share")
     {
         return false;
-    }
-    if newer.source_id != older.source_id {
-        // A backfill may have a different extension source/record ID. Require
-        // the original browser visit ID and the exact same millisecond.
-        return gap == 0
-            && newer.origin_visit_id == older.origin_visit_id
-            && newer
-                .origin_visit_id
-                .as_ref()
-                .is_some_and(|id| !id.is_empty());
     }
     // A filtered cloud response can omit the middle page of A → B → A.
     // Only infer adjacency from consecutive browser visit IDs in that case.
@@ -1557,8 +1549,9 @@ pub(crate) fn history_visits(
     day_cutoff_hour: u8,
     limit: usize,
     mut cloud: Vec<WebVisitRecord>,
-) -> rusqlite::Result<Vec<WebVisitRecord>> {
-    let mut out: Vec<WebVisitRecord> = Vec::new();
+) -> rusqlite::Result<Vec<Vec<WebVisitRecord>>> {
+    // Both the groups and the visits in each group are newest first.
+    let mut out: Vec<Vec<WebVisitRecord>> = Vec::new();
     if limit == 0 {
         return Ok(out);
     }
@@ -1570,32 +1563,74 @@ pub(crate) fn history_visits(
             .any(|s| !s.trim().is_empty());
     let mut adjacent = false;
     let mut last_remote = false;
-    let mut accept = |candidate: Option<WebVisitRecord>, remote: bool| {
-        let Some(mut visit) =
-            candidate.filter(|v| origin_kind.is_none_or(|kind| v.origin_kind == kind))
-        else {
-            adjacent = false;
-            return out.len() < limit;
-        };
+    let mut add = |mut visit: WebVisitRecord, remote: bool, adjacent: bool| {
         let prefiltered = filtered && (remote || last_remote);
         last_remote = remote;
-        if let Some(last) = out.last_mut().filter(|last| {
-            adjacent && repeated_visit(last, &visit, tz, day_cutoff_hour, &pauses, prefiltered)
-        }) {
-            // As in the extension, retain the first visit and a useful title.
-            if last.source_id == visit.source_id {
-                visit.title = visit.title.or_else(|| last.title.take());
-                *last = visit;
-            } else if last.title.is_none() {
-                last.title = visit.title;
+        if let Some(group) = out.last_mut().filter(|_| adjacent) {
+            let last = group.last_mut().unwrap();
+            if adjacent_visits(last, &visit, tz, day_cutoff_hour, &pauses, prefiltered) {
+                if last.url == visit.url {
+                    visit.title = visit.title.or_else(|| last.title.take());
+                    *last = visit;
+                    return true;
+                }
+                if last.title == visit.title && visit.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    && same_listing(&last.url, &visit.url) {
+                    group.push(visit);
+                    return true;
+                }
             }
-            return true;
         }
         if out.len() == limit {
             return false;
         }
-        adjacent = true;
-        out.push(visit);
+        out.push(vec![visit]);
+        true
+    };
+
+    // Resolve exact copies before testing adjacency. Otherwise a copy sorted
+    // before the original can break a reload chain on either side of a limit.
+    let sources: HashMap<_, _> = store.list_local_browser_sources()?.into_iter()
+        .map(|s| (s.source_id, (s.first_linked_at, s.browser_family))).collect();
+    let mut pending: Option<(WebVisitRecord, bool)> = None;
+    let mut previous_source = None;
+    let mut accept = |candidate: Option<WebVisitRecord>, remote: bool| {
+        let mut next = candidate.filter(|v| origin_kind.is_none_or(|k| v.origin_kind == k));
+        if let Some(v) = &mut next {
+            if let std::borrow::Cow::Owned(clean) = canonical_url(&v.url) {
+                v.url = clean;
+            }
+        }
+        if let Some((mut held, was_remote)) = pending.take() {
+            if let Some(v) = &mut next {
+                let left = sources.get(&held.source_id);
+                let right = sources.get(&v.source_id);
+                if held.visited_at == v.visited_at && held.origin_kind == v.origin_kind
+                    && held.url == v.url && held.origin_visit_id == v.origin_visit_id
+                    && held.origin_visit_id.as_ref().is_some_and(|id| !id.is_empty() && id != "android_share")
+                    && left.zip(right).is_none_or(|(a, b)| a.1 == b.1) {
+                    let prefer_next = previous_source.as_ref() == Some(&v.source_id)
+                        || (previous_source.as_ref() != Some(&held.source_id)
+                            && right.map(|r| r.0).unwrap_or(i64::MAX) < left.map(|l| l.0).unwrap_or(i64::MAX));
+                    if prefer_next {
+                        std::mem::swap(&mut held, v);
+                    }
+                    held.title = held.title.or_else(|| v.title.take());
+                    pending = Some((held, was_remote && remote));
+                    return true;
+                }
+            }
+            previous_source = Some(held.source_id.clone());
+            if !add(held, was_remote, adjacent) {
+                return false;
+            }
+            adjacent = true;
+        }
+        if next.is_none() {
+            adjacent = false;
+            previous_source = None;
+        }
+        pending = next.map(|v| (v, remote));
         true
     };
 
@@ -1627,9 +1662,10 @@ pub(crate) fn history_visits(
     if exhausted {
         for remote in cloud.into_iter().rev() {
             if !accept(Some(remote), true) {
-                break;
+                return Ok(out);
             }
         }
+        accept(None, false);
     }
     Ok(out)
 }
@@ -1646,22 +1682,39 @@ pub fn enrich_web_visit_records(
         return Ok(Vec::new());
     }
     let sessions = store.query_web_sessions(from_ms.max(to_ms - 31 * 86_400_000), to_ms)?;
-    let mut active_by_url: HashMap<String, u32> = HashMap::new();
+    // Query returns sessions in ascending start order. Consume each foreground
+    // interval once, even when paging back to a URL already seen in this run.
+    let mut active: HashMap<_, Vec<(i64, i64)>> = HashMap::new();
     for s in sessions {
-        *active_by_url.entry(s.url).or_insert(0) += ((s.end_at - s.start_at) / 1000).max(0) as u32;
+        active.entry((s.source_id, canonical_url(&s.url).into_owned()))
+            .or_default().push((s.start_at, s.end_at));
     }
 
     let domains_meta = store.load_domains_meta_map()?;
-    Ok(visits
-        .into_iter()
-        .map(|v| {
+    let mut by_visit = vec![0; visits.len()];
+    let mut order: Vec<_> = (0..visits.len()).collect();
+    order.sort_by_key(|&i| Reverse(visits[i].visited_at));
+    for i in order {
+        let v = &visits[i];
+        if let Some(spans) = active.get_mut(&(v.source_id.clone(), v.url.clone())) {
+            let mut total = 0;
+            // Tab events and History timestamps can be slightly out of order.
+            while spans.last().is_some_and(|&(s, _)| s >= v.visited_at - 1000) {
+                let (s, e) = spans.pop().unwrap();
+                total += (e.min(to_ms) - s.max(from_ms)).max(0);
+            }
+            by_visit[i] = total;
+        }
+    }
+    Ok(visits.into_iter().zip(by_visit)
+        .map(|(v, active_ms)| {
             let dom_l = v.domain.to_ascii_lowercase();
             let color = domains_meta
                 .get(&dom_l)
                 .map(|m| m.brand_color.clone())
                 .or_else(|| domain_preset(&dom_l).map(|p| p.brand_color.to_string()))
                 .unwrap_or_else(|| deterministic_brand_color(&dom_l));
-            let active_sec = active_by_url.get(&v.url).copied().unwrap_or(0);
+            let active_sec = ((active_ms + 500) / 1000) as u32;
             WebVisitItemView {
                 record_id: v.record_id,
                 logical_date: logical_date_for_utc(v.visited_at, tz, day_cutoff_hour)
@@ -1773,7 +1826,7 @@ pub fn coalesce_app_title_sessions(
 #[allow(clippy::too_many_arguments)]
 pub fn enrich_history_search_items(
     store: &LocalStore,
-    visits: Vec<WebVisitRecord>,
+    groups: Vec<Vec<WebVisitRecord>>,
     app_sessions: Vec<CoalescedAppTitleSession>,
     query: Option<&str>,
     from_ms: i64,
@@ -1782,8 +1835,10 @@ pub fn enrich_history_search_items(
     day_cutoff_hour: u8,
     limit: usize,
 ) -> rusqlite::Result<Vec<HistorySearchItemView>> {
-    let enriched_web =
-        enrich_web_visit_records(store, visits, from_ms, to_ms, tz, day_cutoff_hour)?;
+    let lengths: Vec<_> = groups.iter().map(Vec::len).collect();
+    let mut enriched_web = enrich_web_visit_records(
+        store, groups.into_iter().flatten().collect(), from_ms, to_ms, tz, day_cutoff_hour,
+    )?.into_iter();
     let app_names = store.load_app_names()?;
     let apps_meta = store.load_app_categories(&app_names)?;
     let q_lower = query
@@ -1793,9 +1848,33 @@ pub fn enrich_history_search_items(
     let coalesced_apps = coalesce_app_title_sessions(app_sessions);
 
     let mut items: Vec<HistorySearchItemView> =
-        Vec::with_capacity(enriched_web.len() + coalesced_apps.len());
+        Vec::with_capacity(lengths.len() + coalesced_apps.len());
 
-    for w in enriched_web {
+    for count in lengths {
+        let Some(w) = enriched_web.next() else { break };
+        let mut pages = Vec::new();
+        let mut active_sec = w.active_sec;
+        let mut start_at = w.visited_at;
+        let mut time_label = w.time_label.clone();
+        if count > 1 {
+            pages.reserve(count);
+            pages.push(HistoryPage {
+                record_id: w.record_id.clone(), visited_at: w.visited_at,
+                time_label: w.time_label.clone(), url: w.url.clone(),
+            });
+            for page in enriched_web.by_ref().take(count - 1) {
+                active_sec += page.active_sec;
+                start_at = page.visited_at;
+                pages.push(HistoryPage {
+                    record_id: page.record_id, visited_at: start_at,
+                    time_label: page.time_label, url: page.url,
+                });
+            }
+            let start_label = format_hhmm(start_at, tz);
+            if start_label != time_label {
+                time_label = format!("{start_label}–{time_label}");
+            }
+        }
         let display_title = w
             .title
             .clone()
@@ -1807,17 +1886,18 @@ pub fn enrich_history_search_items(
             item_kind: "web".to_string(),
             logical_date: w.logical_date,
             sort_ts: w.visited_at,
-            start_at: w.visited_at,
+            start_at,
             end_at: w.visited_at,
-            time_label: w.time_label,
+            time_label,
             title: display_title,
             subtitle,
+            pages,
             url: Some(w.url),
             domain: Some(w.domain),
             app_key: None,
             app_name: None,
             origin_kind: w.origin_kind,
-            active_sec: w.active_sec,
+            active_sec,
             brand_color: w.brand_color,
         });
     }
@@ -1851,6 +1931,7 @@ pub fn enrich_history_search_items(
         items.push(HistorySearchItemView {
             record_id: a.record_id,
             item_kind: "app".to_string(),
+            pages: Vec::new(),
             logical_date: logical_date_for_utc(a.start_at, tz, day_cutoff_hour)
                 .format("%Y-%m-%d")
                 .to_string(),

@@ -26,6 +26,40 @@ fn native_messaging_frame_roundtrip_preserves_utf8_json() {
 }
 
 #[test]
+fn upgrade_rechecks_pending_backfills_with_legacy_urls_but_preserves_inflight_and_other_profiles() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let now = 1_765_340_000_000;
+    let old = "https://www.amazon.co.jp/example/dp/B012345678/ref=sr_1_6?th=1&sr=1";
+    let new = "https://www.amazon.co.jp/dp/B012345678";
+    let make_visit = |id: &str, url: &str| IngestRecord::WebVisit {
+        record_id: id.into(), origin_visit_id: Some("42".into()), visited_at: now - 5000,
+        domain: "www.amazon.co.jp".into(), url: url.into(), title: Some("Item".into()), origin_kind: 0,
+    };
+    // Simulate a previous host which unconditionally enqueued a new source's first 24h.
+    for (sid, first, family, id, url) in [
+        ("initial-edge", now - 10_000, "edge", "original", old),
+        ("new-edge", now, "edge", "copy", new),
+        ("inflight-edge", now, "edge", "assigned", new),
+        ("other-chrome", now, "chrome", "other", new),
+    ] {
+        store.upsert_local_browser_source(sid, family, family, first, now, 1).unwrap();
+        store.enqueue_and_cache(sid, "windows", Some(family), &make_visit(id, url)).unwrap();
+    }
+    store.assign_batch_id("sent", &["assigned".to_owned()]).unwrap();
+    let batches = store.take_unassigned_pending_multi_source("windows-host", 4, 100).unwrap();
+    assert_eq!(batches.len(), 2);
+    assert!(batches.iter().all(|(source, _, _)| source != "new-edge"));
+    assert_eq!(store.queue_counts().unwrap().0, 3);
+    assert_eq!(store.query_web_visits(0, now, None, None, None, 10).unwrap().len(), 3);
+    let req = serde_json::from_value(serde_json::json!({
+        "type":"sync_local", "source_id":"another-reinstall", "browser_family":"edge",
+        "records":[make_visit("another", new)]
+    })).unwrap();
+    let result = handle_native_bridge_request(&store, req, now).unwrap();
+    assert_eq!((result.accepted_count, result.persisted_count), (1, 0));
+}
+
+#[test]
 fn repeated_backfills_are_acknowledged_once_and_do_not_refill_the_cloud_queue() {
     let store = LocalStore::open_in_memory().unwrap();
     let now = 1_765_340_000_000i64;

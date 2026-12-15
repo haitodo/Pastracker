@@ -830,6 +830,14 @@ pub struct WebVisitItemView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub record_id: String,
+    pub visited_at: i64,
+    pub time_label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistorySearchItemView {
     pub record_id: String,
     pub item_kind: String, // "web" | "app"
@@ -840,6 +848,8 @@ pub struct HistorySearchItemView {
     pub time_label: String,
     pub title: String,
     pub subtitle: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<HistoryPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,24 @@
 import defaultRulesJson from "../../../contracts/privacy-rules-default.json" with { type: "json" };
+import historyRules from "../../../contracts/web-history-rules.json" with { type: "json" };
 
 export * from "./crypto";
+
+// Keep the original encoding and order of every unknown parameter. Re-encoding
+// the query with URLSearchParams can change an opaque value or a repeated key.
+function historyLocation(host: string, path: string, pairs: string[]): string {
+  const product = historyRules.amazon_product;
+  const search = historyRules.google_search;
+  const asin = product.hosts.includes(host)
+    ? /^\/(?:[^/]+\/)?dp\/([A-Z0-9]{10})(?:\/ref=[^/]*)?\/?$/.exec(path)?.[1]
+    : undefined;
+  const rule = asin ? product : path === "/search" && search.hosts.includes(host) ? search : null;
+  if (rule) {
+    if (asin) path = `/dp/${asin}`;
+    pairs = pairs.filter((part) =>
+      !(asin && part === "th=1") && !rule.ignore.includes(part.split("=", 1)[0]));
+  }
+  return pairs.length ? `${path}?${pairs.join("&")}` : path;
+}
 
 export interface PrivacyDefaults {
   omit_browser_os_window_title: boolean;
@@ -196,10 +214,8 @@ export class PrivacyEngine {
       }
     }
 
-    let outUrl = `${scheme}://${host}${parsed.port ? `:${parsed.port}` : ""}${finalPath}`;
-    if (keptPairs.length > 0) {
-      outUrl += `?${keptPairs.join("&")}`;
-    }
+    const authority = host + (parsed.port ? `:${parsed.port}` : "");
+    let outUrl = `${scheme}://${authority}${historyLocation(authority, finalPath, keptPairs)}`;
     if (!this.rules.defaults.strip_all_fragments && parsed.hash) {
       outUrl += parsed.hash;
     }
