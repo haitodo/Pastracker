@@ -1,35 +1,72 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openExternalUrl, searchUnifiedHistory } from "../api";
 import { EntityIcon } from "../components/EntityIcon";
+import { CloseIcon, SearchIcon } from "../components/NavIcons";
 import {
   copyTextToClipboard,
   formatDuration,
   formatIsoDateJa,
+  type DeviceScope,
   type HistorySearchItemView,
   type HistorySearchKind,
 } from "../types";
 
-interface Props {
-  dayCutoffHour: number;
-  selectedId?: string;
-  onInspectItem: (item: HistorySearchItemView) => void;
+export interface HistoryHeaderSummary {
+  count: number;
+  loading: boolean;
+  useCloud: boolean;
+  r2PartitionsScanned: number;
 }
 
-export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Props) {
+interface Props {
+  dayCutoffHour: number;
+  scope?: DeviceScope;
+  onChangeScope?: (scope: DeviceScope) => void;
+  selectedId?: string;
+  onInspectItem: (item: HistorySearchItemView) => void;
+  onSummaryChange?: (summary: HistoryHeaderSummary) => void;
+}
+
+export function WebHistoryView({
+  dayCutoffHour,
+  scope = "all",
+  onChangeScope,
+  selectedId,
+  onInspectItem,
+  onSummaryChange,
+}: Props) {
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<HistorySearchKind>("all");
   const [domainFilter, setDomainFilter] = useState<string | null>(null);
   // days === 0 means All-Time Hybrid Cloud (D1 hot + R2 cold + local unsynced)
   const [days, setDays] = useState(30);
-  const [originFilter, setOriginFilter] = useState<number | null>(null);
   const [items, setItems] = useState<HistorySearchItemView[]>([]);
   const [r2PartitionsScanned, setR2PartitionsScanned] = useState(0);
   const [loading, setLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [immediateSeq, setImmediateSeq] = useState(0);
 
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const onSummaryChangeRef = useRef(onSummaryChange);
+  onSummaryChangeRef.current = onSummaryChange;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // Local SQLite retains 30 days across all synced devices; only >30d / All-Time needs Cloud D1+R2!
   const useCloud = days === 0 || days > 30;
+  // Map the global title-bar device scope onto unified history origin_kind:
+  // all -> null, windows -> 0 (PC), android -> 1 (synced mobile web)
+  const originKind = scope === "windows" ? 0 : scope === "android" ? 1 : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -43,7 +80,7 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
           kind: kindFilter,
           domain: domainFilter,
           days: days === 0 ? null : days,
-          originKind: kindFilter === "app" ? null : originFilter,
+          originKind,
           dayCutoffHour,
           useCloud,
         })
@@ -67,7 +104,16 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, kindFilter, domainFilter, days, originFilter, dayCutoffHour, useCloud, immediateSeq]);
+  }, [query, kindFilter, domainFilter, days, originKind, dayCutoffHour, useCloud, immediateSeq]);
+
+  useEffect(() => {
+    onSummaryChangeRef.current?.({
+      count: items.length,
+      loading,
+      useCloud,
+      r2PartitionsScanned,
+    });
+  }, [items.length, loading, useCloud, r2PartitionsScanned]);
 
   const handleCopyText = async (recordId: string, text: string) => {
     const ok = await copyTextToClipboard(text);
@@ -79,6 +125,17 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
     }
   };
 
+  const hasActiveFilters =
+    query.trim().length > 0 || kindFilter !== "all" || domainFilter !== null || days !== 30;
+
+  const resetFilters = () => {
+    setQuery("");
+    setKindFilter("all");
+    setDomainFilter(null);
+    setDays(30);
+    setImmediateSeq(0);
+  };
+
   // 論理日ごとにグループ化
   const grouped = new Map<string, HistorySearchItemView[]>();
   for (const it of items) {
@@ -87,268 +144,323 @@ export function WebHistoryView({ dayCutoffHour, selectedId, onInspectItem }: Pro
     grouped.set(it.logical_date, arr);
   }
 
+  const isAndroidAppOnly = scope === "android" && kindFilter === "app";
+
   return (
-    <div className="flush-page">
-      <div className="list-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1, minWidth: 220 }}>
-          <input
-            className="search-input"
-            aria-label="履歴を検索"
-            placeholder="タイトル・URL・アプリ名を検索（いつ頃見ていたか調べる・ページの再訪問）"
-            value={query}
-            onChange={(e) => {
-              setImmediateSeq(0);
-              setQuery(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                setImmediateSeq((n) => n + 1);
-              }
-            }}
-          />
-          {domainFilter && (
-            <button
-              type="button"
-              className="pill-btn mono"
-              style={{ flexShrink: 0, fontSize: 11 }}
-              onClick={() => setDomainFilter(null)}
-              title="ドメイン絞り込みを解除"
-            >
-              {domainFilter} ×
-            </button>
-          )}
-        </div>
-        <div className="controls-row">
-          {r2PartitionsScanned > 0 && (
-            <span
-              className="badge-tag tabular"
-              title="Cloudflare R2 辞書重複排除アーカイブを自動統合"
-            >
-              R2 保管庫 {r2PartitionsScanned}区分走査
-            </span>
-          )}
-          <div className="segmented" role="group" aria-label="検索対象">
-            {(
-              [
-                ["all", "すべて"],
-                ["web", "Web"],
-                ["app", "アプリ"],
-              ] as const
-            ).map(([k, label]) => (
+    <section className="tab-view" aria-label="履歴検索">
+      {/* Row 1: Unified Primary Toolbar (Search + Period) */}
+      <div className="tab-toolbar">
+        <div className="tab-toolbar-left">
+          <div className="toolbar-search">
+            <SearchIcon className="toolbar-search-icon" />
+            <input
+              ref={searchInputRef}
+              aria-label="履歴を検索"
+              placeholder="タイトル・URL・アプリ名を検索…"
+              value={query}
+              onChange={(e) => {
+                setImmediateSeq(0);
+                setQuery(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  setImmediateSeq((n) => n + 1);
+                }
+              }}
+            />
+            {query && (
               <button
-                key={k}
                 type="button"
-                className="seg-btn"
-                aria-pressed={kindFilter === k}
+                className="toolbar-search-clear"
+                aria-label="検索をクリア"
                 onClick={() => {
-                  setKindFilter(k);
-                  if (k === "app") setDomainFilter(null);
+                  setImmediateSeq(0);
+                  setQuery("");
                 }}
               >
-                {label}
+                <CloseIcon />
               </button>
-            ))}
+            )}
           </div>
+        </div>
+
+        <div className="tab-toolbar-right">
           <div className="segmented" role="group" aria-label="検索期間">
             {(
               [
-                [1, "今日"],
-                [7, "7日間"],
-                [30, "30日間"],
-                [90, "90日間"],
-                [0, "全期間（D1+R2）"],
+                [1, "今日", "今日"],
+                [7, "7日", "過去7日間"],
+                [30, "30日", "過去30日間"],
+                [90, "90日", "過去90日間（クラウド横断）"],
+                [0, "全期間", "全期間（D1 + R2 クラウド横断検索）"],
               ] as const
-            ).map(([d, label]) => (
+            ).map(([d, label, tip]) => (
               <button
                 key={d}
                 type="button"
                 className="seg-btn"
                 aria-pressed={days === d}
                 onClick={() => setDays(d)}
+                title={tip}
               >
                 {label}
               </button>
             ))}
           </div>
-          {kindFilter !== "app" && (
-            <div className="segmented" role="group" aria-label="取得元">
-              {(
-                [
-                  [null, "すべて"],
-                  [0, "PC"],
-                  [1, "同期モバイル"],
-                ] as const
-              ).map(([orig, label]) => (
-                <button
-                  key={String(orig)}
-                  type="button"
-                  className="seg-btn"
-                  aria-pressed={originFilter === orig}
-                  onClick={() => setOriginFilter(orig)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+        </div>
+      </div>
+
+      {/* Row 2: Unified Kind & Domain Filter Strip */}
+      <div className="tab-filterbar" role="toolbar" aria-label="検索対象">
+        <div className="filterbar-chips">
+          {(
+            [
+              ["all", "すべて"],
+              ["web", "Web"],
+              ["app", "アプリ"],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              className={`filter-chip ${kindFilter === k ? "active" : ""}`}
+              aria-pressed={kindFilter === k}
+              onClick={() => {
+                setKindFilter(k);
+                if (k === "app") setDomainFilter(null);
+              }}
+            >
+              <span>{label}</span>
+            </button>
+          ))}
+
+          {domainFilter && (
+            <>
+              <span className="filterbar-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="filter-chip active filter-chip-removable mono"
+                onClick={() => setDomainFilter(null)}
+                title="ドメイン絞り込みを解除"
+              >
+                <span>{domainFilter}</span>
+                <span aria-hidden="true">×</span>
+              </button>
+            </>
+          )}
+
+          {hasActiveFilters && (
+            <button type="button" className="filterbar-reset-btn" onClick={resetFilters}>
+              リセット
+            </button>
+          )}
+        </div>
+
+        <div className="filterbar-actions">
+          {r2PartitionsScanned > 0 ? (
+            <span
+              className="badge-tag tabular"
+              title="Cloudflare R2 辞書重複排除アーカイブを自動統合"
+            >
+              R2 {r2PartitionsScanned}区分走査
+            </span>
+          ) : (
+            <span className="filterbar-meta">
+              {useCloud ? "クラウド横断" : "ローカル30日"}
+            </span>
           )}
         </div>
       </div>
 
-      {items.length === 0 ? (
-        <div className="card list-empty">
-          {loading
-            ? "タイトル・URL 履歴を検索しています..."
-            : days === 0 || days > 30
-              ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
-              : "直近キャッシュに一致する履歴が見つかりません。「全期間（D1+R2）」に切り替えるとクラウド保管分も横断検索できます。"}
-        </div>
-      ) : (
-        <div className="card history-table">
-          {Array.from(grouped.entries()).map(([date, rows]) => (
-            <section key={date} aria-label={formatIsoDateJa(date)}>
-              <h2 className="history-day tabular">
-                {formatIsoDateJa(date)} <span>{rows.length}件</span>
-              </h2>
-              {rows.map((it) => {
-                const isApp = it.item_kind === "app";
-                const domain = it.domain ?? "";
-                const url = it.url ?? "";
-                const appKey = it.app_key ?? it.subtitle;
-                const appName = it.app_name ?? it.subtitle;
-                return (
-                  <div
-                    key={`${it.item_kind}:${it.record_id}`}
-                    className={`history-row${selectedId === it.record_id ? " selected-row" : ""}`}
-                    onClick={() => onInspectItem(it)}
+      {/* Main Scrollable History List */}
+      <div className="tab-scroll">
+        {items.length === 0 ? (
+          <div className="card list-empty">
+            <div>
+              {loading
+                ? "タイトル・URL 履歴を検索しています..."
+                : isAndroidAppOnly
+                  ? "Android 端末のアプリ画面タイトルは記録対象外です。Web 履歴を見るか、対象デバイスを切り替えてください。"
+                  : days === 0 || days > 30
+                    ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
+                    : "直近キャッシュに一致する履歴が見つかりません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"}
+            </div>
+            {!loading && (isAndroidAppOnly || hasActiveFilters) && (
+              <div className="list-empty-actions">
+                {isAndroidAppOnly && (
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    onClick={() => setKindFilter("web")}
                   >
-                    <time
-                      className="tabular"
-                      dateTime={new Date(it.start_at).toISOString()}
-                      title={it.time_label}
+                    Web 履歴を表示
+                  </button>
+                )}
+                {isAndroidAppOnly && onChangeScope && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => onChangeScope("all")}
+                  >
+                    デバイスを「すべて」にする
+                  </button>
+                )}
+                {!isAndroidAppOnly && hasActiveFilters && (
+                  <button type="button" className="pill-btn" onClick={resetFilters}>
+                    絞り込みをリセット
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="card history-table">
+            {Array.from(grouped.entries()).map(([date, rows]) => (
+              <section key={date} aria-label={formatIsoDateJa(date)}>
+                <h2 className="history-day tabular">
+                  {formatIsoDateJa(date)} <span>{rows.length}件</span>
+                </h2>
+                {rows.map((it) => {
+                  const isApp = it.item_kind === "app";
+                  const domain = it.domain ?? "";
+                  const url = it.url ?? "";
+                  const appKey = it.app_key ?? it.subtitle;
+                  const appName = it.app_name ?? it.subtitle;
+                  return (
+                    <div
+                      key={`${it.item_kind}:${it.record_id}`}
+                      className={`history-row${selectedId === it.record_id ? " selected-row" : ""}`}
+                      onClick={() => onInspectItem(it)}
                     >
-                      {it.time_label}
-                    </time>
-                    {isApp ? (
-                      <span
-                        style={{
-                          display: "inline-grid",
-                          placeItems: "center",
-                        }}
-                        title={appName}
+                      <time
+                        className="tabular"
+                        dateTime={new Date(it.start_at).toISOString()}
+                        title={it.time_label}
                       >
-                        <EntityIcon
-                          entityKey={appKey}
-                          displayName={appName}
-                          entityType="app"
-                          brandColor={it.brand_color}
-                          size={24}
-                        />
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        style={{
-                          background: "transparent",
-                          border: "none",
-                          padding: 0,
-                          cursor: "pointer",
-                          display: "inline-grid",
-                          placeItems: "center",
-                        }}
-                        title={`${domain} で絞り込む`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setDomainFilter((cur) => (cur === domain ? null : domain));
-                        }}
-                      >
-                        <EntityIcon
-                          entityKey={domain}
-                          displayName={domain}
-                          entityType="website"
-                          brandColor={it.brand_color}
-                          size={24}
-                        />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="history-copy"
-                      aria-current={selectedId === it.record_id}
-                    >
-                      <span className="history-title">{it.title || domain || appName}</span>
-                      <span
-                        className={isApp ? "history-url" : "mono history-url"}
-                        title={isApp ? appName : url}
-                      >
-                        {isApp ? appName : url}
-                      </span>
-                    </button>
-                    <div className="history-badges">
+                        {it.time_label}
+                      </time>
                       {isApp ? (
-                        <>
-                          <span className="badge-tag">アプリ</span>
-                          {it.active_sec > 0 && (
-                            <span className="badge-tag tabular">
-                              利用 {formatDuration(it.active_sec)}
-                            </span>
-                          )}
-                        </>
+                        <span
+                          style={{
+                            display: "inline-grid",
+                            placeItems: "center",
+                          }}
+                          title={appName}
+                        >
+                          <EntityIcon
+                            entityKey={appKey}
+                            displayName={appName}
+                            entityType="app"
+                            brandColor={it.brand_color}
+                            size={24}
+                          />
+                        </span>
                       ) : (
-                        <>
-                          {it.origin_kind === 1 && (
-                            <span className="badge-tag android">同期モバイル</span>
-                          )}
-                          {it.active_sec > 0 && (
-                            <span className="badge-tag tabular">
-                              閲覧 {formatDuration(it.active_sec)}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
-                    {isApp ? (
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleCopyText(it.record_id, it.title);
-                        }}
-                      >
-                        {copiedId === it.record_id ? "コピー済" : "タイトルコピー"}
-                      </button>
-                    ) : (
-                      <div className="history-actions">
                         <button
                           type="button"
-                          className="pill-btn primary"
+                          style={{
+                            background: "transparent",
+                            border: "none",
+                            padding: 0,
+                            cursor: "pointer",
+                            display: "inline-grid",
+                            placeItems: "center",
+                          }}
+                          title={`${domain} で絞り込む`}
                           onClick={(event) => {
                             event.stopPropagation();
-                            void openExternalUrl(url);
+                            setDomainFilter((cur) => (cur === domain ? null : domain));
                           }}
-                          title="既定のブラウザでページを開く"
                         >
-                          開く
+                          <EntityIcon
+                            entityKey={domain}
+                            displayName={domain}
+                            entityType="website"
+                            brandColor={it.brand_color}
+                            size={24}
+                          />
                         </button>
+                      )}
+                      <button
+                        type="button"
+                        className="history-copy"
+                        aria-current={selectedId === it.record_id}
+                      >
+                        <span className="history-title">{it.title || domain || appName}</span>
+                        <span
+                          className={isApp ? "history-url" : "mono history-url"}
+                          title={isApp ? appName : url}
+                        >
+                          {isApp ? appName : url}
+                        </span>
+                      </button>
+                      <div className="history-badges">
+                        {isApp ? (
+                          <>
+                            <span className="badge-tag">アプリ</span>
+                            {it.active_sec > 0 && (
+                              <span className="badge-tag tabular">
+                                利用 {formatDuration(it.active_sec)}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {it.origin_kind === 1 && (
+                              <span className="badge-tag android">同期モバイル</span>
+                            )}
+                            {it.active_sec > 0 && (
+                              <span className="badge-tag tabular">
+                                閲覧 {formatDuration(it.active_sec)}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      {isApp ? (
                         <button
                           type="button"
                           className="pill-btn"
                           onClick={(event) => {
                             event.stopPropagation();
-                            void handleCopyText(it.record_id, url);
+                            void handleCopyText(it.record_id, it.title);
                           }}
                         >
-                          {copiedId === it.record_id ? "コピー済" : "URLコピー"}
+                          {copiedId === it.record_id ? "コピー済" : "タイトルコピー"}
                         </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </section>
-          ))}
-        </div>
-      )}
-    </div>
+                      ) : (
+                        <div className="history-actions">
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void openExternalUrl(url);
+                            }}
+                            title="既定のブラウザでページを開く"
+                          >
+                            開く
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleCopyText(it.record_id, url);
+                            }}
+                          >
+                            {copiedId === it.record_id ? "コピー済" : "URLコピー"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

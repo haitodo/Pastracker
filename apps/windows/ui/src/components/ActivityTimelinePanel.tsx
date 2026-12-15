@@ -1,14 +1,9 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from "react";
 import { getTimelineDayView, getWeekTimelineView } from "../api";
 import { refreshWhileVisible } from "../liveRefresh";
@@ -22,36 +17,33 @@ import {
   type TimelineDayViewModel,
   type WeekTimelineViewModel,
 } from "../types";
-import {
-  clampEffectiveSidebarWidth,
-  getMaxAllowedSidebarWidth,
-  SIDEBAR_MENU_CONFIG,
-} from "../sidebarLayout";
-import { InspectorPlaceholder } from "./InspectorPlaceholder";
-import { ChevronLeftIcon, ChevronRightIcon } from "./NavIcons";
-import { CategoryManagerModal } from "./timeline/CategoryManagerModal";
-import { TimelineBlockInspector } from "./timeline/TimelineBlockInspector";
+import { ChevronLeftIcon, ChevronRightIcon, SlidersIcon } from "./NavIcons";
 import { TimelineCanvasDay } from "./timeline/TimelineCanvasDay";
 import { TimelineCanvasWeek } from "./timeline/TimelineCanvasWeek";
 import "../views/timeline.css";
 
-const MIN_SIDEBAR_WIDTH = SIDEBAR_MENU_CONFIG.timeline.minWidth;
+export interface TimelineHeaderSummary {
+  mode: "day" | "week";
+  dateLabel: string;
+  totalSec: number | null;
+  windowsSec: number;
+  androidSec: number;
+}
 
 interface Props {
   dayCutoffHour: number;
   scope: DeviceScope;
-  isPaused: boolean;
-  deviceControls: ReactNode;
-  sidebarWidth: number;
-  defaultSidebarWidth: number;
-  onChangeSidebarWidth: (width: number, persist?: boolean) => void;
+  isPaused?: boolean;
   initialDayVm?: TimelineDayViewModel | null;
   refreshTrigger?: number;
+  selectedBlockKey?: string | null;
+  onSelectBlock?: (block: TimelineBlock | null) => void;
+  onActiveBlockSync?: (block: TimelineBlock | null) => void;
+  onHeaderSummaryChange?: (summary: TimelineHeaderSummary) => void;
   onTodaySnapshot?: (vm: TimelineDayViewModel) => void;
   onWeekTodaySummary?: (activeSec: number, categories: CategoryDef[]) => void;
-  onInspectEntity?: (entityKey: string) => void;
   onResumeCollection?: () => void;
-  onCategoriesChanged?: (categories: CategoryDef[]) => void;
+  onOpenCategoryManager?: () => void;
 }
 
 type TimelineMode = "day" | "week";
@@ -59,21 +51,22 @@ type TimelineMode = "day" | "week";
 export function ActivityTimelinePanel({
   dayCutoffHour,
   scope,
-  isPaused,
-  deviceControls,
-  sidebarWidth,
-  defaultSidebarWidth,
-  onChangeSidebarWidth,
+  isPaused = false,
   initialDayVm,
   refreshTrigger = 0,
+  selectedBlockKey: controlledSelectedBlockKey,
+  onSelectBlock,
+  onActiveBlockSync,
+  onHeaderSummaryChange,
   onTodaySnapshot,
   onWeekTodaySummary,
-  onInspectEntity,
   onResumeCollection,
-  onCategoriesChanged,
+  onOpenCategoryManager,
 }: Props) {
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [mode, setMode] = useState<TimelineMode>("day");
+  const [trimToActive, setTrimToActive] = useState(true);
+  const [scrollToNowTick, setScrollToNowTick] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [dayVm, setDayVm] = useState<TimelineDayViewModel | null>(() => initialDayVm ?? null);
@@ -82,127 +75,20 @@ export function ActivityTimelinePanel({
 
   const [mutedCategories, setMutedCategories] = useState<Set<string>>(() => new Set());
   const [showIdle, setShowIdle] = useState(true);
-  const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
-  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [internalBlockKey, setInternalBlockKey] = useState<string | null>(null);
 
-  const [containerWidth, setContainerWidth] = useState<number>(0);
-  const [isResizing, setIsResizing] = useState(false);
+  const isControlled = controlledSelectedBlockKey !== undefined;
+  const selectedBlockKey = isControlled ? controlledSelectedBlockKey : internalBlockKey;
 
-  const splitLayoutRef = useRef<HTMLDivElement>(null);
-  const sidePanelRef = useRef<HTMLElement>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
   const usedBootRef = useRef(false);
   const onTodaySnapshotRef = useRef(onTodaySnapshot);
   onTodaySnapshotRef.current = onTodaySnapshot;
   const onWeekTodaySummaryRef = useRef(onWeekTodaySummary);
   onWeekTodaySummaryRef.current = onWeekTodaySummary;
-
-  const maxSidebarWidth = useMemo(
-    () => getMaxAllowedSidebarWidth("timeline", containerWidth, sidebarWidth),
-    [containerWidth, sidebarWidth],
-  );
-
-  const effectiveSidebarWidth = useMemo(
-    () => clampEffectiveSidebarWidth("timeline", sidebarWidth, containerWidth),
-    [sidebarWidth, containerWidth],
-  );
-
-  useLayoutEffect(() => {
-    const el = splitLayoutRef.current;
-    if (!el) return;
-
-    const update = (w: number) => {
-      const rounded = Math.round(w);
-      setContainerWidth((prev) => (prev === rounded ? prev : rounded));
-    };
-
-    update(el.getBoundingClientRect().width);
-
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        update(entry.contentRect.width);
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => () => dragCleanupRef.current?.(), []);
-
-  useEffect(() => {
-    sidePanelRef.current?.scrollTo({ top: 0 });
-    sidePanelRef.current?.querySelector(".tl-insp-body")?.scrollTo({ top: 0 });
-  }, [selectedBlockKey, selectedDate, mode]);
-
-  const handleResizePointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-
-      dragCleanupRef.current?.();
-
-      const startX = e.clientX;
-      const startWidth = effectiveSidebarWidth;
-      const maxW = maxSidebarWidth;
-      let latestWidth = startWidth;
-
-      const prevCursor = document.body.style.cursor;
-      const prevUserSelect = document.body.style.userSelect;
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      setIsResizing(true);
-
-      const onPointerMove = (ev: PointerEvent) => {
-        const delta = startX - ev.clientX;
-        const clamped = Math.round(
-          Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxW, startWidth + delta)),
-        );
-        latestWidth = clamped;
-        onChangeSidebarWidth(clamped, false);
-      };
-
-      const finish = () => {
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", finish);
-        window.removeEventListener("pointercancel", finish);
-        document.body.style.cursor = prevCursor;
-        document.body.style.userSelect = prevUserSelect;
-        dragCleanupRef.current = null;
-        setIsResizing(false);
-        onChangeSidebarWidth(latestWidth, true);
-      };
-
-      dragCleanupRef.current = finish;
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", finish);
-      window.addEventListener("pointercancel", finish);
-    },
-    [effectiveSidebarWidth, maxSidebarWidth, onChangeSidebarWidth],
-  );
-
-  const handleResizeDoubleClick = useCallback(() => {
-    onChangeSidebarWidth(defaultSidebarWidth, true);
-  }, [defaultSidebarWidth, onChangeSidebarWidth]);
-
-  const handleResizeKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLDivElement>) => {
-      const step = e.shiftKey ? 64 : 24;
-      let next: number | null = null;
-      if (e.key === "ArrowLeft") {
-        next = Math.min(maxSidebarWidth, effectiveSidebarWidth + step);
-      } else if (e.key === "ArrowRight") {
-        next = Math.max(MIN_SIDEBAR_WIDTH, effectiveSidebarWidth - step);
-      } else if (e.key === "Home") {
-        next = defaultSidebarWidth;
-      }
-      if (next !== null) {
-        e.preventDefault();
-        onChangeSidebarWidth(next, true);
-      }
-    },
-    [defaultSidebarWidth, effectiveSidebarWidth, maxSidebarWidth, onChangeSidebarWidth],
-  );
+  const onActiveBlockSyncRef = useRef(onActiveBlockSync);
+  onActiveBlockSyncRef.current = onActiveBlockSync;
+  const onHeaderSummaryChangeRef = useRef(onHeaderSummaryChange);
+  onHeaderSummaryChangeRef.current = onHeaderSummaryChange;
 
   const today = currentLogicalDate(dayCutoffHour);
   const displayDate = selectedDate ?? today;
@@ -292,20 +178,23 @@ export function ActivityTimelinePanel({
     return null;
   }, [selectedBlockKey, mode, dayVm, weekVm]);
 
-  const clearSelection = useCallback(() => setSelectedBlockKey(null), []);
-
   useEffect(() => {
-    if (!selectedBlockKey || showCategoryModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") clearSelection();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clearSelection, selectedBlockKey, showCategoryModal]);
+    onActiveBlockSyncRef.current?.(selectedBlock);
+  }, [selectedBlock]);
 
-  const toggleBlock = (block: TimelineBlock) => {
-    setSelectedBlockKey((prev) => (prev === block.block_key ? null : block.block_key));
-  };
+  const clearSelection = useCallback(() => {
+    if (!isControlled) setInternalBlockKey(null);
+    onSelectBlock?.(null);
+  }, [isControlled, onSelectBlock]);
+
+  const toggleBlock = useCallback(
+    (block: TimelineBlock) => {
+      const next = selectedBlockKey === block.block_key ? null : block;
+      if (!isControlled) setInternalBlockKey(next?.block_key ?? null);
+      onSelectBlock?.(next);
+    },
+    [isControlled, onSelectBlock, selectedBlockKey],
+  );
 
   const categoryDurations = useMemo(() => {
     const map = new Map<string, number>();
@@ -344,13 +233,27 @@ export function ActivityTimelinePanel({
       ? weekVm?.week_range_label ?? formatIsoDateJa(displayDate)
       : dayVm?.date_subtitle ?? formatIsoDateJa(displayDate);
 
-  const centerTotalSec = mode === "week" ? weekVm?.week_total_sec : dayVm?.active_sec;
+  const centerTotalSec = mode === "week" ? weekVm?.week_total_sec ?? null : dayVm?.active_sec ?? null;
+  const windowsSec = mode === "day" ? dayVm?.windows_sec ?? 0 : 0;
+  const androidSec = mode === "day" ? dayVm?.android_sec ?? 0 : 0;
+
+  useEffect(() => {
+    onHeaderSummaryChangeRef.current?.({
+      mode,
+      dateLabel: centerTitle,
+      totalSec: centerTotalSec,
+      windowsSec,
+      androidSec,
+    });
+  }, [mode, centerTitle, centerTotalSec, windowsSec, androidSec]);
+
+  const hasActiveFilter = mutedCategories.size > 0 || !showIdle;
 
   return (
-    <section className="activity-timeline-panel" aria-label="タイムライン">
-      {/* Clean 3-Zone Calendar Header */}
-      <header className="page-header">
-        <div className="page-header-left">
+    <section className="tab-view activity-timeline-panel" aria-label="タイムライン">
+      {/* Row 1: Unified Primary Toolbar (Date Navigation + Range & Scale Controls) */}
+      <div className="tab-toolbar">
+        <div className="tab-toolbar-left">
           <div className="activity-timeline-controls" role="group" aria-label="表示日を変更">
             <button
               type="button"
@@ -394,30 +297,44 @@ export function ActivityTimelinePanel({
               }}
             />
           </div>
+
+          <span className="toolbar-date-label tabular">{centerTitle}</span>
         </div>
 
-        <div className="page-header-center">
-          <h1 className="page-title tabular">{centerTitle}</h1>
-          {typeof centerTotalSec === "number" && (
-            <span className="page-subtitle tabular">{formatDurationCompact(centerTotalSec)}</span>
+        <div className="tab-toolbar-right">
+          {mode === "day" && dayVm?.is_today && (
+            <button
+              type="button"
+              className="toolbar-chip-btn"
+              onClick={() => setScrollToNowTick((t) => t + 1)}
+              title="現在時刻のラインまでスクロール"
+            >
+              現在時刻
+            </button>
           )}
-        </div>
 
-        <div className="page-header-right">
-          {deviceControls}
-
-          <div className="segmented" role="group" aria-label="表示期間">
+          <div className="segmented" role="group" aria-label="表示時間帯">
             <button
               type="button"
               className="seg-btn"
-              aria-pressed={mode === "week"}
-              onClick={() => {
-                setMode("week");
-                clearSelection();
-              }}
+              aria-pressed={trimToActive}
+              onClick={() => setTrimToActive(true)}
+              title="稼働している時間帯だけを表示して余白を省きます"
             >
-              週
+              稼働帯
             </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={!trimToActive}
+              onClick={() => setTrimToActive(false)}
+              title="24時間すべてを表示します"
+            >
+              24h
+            </button>
+          </div>
+
+          <div className="segmented" role="group" aria-label="表示期間">
             <button
               type="button"
               className="seg-btn"
@@ -429,64 +346,79 @@ export function ActivityTimelinePanel({
             >
               日
             </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Slim Category Filter Strip */}
-      {categories.length > 0 && (
-        <div className="tl-filter-bar" role="toolbar" aria-label="カテゴリ表示切替">
-          <div className="tl-filter-chips">
-            {categories.map((cat) => {
-              const muted = mutedCategories.has(cat.id);
-              const dur = categoryDurations.get(cat.id) ?? 0;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  className={`tl-filter-chip ${muted ? "muted" : ""}`}
-                  aria-pressed={!muted}
-                  onClick={() => toggleMuteCategory(cat.id)}
-                  title={muted ? `${cat.name} を強調表示に戻す` : `${cat.name} を薄く表示する`}
-                >
-                  <span className="tl-cat-dot" style={{ background: cat.color_hex }} />
-                  <span>{cat.name}</span>
-                  {dur > 0 && (
-                    <span className="tl-chip-dur tabular">{formatDurationCompact(dur)}</span>
-                  )}
-                </button>
-              );
-            })}
             <button
               type="button"
-              className={`tl-filter-chip tl-chip-idle ${!showIdle ? "muted" : ""}`}
-              aria-pressed={showIdle}
-              onClick={() => setShowIdle((v) => !v)}
+              className="seg-btn"
+              aria-pressed={mode === "week"}
+              onClick={() => {
+                setMode("week");
+                clearSelection();
+              }}
             >
-              <span>離席・中断</span>
+              週
             </button>
-            {mutedCategories.size > 0 && (
+          </div>
+        </div>
+      </div>
+
+      {/* Row 2: Unified Category Filter Strip */}
+      <div className="tab-filterbar" role="toolbar" aria-label="カテゴリ表示切替">
+        <div className="filterbar-chips">
+          {categories.map((cat) => {
+            const muted = mutedCategories.has(cat.id);
+            const dur = categoryDurations.get(cat.id) ?? 0;
+            return (
               <button
+                key={cat.id}
                 type="button"
-                className="tl-link-btn"
-                onClick={() => setMutedCategories(new Set())}
+                className={`filter-chip ${muted ? "muted" : "active"}`}
+                aria-pressed={!muted}
+                onClick={() => toggleMuteCategory(cat.id)}
+                title={muted ? `${cat.name} を強調表示に戻す` : `${cat.name} を薄く表示する`}
               >
-                すべて表示
+                <span className="filter-chip-dot" style={{ background: cat.color_hex }} />
+                <span>{cat.name}</span>
+                {dur > 0 && (
+                  <span className="filter-chip-meta tabular">{formatDurationCompact(dur)}</span>
+                )}
               </button>
-            )}
-          </div>
-
-          <div className="tl-filter-actions">
+            );
+          })}
+          <button
+            type="button"
+            className={`filter-chip ${!showIdle ? "muted" : "active"}`}
+            aria-pressed={showIdle}
+            onClick={() => setShowIdle((v) => !v)}
+          >
+            <span>離席・中断</span>
+          </button>
+          {hasActiveFilter && (
             <button
               type="button"
-              className="tl-mini-chip"
-              onClick={() => setShowCategoryModal(true)}
+              className="filterbar-reset-btn"
+              onClick={() => {
+                setMutedCategories(new Set());
+                setShowIdle(true);
+              }}
             >
-              カテゴリ編集
+              リセット
+            </button>
+          )}
+        </div>
+
+        {onOpenCategoryManager && (
+          <div className="filterbar-actions">
+            <button
+              type="button"
+              className="toolbar-chip-btn"
+              onClick={onOpenCategoryManager}
+            >
+              <SlidersIcon />
+              <span>カテゴリ編集</span>
             </button>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {failed && (
         <div className="activity-timeline-notice" role="status">
@@ -497,82 +429,41 @@ export function ActivityTimelinePanel({
         </div>
       )}
 
-      <div
-        ref={splitLayoutRef}
-        className="tl-split-layout"
-        style={{ "--tl-sidebar-width": `${effectiveSidebarWidth}px` } as CSSProperties}
-      >
-        <div className="tl-canvas-pane">
-          {mode === "day" && dayVm ? (
-            <TimelineCanvasDay
-              data={dayVm}
-              mutedCategories={mutedCategories}
-              showIdle={showIdle}
-              selectedBlockKey={selectedBlockKey}
-              onSelectBlock={toggleBlock}
-              onClearSelection={clearSelection}
-              onResumeCollection={onResumeCollection}
-            />
-          ) : mode === "week" && weekVm ? (
-            <TimelineCanvasWeek
-              data={weekVm}
-              mutedCategories={mutedCategories}
-              showIdle={showIdle}
-              selectedBlockKey={selectedBlockKey}
-              onSelectBlock={toggleBlock}
-              onClearSelection={clearSelection}
-              onJumpToDay={(date) => {
-                chooseDate(date);
-                setMode("day");
-              }}
-            />
-          ) : failed ? null : (
-            <div className="tl-canvas-shell tl-canvas-loading">
-              <p className="activity-timeline-notice" role="status">
-                読み込み中…
-              </p>
-            </div>
-          )}
-        </div>
-
-        <div
-          className={`tl-split-resizer ${isResizing ? "active" : ""}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="右サイドバーの幅を変更"
-          aria-valuemin={MIN_SIDEBAR_WIDTH}
-          aria-valuemax={maxSidebarWidth}
-          aria-valuenow={effectiveSidebarWidth}
-          tabIndex={0}
-          title={`ドラッグで幅を変更 · ダブルクリックでデフォルト幅 (${defaultSidebarWidth}px) にリセット`}
-          onPointerDown={handleResizePointerDown}
-          onDoubleClick={handleResizeDoubleClick}
-          onKeyDown={handleResizeKeyDown}
-        />
-
-        <aside ref={sidePanelRef} className="tl-side-panel" aria-label="ブロック詳細">
-          {selectedBlock ? (
-            <TimelineBlockInspector
-              block={selectedBlock}
-              onClearSelection={clearSelection}
-              onInspectEntity={onInspectEntity}
-            />
-          ) : (
-            <InspectorPlaceholder tab="timeline" />
-          )}
-        </aside>
+      <div className="tl-canvas-pane">
+        {mode === "day" && dayVm ? (
+          <TimelineCanvasDay
+            data={dayVm}
+            mutedCategories={mutedCategories}
+            showIdle={showIdle}
+            trimToActive={trimToActive}
+            scrollToNowTick={scrollToNowTick}
+            selectedBlockKey={selectedBlockKey}
+            onSelectBlock={toggleBlock}
+            onClearSelection={clearSelection}
+            onResumeCollection={onResumeCollection}
+          />
+        ) : mode === "week" && weekVm ? (
+          <TimelineCanvasWeek
+            data={weekVm}
+            mutedCategories={mutedCategories}
+            showIdle={showIdle}
+            trimToActive={trimToActive}
+            selectedBlockKey={selectedBlockKey}
+            onSelectBlock={toggleBlock}
+            onClearSelection={clearSelection}
+            onJumpToDay={(date) => {
+              chooseDate(date);
+              setMode("day");
+            }}
+          />
+        ) : failed ? null : (
+          <div className="tl-canvas-shell tl-canvas-loading">
+            <p className="activity-timeline-notice" role="status">
+              読み込み中…
+            </p>
+          </div>
+        )}
       </div>
-
-      {showCategoryModal && (
-        <CategoryManagerModal
-          categories={categories}
-          onClose={() => setShowCategoryModal(false)}
-          onUpdated={(next) => {
-            onCategoriesChanged?.(next);
-            reload();
-          }}
-        />
-      )}
     </section>
   );
 }

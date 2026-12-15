@@ -74,6 +74,8 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         .title("Pastracker")
         .inner_size(1360.0, 880.0)
         .min_inner_size(1024.0, 680.0)
+        .decorations(false)
+        .shadow(true)
         .center()
         .theme(Some(tauri::Theme::Dark))
         .background_color(DARK_CANVAS)

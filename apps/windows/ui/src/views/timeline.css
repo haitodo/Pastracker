@@ -17,67 +17,6 @@
 /* ==========================================================================
  * Proton Calendar-Inspired Timeline Canvas & Icon-First Block Sidebar
  * ========================================================================== */
-.tl-filter-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 10px;
-  flex-wrap: nowrap;
-  padding: 5px 14px;
-  margin: 0;
-  min-height: 34px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.tl-filter-chips {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  min-width: 0;
-}
-
-.tl-filter-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.tl-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  border-radius: 9999px;
-  padding: 0 9px;
-  height: 23px;
-  font-family: var(--font-sans);
-  font-size: 11px;
-  font-weight: var(--font-weight-emphasis);
-  cursor: pointer;
-  transition: opacity 120ms ease, background 110ms ease, border-color 110ms ease, color 110ms ease;
-}
-
-.tl-filter-chip:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.tl-filter-chip.muted {
-  opacity: 0.36;
-  border-style: dashed;
-}
-
-.tl-chip-dur {
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
 .tl-cat-dot {
   width: 7px;
   height: 7px;
@@ -108,33 +47,6 @@
   background: var(--stamp-soft);
 }
 
-.tl-mini-chip {
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  border-radius: 6px;
-  padding: 0 9px;
-  height: 24px;
-  font-family: var(--font-sans);
-  font-size: 11px;
-  font-weight: var(--font-weight-emphasis);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
-}
-
-.tl-mini-chip:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.tl-mini-chip.active {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
 .tl-muted-sm {
   font-size: 12px;
   color: var(--text-secondary);
@@ -155,88 +67,21 @@
   color: var(--status-warn);
 }
 
-/* Calendar and block details keep the same columns across selections. */
-.tl-split-layout {
-  position: relative;
-  isolation: isolate;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--tl-sidebar-width, 460px);
-  grid-template-rows: minmax(0, 1fr);
-  flex: 1 1 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
 .tl-canvas-pane {
-  grid-column: 1;
-  grid-row: 1;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  height: 100%;
   display: flex;
   flex-direction: column;
   position: relative;
   z-index: 1;
   isolation: isolate;
+  overflow: hidden;
 }
 
 .tl-canvas-loading {
   align-items: center;
   justify-content: center;
-}
-
-/* Tactile Draggable Split Resizer */
-.tl-split-resizer {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  right: var(--tl-sidebar-width, 460px);
-  width: 9px;
-  transform: translateX(50%);
-  z-index: 26;
-  cursor: col-resize;
-  touch-action: none;
-  outline: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.tl-split-resizer::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 2px;
-  transform: translateX(-50%);
-  background: transparent;
-  transition: background 120ms ease;
-}
-
-.tl-split-resizer::after {
-  content: "";
-  width: 3px;
-  height: 28px;
-  border-radius: 9999px;
-  background: var(--border-strong);
-  opacity: 0;
-  transition: opacity 120ms ease, background 120ms ease;
-  position: relative;
-  z-index: 1;
-}
-
-.tl-split-resizer:hover::before,
-.tl-split-resizer:focus-visible::before,
-.tl-split-resizer.active::before {
-  background: var(--stamp);
-}
-
-.tl-split-resizer:hover::after,
-.tl-split-resizer:focus-visible::after,
-.tl-split-resizer.active::after {
-  opacity: 1;
-  background: var(--stamp);
 }
 
 /* Calendar Canvas Shell */
@@ -251,63 +96,6 @@
   min-height: 0;
   height: 100%;
   box-shadow: none;
-}
-
-.tl-canvas-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 10px;
-  min-height: 34px;
-  padding: 4px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
-  flex-shrink: 0;
-}
-
-.tl-canvas-stats {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 10px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.tl-canvas-stats > span {
-  white-space: nowrap;
-}
-
-.tl-canvas-stats strong {
-  color: var(--text-primary);
-}
-
-.tl-canvas-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-  opacity: 0.78;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-left: 4px;
-}
-
-.tl-stat-dev {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.tl-canvas-tools {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
 }
 
 .tl-pause-banner {
@@ -1049,20 +837,8 @@
 }
 
 /* ==========================================================================
- * Block Detail Sidebar
+ * Block Detail Inspector (Hosted inside Unified .right-pane)
  * ========================================================================== */
-.tl-side-panel {
-  grid-column: 2;
-  grid-row: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--bg-sidebar);
-  border-left: 1px solid var(--border-subtle);
-  container-type: inline-size;
-  container-name: tl-inspector;
-}
-
 .tl-inspector-pane {
   display: flex;
   flex-direction: column;
@@ -1070,12 +846,13 @@
   min-height: 0;
   width: 100%;
   height: 100%;
+  flex: 1 1 0;
   overflow: hidden;
 }
 
-/* Sidebar Header */
+/* Sidebar Header (Harmonized with .inspector-header & .visit-details) */
 .tl-insp-header {
-  padding: 12px 15px 10px;
+  padding: 11px 14px;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -1108,7 +885,7 @@
 
 .tl-insp-heading {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 13.5px;
   letter-spacing: -0.02em;
   color: var(--text-primary);
   overflow: hidden;

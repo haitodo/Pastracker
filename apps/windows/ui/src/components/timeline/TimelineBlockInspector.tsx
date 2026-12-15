@@ -189,7 +189,7 @@ export function TimelineBlockInspector({
           </div>
           <button
             type="button"
-            className="tl-mini-chip"
+            className="pill-btn"
             onClick={onClearSelection}
             title="ブロックの選択を解除 (Esc)"
           >

@@ -182,3 +182,57 @@ export function MoonIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+export function RefreshSyncIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14.75 7.5A6 6 0 0 0 4.4 4.85L3 6.25" />
+      <path d="M3 3.25v3h3" />
+      <path d="M3.25 10.5a6 6 0 0 0 10.35 2.65L15 11.75" />
+      <path d="M15 14.75v-3h-3" />
+    </svg>
+  );
+}
+
+export function SlidersIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 5.5h7.5M13.5 5.5H15M3 12.5h2.5M8.5 12.5H15" />
+      <circle cx="12" cy="5.5" r="1.5" />
+      <circle cx="7" cy="12.5" r="1.5" />
+    </svg>
+  );
+}
+
+export function WindowMinimizeIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="square" aria-hidden="true">
+      <path d="M1 5.5h8" />
+    </svg>
+  );
+}
+
+export function WindowMaximizeIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.1" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="7" height="7" rx="0.8" />
+    </svg>
+  );
+}
+
+export function WindowRestoreIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.1" aria-hidden="true">
+      <rect x="1.5" y="3" width="5.5" height="5.5" rx="0.6" />
+      <path d="M3.2 3V2.1c0-.33.27-.6.6-.6h4.1c.33 0 .6.27.6.6v4.1c0 .33-.27.6-.6.6H7" />
+    </svg>
+  );
+}
+
+export function WindowCloseIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" aria-hidden="true">
+      <path d="M1.75 1.75l6.5 6.5M8.25 1.75l-6.5 6.5" />
+    </svg>
+  );
+}

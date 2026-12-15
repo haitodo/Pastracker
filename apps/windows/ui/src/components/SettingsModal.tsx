@@ -272,8 +272,9 @@ const SHORTCUT_ITEMS: ReadonlyArray<readonly [string, string]> = [
   ["Ctrl + 1", "タイムラインを表示"],
   ["Ctrl + 2", "アプリ・サイト一覧を表示"],
   ["Ctrl + 3", "履歴検索を表示"],
+  ["Ctrl + F", "アプリ・サイト／履歴検索の検索欄にフォーカス"],
   ["Ctrl + ,", "設定ウィンドウを開く / 閉じる"],
-  ["Esc", "設定ウィンドウ・ポップオーバー・詳細選択を閉じる"],
+  ["Esc", "モーダル・ポップオーバー・詳細選択を閉じる"],
   ["← / →（区切り線フォーカス時）", "右サイドバーの幅を 24px 単位で調整（Shift で 64px）"],
   ["Home / ダブルクリック（区切り線）", "右サイドバーの幅をデフォルト値にリセット"],
 ];
@@ -874,7 +875,7 @@ export function SettingsModal({
                     <div>
                       <h3 className="settings-card-title">画面別の右サイドバーデフォルト幅</h3>
                       <p className="settings-description" style={{ marginBottom: 0 }}>
-                        タイムライン・アプリ一覧・Web履歴のそれぞれに最適な幅を個別に指定できます。
+                        タイムライン・アプリ・サイト・履歴検索のそれぞれに最適な幅を個別に指定できます。
                       </p>
                     </div>
                     <button

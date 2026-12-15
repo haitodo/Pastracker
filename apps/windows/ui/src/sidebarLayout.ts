@@ -61,8 +61,8 @@ export const SIDEBAR_MENU_CONFIG: Record<SidebarMenuKey, SidebarMenuConfig> = {
   },
   history: {
     key: "history",
-    label: "Web履歴",
-    description: "履歴の右側にある訪問ページとサイトの詳細欄",
+    label: "履歴検索",
+    description: "一覧の右側にある訪問ページやアプリタイトルの詳細欄",
     factoryDefault: SIDEBAR_DEFAULT_WIDTH,
     minWidth: SIDEBAR_MIN_WIDTH,
     maxWidth: SIDEBAR_MAX_WIDTH,

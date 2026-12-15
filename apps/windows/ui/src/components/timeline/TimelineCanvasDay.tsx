@@ -20,6 +20,8 @@ interface Props {
   data: TimelineDayViewModel;
   mutedCategories: Set<string>;
   showIdle: boolean;
+  trimToActive?: boolean;
+  scrollToNowTick?: number;
   selectedBlockKey: string | null;
   onSelectBlock: (block: TimelineBlock) => void;
   onClearSelection?: () => void;
@@ -40,12 +42,13 @@ export function TimelineCanvasDay({
   data,
   mutedCategories,
   showIdle,
+  trimToActive = true,
+  scrollToNowTick = 0,
   selectedBlockKey,
   onSelectBlock,
   onClearSelection,
   onResumeCollection,
 }: Props) {
-  const [trimToActive, setTrimToActive] = useState(true);
   const [hovered, setHovered] = useState<PositionedTimelineBlock | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -138,54 +141,16 @@ export function TimelineCanvasDay({
     }
   }, [data.logical_date, trimToActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const scrollToNow = () => {
-    if (!scrollRef.current || nowOffsetY === null) return;
+  useEffect(() => {
+    if (!scrollToNowTick || !scrollRef.current || nowOffsetY === null) return;
     scrollRef.current.scrollTo({
       top: Math.max(0, nowOffsetY - scrollRef.current.clientHeight * 0.5),
       behavior: "smooth",
     });
-  };
+  }, [scrollToNowTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="tl-canvas-shell">
-      {/* Minimal Proton Calendar-style Subbar */}
-      <div className="tl-canvas-toolbar">
-        <div className="tl-canvas-stats">
-          <span>
-            稼働 <strong className="tabular">{formatDurationCompact(data.active_sec)}</strong>
-          </span>
-          {data.windows_sec > 0 && (
-            <span className="tl-stat-dev">
-              <i className="tl-origin tl-windows" />
-              <span className="tabular">{formatDurationCompact(data.windows_sec)}</span>
-            </span>
-          )}
-          {data.android_sec > 0 && (
-            <span className="tl-stat-dev">
-              <i className="tl-origin tl-android" />
-              <span className="tabular">{formatDurationCompact(data.android_sec)}</span>
-            </span>
-          )}
-        </div>
-
-        <div className="tl-canvas-tools">
-          {data.is_today && nowOffsetY !== null && (
-            <button type="button" className="tl-mini-chip" onClick={scrollToNow}>
-              現在時刻
-            </button>
-          )}
-          <button
-            type="button"
-            className={`tl-mini-chip ${trimToActive ? "active" : ""}`}
-            aria-pressed={trimToActive}
-            onClick={() => setTrimToActive((v) => !v)}
-            title="稼働している時間帯だけを表示して余白を省きます"
-          >
-            {trimToActive ? "稼働帯" : "24h"}
-          </button>
-        </div>
-      </div>
-
       {data.is_today && data.pause_state.is_paused && (
         <div className="tl-pause-banner">
           <span>記録は一時停止中です（この区間のアクティビティは保存されません）。</span>

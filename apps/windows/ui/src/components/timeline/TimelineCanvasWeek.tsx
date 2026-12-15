@@ -16,6 +16,7 @@ interface Props {
   data: WeekTimelineViewModel;
   mutedCategories: Set<string>;
   showIdle: boolean;
+  trimToActive?: boolean;
   selectedBlockKey: string | null;
   onSelectBlock: (block: TimelineBlock) => void;
   onClearSelection?: () => void;
@@ -28,13 +29,13 @@ export function TimelineCanvasWeek({
   data,
   mutedCategories,
   showIdle,
+  trimToActive = true,
   selectedBlockKey,
   onSelectBlock,
   onClearSelection,
   onJumpToDay,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [trimToActive, setTrimToActive] = useState(true);
   const [hovered, setHovered] = useState<{
     dayIdx: number;
     dayShort: string;
@@ -110,26 +111,6 @@ export function TimelineCanvasWeek({
 
   return (
     <div className="tl-canvas-shell tl-week-shell">
-      <div className="tl-canvas-toolbar">
-        <div className="tl-canvas-stats">
-          <span>
-            週間合計 <strong className="tabular">{formatDurationCompact(data.week_total_sec)}</strong>
-          </span>
-          <span className="tl-canvas-hint">曜日をクリックすると日表示に切り替わります</span>
-        </div>
-
-        <div className="tl-canvas-tools">
-          <button
-            type="button"
-            className={`tl-mini-chip ${trimToActive ? "active" : ""}`}
-            aria-pressed={trimToActive}
-            onClick={() => setTrimToActive((v) => !v)}
-          >
-            {trimToActive ? "稼働帯" : "24h"}
-          </button>
-        </div>
-      </div>
-
       {/* Proton Calendar-style Clean Day Headers */}
       <div className="tl-week-head-grid">
         <div className="tl-week-gutter-head" />

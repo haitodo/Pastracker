@@ -24,11 +24,17 @@ import {
 } from "./api";
 import { refreshSyncedAppIcons } from "./iconCache";
 import { refreshWhileVisible } from "./liveRefresh";
-import { ActivityTimelinePanel } from "./components/ActivityTimelinePanel";
+import {
+  ActivityTimelinePanel,
+  type TimelineHeaderSummary,
+} from "./components/ActivityTimelinePanel";
 import { DetailPanel, type DetailSelection } from "./components/DetailPanel";
 import { InspectorPlaceholder } from "./components/InspectorPlaceholder";
 import { MoonIcon, NavTabIcon, SettingsIcon, SunIcon } from "./components/NavIcons";
 import { SettingsModal, type SettingsSection } from "./components/SettingsModal";
+import { TitleBar } from "./components/TitleBar";
+import { CategoryManagerModal } from "./components/timeline/CategoryManagerModal";
+import { TimelineBlockInspector } from "./components/timeline/TimelineBlockInspector";
 import {
   clampEffectiveSidebarWidth,
   clampSidebarConfigWidth,
@@ -50,10 +56,12 @@ import {
   type DeviceScope,
   type NavTab,
   type RemoteHealthAlert,
+  type TimelineBlock,
   type TimelineDayViewModel,
 } from "./types";
-import { AppsSitesView } from "./views/AppsSitesView";
-import { WebHistoryView } from "./views/WebHistoryView";
+import { AppsSitesView, type AppsFilterSummary } from "./views/AppsSitesView";
+import { WebHistoryView, type HistoryHeaderSummary } from "./views/WebHistoryView";
+import "./views/timeline.css";
 
 const navigation = [
   ["timeline", "タイムライン"],
@@ -96,8 +104,28 @@ export function App() {
   const [appsPeriod, setAppsPeriod] = useState<"today" | "week" | "all">("week");
   const [appsData, setAppsData] = useState<AppsSitesViewModel | null>(null);
 
+  // Unified right inspector state:
+  // - Timeline: selectedBlock (block inspector) or selection (entity detail drill-down from block)
+  // - Apps / History: selection (entity or history detail)
+  const [selectedBlock, setSelectedBlock] = useState<TimelineBlock | null>(null);
   const [selection, setSelection] = useState<DetailSelection | null>(null);
+
+  const [timelineSummary, setTimelineSummary] = useState<TimelineHeaderSummary | null>(() =>
+    bootTimeline
+      ? {
+          mode: "day",
+          dateLabel: bootTimeline.date_subtitle,
+          totalSec: bootTimeline.active_sec,
+          windowsSec: bootTimeline.windows_sec,
+          androidSec: bootTimeline.android_sec,
+        }
+      : null,
+  );
+  const [appsSummary, setAppsSummary] = useState<AppsFilterSummary | null>(null);
+  const [historySummary, setHistorySummary] = useState<HistoryHeaderSummary | null>(null);
+
   const [categories, setCategories] = useState<CategoryDef[]>(() => bootTimeline?.categories ?? []);
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [showPauseMenu, setShowPauseMenu] = useState(false);
   const [settingsState, setSettingsState] = useState<{
@@ -128,6 +156,7 @@ export function App() {
   const [workspaceWidth, setWorkspaceWidth] = useState<number>(0);
   const [isRightPaneResizing, setIsRightPaneResizing] = useState(false);
   const workspaceBodyRef = useRef<HTMLDivElement>(null);
+  const rightPaneScrollRef = useRef<HTMLDivElement>(null);
   const rightPaneDragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -191,39 +220,28 @@ export function App() {
     setSidebarState({ defaults, widths });
   }, []);
 
-  const rightPaneMenuKey: SidebarMenuKey = tab === "history" ? "history" : "apps";
+  const rightPaneMenuKey: SidebarMenuKey = tab;
   const rightPaneConfig = SIDEBAR_MENU_CONFIG[rightPaneMenuKey];
-  const pinned = tab === "apps" || tab === "history";
-  const rightPaneOverlay = tab === "timeline" && workspaceWidth > 0 && workspaceWidth < 1180;
 
-  const rightPaneMaxWidth = useMemo(() => {
-    if (rightPaneOverlay && workspaceWidth > 0) {
-      return Math.max(
-        rightPaneConfig.minWidth,
-        Math.min(rightPaneConfig.maxWidth, workspaceWidth - 48),
-      );
-    }
-    return getMaxAllowedSidebarWidth(
-      rightPaneMenuKey,
-      workspaceWidth,
-      sidebarState.widths[rightPaneMenuKey],
-    );
-  }, [rightPaneConfig, rightPaneMenuKey, rightPaneOverlay, sidebarState.widths, workspaceWidth]);
+  const rightPaneMaxWidth = useMemo(
+    () =>
+      getMaxAllowedSidebarWidth(
+        rightPaneMenuKey,
+        workspaceWidth,
+        sidebarState.widths[rightPaneMenuKey],
+      ),
+    [rightPaneMenuKey, sidebarState.widths, workspaceWidth],
+  );
 
-  const rightPaneWidth = useMemo(() => {
-    const desired = sidebarState.widths[rightPaneMenuKey];
-    if (rightPaneOverlay && workspaceWidth > 0) {
-      return Math.round(Math.max(rightPaneConfig.minWidth, Math.min(rightPaneMaxWidth, desired)));
-    }
-    return clampEffectiveSidebarWidth(rightPaneMenuKey, desired, workspaceWidth);
-  }, [
-    rightPaneConfig.minWidth,
-    rightPaneMaxWidth,
-    rightPaneMenuKey,
-    rightPaneOverlay,
-    sidebarState.widths,
-    workspaceWidth,
-  ]);
+  const rightPaneWidth = useMemo(
+    () =>
+      clampEffectiveSidebarWidth(
+        rightPaneMenuKey,
+        sidebarState.widths[rightPaneMenuKey],
+        workspaceWidth,
+      ),
+    [rightPaneMenuKey, sidebarState.widths, workspaceWidth],
+  );
 
   const handleRightPaneResizePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -379,13 +397,21 @@ export function App() {
   }, [refreshActiveTab]);
 
   const latestRefresh = useRef(refreshAfterChange);
-  useEffect(() => { latestRefresh.current = refreshAfterChange; }, [refreshAfterChange]);
+  useEffect(() => {
+    latestRefresh.current = refreshAfterChange;
+  }, [refreshAfterChange]);
   useEffect(() => {
     let active = true;
-    void pendingBootNames()?.then(() => {
-      if (active) void latestRefresh.current();
-    }).catch(() => { /* The regular 30s refresh still runs. */ });
-    return () => { active = false; };
+    void pendingBootNames()
+      ?.then(() => {
+        if (active) void latestRefresh.current();
+      })
+      .catch(() => {
+        /* The regular 30s refresh still runs. */
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Refresh foreground live metrics every 30s on Apps tab ONLY while window is open
@@ -395,18 +421,29 @@ export function App() {
     return refreshWhileVisible(refreshAfterChange);
   }, [tab, refreshAfterChange]);
 
-  const changeTab = useCallback((next: NavTab) => {
-    if (next === tab) return;
-    setSelection(null);
-    setTab(next);
-  }, [tab]);
+  const changeTab = useCallback(
+    (next: NavTab) => {
+      if (next === tab) return;
+      setSelection(null);
+      setSelectedBlock(null);
+      setTab(next);
+    },
+    [tab],
+  );
 
-  // キーボードショートカット Ctrl+1..3（画面切替）、Ctrl+,（設定ウィンドウ開閉）
+  // Reset block inspector scroll when selected block changes
+  useEffect(() => {
+    rightPaneScrollRef.current?.scrollTo({ top: 0 });
+    rightPaneScrollRef.current?.querySelector(".tl-insp-body")?.scrollTo({ top: 0 });
+  }, [selectedBlock?.block_key, tab]);
+
+  // キーボードショートカット Ctrl+1..3（画面切替）、Ctrl+,（設定ウィンドウ開閉）、Esc（階層的に閉じる）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key >= "1" && e.key <= "3") {
         e.preventDefault();
         closeSettings();
+        setShowCategoryModal(false);
         changeTab(navigation[Number(e.key) - 1][0]);
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "," || e.key === "4")) {
         e.preventDefault();
@@ -420,13 +457,28 @@ export function App() {
           closeSettings();
           return;
         }
-        setSelection(null);
-        setShowPauseMenu(false);
+        if (showCategoryModal) {
+          e.preventDefault();
+          setShowCategoryModal(false);
+          return;
+        }
+        if (showPauseMenu) {
+          e.preventDefault();
+          setShowPauseMenu(false);
+          return;
+        }
+        if (selection) {
+          setSelection(null);
+          return;
+        }
+        if (selectedBlock) {
+          setSelectedBlock(null);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [changeTab, closeSettings, settingsState.open]);
+  }, [changeTab, closeSettings, selectedBlock, selection, settingsState.open, showCategoryModal, showPauseMenu]);
 
   const handleChangeDayCutoff = async (nextHour: number) => {
     setDayCutoffHour(nextHour);
@@ -469,219 +521,171 @@ export function App() {
     }
   };
 
+  const handleSelectTimelineBlock = useCallback((block: TimelineBlock | null) => {
+    setSelection(null);
+    setSelectedBlock(block);
+  }, []);
+
+  const handleSyncActiveBlock = useCallback((block: TimelineBlock | null) => {
+    setSelectedBlock((prev) => {
+      if (!prev && !block) return prev;
+      return block;
+    });
+  }, []);
+
   const isPaused = liveStatus.isPaused;
-  const showRightPane = pinned || (tab === "timeline" && selection !== null);
-  // Web履歴にはデバイス切替がなく、別画面の Android 絞り込みは適用しない。
+  // 履歴から開いたサイト・アプリ詳細は全デバイス横断で表示し、同期モバイル訪問でも利用統計が見えるようにする。
   const detailScope = tab === "history" ? "all" : scope;
-  const pageLabel = navigation.find(([id]) => id === tab)?.[1];
-  const pageSubtitle =
-    tab === "apps" && appsData
-      ? `${appsData.total_items}件 · ${formatDuration(appsData.total_sec)}`
-      : null;
+  const pageLabel = navigation.find(([id]) => id === tab)?.[1] ?? "タイムライン";
 
   const visibleAlerts = healthAlerts.filter(
     (a) => !dismissedAlertKeys.includes(a.alert_key),
   );
 
-  const deviceControls = tab !== "history" && (
-    <div className="segmented" role="group" aria-label="対象デバイス">
-      {(
-        [
-          ["all", "すべて"],
-          ["windows", "Win"],
-          ["android", "Android"],
-        ] as const
-      ).map(([id, label]) => (
-        <button
-          type="button"
-          key={id}
-          className="seg-btn"
-          aria-pressed={scope === id}
-          onClick={() => setScope(id)}
-        >
-          {id !== "all" && <span className={`device-dot ${id}`} aria-hidden="true" />}
-          {label}
-        </button>
-      ))}
-    </div>
-  );
+  const titlebarContextMeta = useMemo(() => {
+    if (tab === "timeline" && timelineSummary && timelineSummary.totalSec !== null) {
+      return (
+        <span className="titlebar-meta-group">
+          <span>
+            {timelineSummary.mode === "week" ? "週間 " : "稼働 "}
+            <strong className="titlebar-meta-strong">
+              {formatDurationCompact(timelineSummary.totalSec)}
+            </strong>
+          </span>
+          {timelineSummary.mode === "day" && timelineSummary.windowsSec > 0 && (
+            <span className="titlebar-dev-stat">
+              <span className="device-dot windows" aria-hidden="true" />
+              {formatDurationCompact(timelineSummary.windowsSec)}
+            </span>
+          )}
+          {timelineSummary.mode === "day" && timelineSummary.androidSec > 0 && (
+            <span className="titlebar-dev-stat">
+              <span className="device-dot android" aria-hidden="true" />
+              {formatDurationCompact(timelineSummary.androidSec)}
+            </span>
+          )}
+        </span>
+      );
+    }
+    if (tab === "apps" && appsData) {
+      if (appsSummary?.filtered) {
+        return `${appsSummary.visibleCount}/${appsSummary.totalCount}件 · ${formatDuration(appsSummary.visibleSec)}`;
+      }
+      return `${appsData.total_items}件 · ${formatDuration(appsData.total_sec)}`;
+    }
+    if (tab === "history" && historySummary) {
+      if (historySummary.loading) return "検索中…";
+      return `${historySummary.count}件${historySummary.useCloud ? " · クラウド横断" : ""}`;
+    }
+    return null;
+  }, [appsData, appsSummary, historySummary, tab, timelineSummary]);
 
-  const liveCompact = formatDurationCompact(liveStatus.activeSec).replace(" ", "");
+  const showingBlockInspector = tab === "timeline" && !selection && selectedBlock !== null;
+  const inspectorMode = showingBlockInspector ? "block" : selection ? "detail" : "empty";
+  const rightPaneAriaLabel = tab === "timeline" && !selection ? "ブロック詳細" : "詳細インスペクタ";
+
+  const timelineParentBack =
+    tab === "timeline" && selectedBlock
+      ? {
+          label: `${selectedBlock.kind === "activity" ? selectedBlock.category_name : selectedBlock.title} (${selectedBlock.start_label}–${selectedBlock.end_label})`,
+          onBack: () => setSelection(null),
+        }
+      : undefined;
 
   return (
     <div className="app-shell">
-      <aside className="sidebar" aria-label="メインナビゲーション">
-        <div className="brand-row" title="Pastracker">
-          <div className="brand-mark">PT</div>
-        </div>
+      {/* Integrated Full-Width Frameless Title Bar with Common Cross-Tab Controls */}
+      <TitleBar
+        tab={tab}
+        tabLabel={pageLabel}
+        contextMeta={titlebarContextMeta}
+        scope={scope}
+        onChangeScope={setScope}
+        activeSec={liveStatus.activeSec}
+        isPaused={isPaused}
+        startLabel={liveStatus.startLabel}
+        dayCutoffHour={dayCutoffHour}
+        showPauseMenu={showPauseMenu}
+        onTogglePauseMenu={() => setShowPauseMenu((v) => !v)}
+        onClosePauseMenu={() => setShowPauseMenu(false)}
+        onTimedPause={(mins) => void handleTimedPause(mins)}
+        onResume={() => void handleResume()}
+        quickSyncing={quickSyncing}
+        hasHealthAlert={visibleAlerts.length > 0}
+        onQuickSync={() => void handleQuickSync()}
+      />
 
-        <nav className="nav-list">
-          {navigation.map(([id, label], idx) => (
+      <div className="app-body">
+        {/* Slim Icon Navigation Rail (no PT logo area) */}
+        <aside className="sidebar" aria-label="メインナビゲーション">
+          <nav className="nav-list">
+            {navigation.map(([id, label], idx) => (
+              <button
+                key={id}
+                type="button"
+                className="nav-btn"
+                aria-current={tab === id ? "page" : undefined}
+                aria-label={label}
+                title={`${label} (Ctrl+${idx + 1})`}
+                onClick={() => changeTab(id)}
+              >
+                <NavTabIcon tab={id} />
+              </button>
+            ))}
+          </nav>
+
+          <div className="sidebar-spacer" />
+
+          <div className="rail-bottom">
             <button
-              key={id}
               type="button"
-              className="nav-btn"
-              aria-current={tab === id ? "page" : undefined}
-              aria-label={label}
-              title={`${label} (Ctrl+${idx + 1})`}
-              onClick={() => changeTab(id)}
+              className="rail-icon-btn"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+              title={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
+              aria-label={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
             >
-              <NavTabIcon tab={id} />
+              {theme === "dark" ? <SunIcon /> : <MoonIcon />}
             </button>
-          ))}
-        </nav>
-
-        <div className="sidebar-spacer" />
-
-        <div className="rail-bottom">
-          {/* ライブ記録ステータス + 時間指定一時停止ポップオーバー */}
-          <div className={`live-widget ${isPaused ? "paused" : ""}`}>
-            {showPauseMenu && (
-              <div className="pause-popover" role="menu">
-                <div className="pause-popover-head">
-                  <span>{isPaused ? "一時停止中" : "記録中"}</span>
-                  <strong className="tabular">{formatDuration(liveStatus.activeSec)}</strong>
-                </div>
-                {isPaused ? (
-                  <button
-                    type="button"
-                    className="pause-opt primary"
-                    onClick={handleResume}
-                  >
-                    ▶ 今すぐ記録を再開
-                  </button>
-                ) : (
-                  <>
-                    <div className="kicker" style={{ padding: "2px 6px" }}>
-                      時間指定の一時停止
-                    </div>
-                    <button
-                      type="button"
-                      className="pause-opt"
-                      onClick={() => handleTimedPause(15)}
-                    >
-                      15分間 一時停止
-                    </button>
-                    <button
-                      type="button"
-                      className="pause-opt primary"
-                      onClick={() => handleTimedPause(60)}
-                    >
-                      1時間 一時停止（自動再開）
-                    </button>
-                    <button
-                      type="button"
-                      className="pause-opt"
-                      onClick={() => handleTimedPause(180)}
-                    >
-                      3時間 一時停止
-                    </button>
-                    <button
-                      type="button"
-                      className="pause-opt"
-                      onClick={() => handleTimedPause(null)}
-                    >
-                      無期限で一時停止
-                    </button>
-                  </>
-                )}
-                <div className="pause-popover-meta">
-                  <span>開始 {liveStatus.startLabel ?? "--:--"}</span>
-                  <span>{String(dayCutoffHour).padStart(2, "0")}:00区切</span>
-                </div>
-              </div>
-            )}
 
             <button
               type="button"
-              className="rail-live-btn"
-              onClick={() => setShowPauseMenu((v) => !v)}
-              title={
-                isPaused
-                  ? "記録一時停止中 — クリックで再開"
-                  : `記録中 (${formatDuration(liveStatus.activeSec)}) — クリックで一時停止`
+              className={`rail-icon-btn rail-settings-btn ${settingsState.open ? "active" : ""}`}
+              onClick={() =>
+                settingsState.open ? closeSettings() : openSettings("general")
               }
-              aria-label={isPaused ? "記録を再開" : "一時停止メニュー"}
-              aria-expanded={showPauseMenu}
+              title="設定 (Ctrl+,)"
+              aria-label="設定"
+              aria-haspopup="dialog"
+              aria-expanded={settingsState.open}
             >
-              <span
-                className={`live-dot ${isPaused ? "paused" : ""}`}
-                aria-hidden="true"
-              />
+              <SettingsIcon />
             </button>
-            <span
-              className="rail-live-dur"
-              title={formatDuration(liveStatus.activeSec)}
-            >
-              {isPaused ? "停止" : liveCompact}
-            </span>
           </div>
+        </aside>
 
-          <button
-            type="button"
-            className="rail-icon-btn"
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-            title={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
-            aria-label={theme === "dark" ? "ライトモードに切替" : "ダークモードに切替"}
-          >
-            {theme === "dark" ? <SunIcon /> : <MoonIcon />}
-          </button>
-
-          <button
-            type="button"
-            className={`rail-icon-btn rail-settings-btn ${settingsState.open ? "active" : ""}`}
-            onClick={() =>
-              settingsState.open ? closeSettings() : openSettings("general")
-            }
-            title="設定 (Ctrl+,)"
-            aria-label="設定"
-            aria-haspopup="dialog"
-            aria-expanded={settingsState.open}
-          >
-            <SettingsIcon />
-          </button>
-        </div>
-      </aside>
-
-      {/* メインスクロール領域 + 右詳細インスペクタ */}
-      <div ref={workspaceBodyRef} className="workspace-body">
-        <main className="main-scroll">
+        {/* Workspace Column: Global Notices + Unified 2-Pane Body (Main | Right Inspector) */}
+        <div className="workspace-column">
           {syncNotice && (
             <div
+              className={`global-notice-bar ${syncNotice.failed ? "danger" : ""}`}
               role={syncNotice.failed ? "alert" : "status"}
-              style={{
-                display: "flex", alignItems: "center", gap: 10, padding: "7px 14px",
-                fontSize: 12, borderBottom: "1px solid var(--border-subtle)",
-                color: syncNotice.failed ? "var(--status-danger)" : "var(--text-primary)",
-              }}
             >
-              <span style={{ flex: 1, overflowWrap: "anywhere" }}>{syncNotice.message}</span>
+              <span className="global-notice-text">{syncNotice.message}</span>
               <button type="button" className="pill-btn" onClick={() => setSyncNotice(null)}>
                 閉じる
               </button>
             </div>
           )}
+
           {visibleAlerts.length > 0 && (
-            <div
-              role="status"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                padding: "7px 14px",
-                background: "var(--dev-android-soft)",
-                borderBottom: "1px solid var(--border-subtle)",
-                fontSize: 11.5,
-                color: "var(--text-primary)",
-              }}
-            >
-              <span>⚠ {formatHealthAlertJa(visibleAlerts[0].alert_key)}</span>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            <div className="global-notice-bar warn" role="status">
+              <span className="global-notice-text">
+                ⚠ {formatHealthAlertJa(visibleAlerts[0].alert_key)}
+              </span>
+              <div className="global-notice-actions">
                 <button
                   type="button"
                   className="pill-btn"
-                  style={{ padding: "2px 9px", fontSize: 11 }}
                   onClick={() => void handleQuickSync()}
                 >
                   {quickSyncing ? "同期中..." : "今すぐ同期"}
@@ -689,7 +693,6 @@ export function App() {
                 <button
                   type="button"
                   className="pill-btn"
-                  style={{ padding: "2px 8px", fontSize: 11 }}
                   onClick={() =>
                     setDismissedAlertKeys((prev) => [
                       ...prev,
@@ -703,122 +706,142 @@ export function App() {
             </div>
           )}
 
-          {tab !== "timeline" && (
-            <header className="page-header">
-              <div className="page-header-left">
-                <div className="title-group">
-                  <h1 className="page-title">{pageLabel}</h1>
-                  {pageSubtitle && (
-                    <div className="page-subtitle tabular">{pageSubtitle}</div>
-                  )}
-                </div>
-              </div>
-
-              <div className="page-header-right">{deviceControls}</div>
-            </header>
-          )}
-
-          {/* 各タブの内容 */}
-          {tab === "timeline" && (
-            <ActivityTimelinePanel
-              dayCutoffHour={dayCutoffHour}
-              scope={scope}
-              isPaused={isPaused}
-              deviceControls={deviceControls}
-              sidebarWidth={sidebarState.widths.timeline}
-              defaultSidebarWidth={sidebarState.defaults.timeline}
-              onChangeSidebarWidth={(width, persist = true) =>
-                handleChangeSidebarWidth("timeline", width, persist)
-              }
-              initialDayVm={bootTimeline}
-              refreshTrigger={refreshTick}
-              onTodaySnapshot={handleTodaySnapshot}
-              onWeekTodaySummary={handleWeekTodaySummary}
-              onInspectEntity={(key) => setSelection({ key, period: "today" })}
-              onResumeCollection={handleResume}
-              onCategoriesChanged={(next) => {
-                setCategories(next);
-                void refreshAfterChange();
-              }}
-            />
-          )}
-          {tab === "apps" && appsData && (
-            <AppsSitesView
-              data={appsData}
-              period={appsPeriod}
-              selectedKey={selection?.backTarget?.key ?? selection?.key ?? null}
-              onChangePeriod={setAppsPeriod}
-              onSelectEntity={(key) => setSelection({ key, period: appsPeriod })}
-            />
-          )}
-          {tab === "history" && (
-            <WebHistoryView
-              dayCutoffHour={dayCutoffHour}
-              selectedId={selection?.historyItem?.record_id}
-              onInspectItem={(item) =>
-                setSelection({
-                  key:
-                    item.item_kind === "app"
-                      ? (item.app_key ?? item.subtitle)
-                      : (item.domain ?? item.subtitle).toLowerCase(),
-                  period: "all",
-                  historyItem: item,
-                })
-              }
-            />
-          )}
-        </main>
-
-        {/* 右コンテキストペイン（リサイズ対応の詳細インスペクタ） */}
-        {showRightPane && (
-          <aside
-            className={[
-              "right-pane",
-              rightPaneOverlay ? "is-overlay" : "",
-              isRightPaneResizing ? "is-resizing" : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-            style={{ "--right-pane-width": `${rightPaneWidth}px` } as CSSProperties}
-            aria-label="詳細インスペクタ"
-          >
-            <div
-              className={`pane-resizer ${isRightPaneResizing ? "active" : ""}`}
-              role="separator"
-              aria-orientation="vertical"
-              aria-label={`${rightPaneConfig.label}の右サイドバー幅を変更`}
-              aria-valuemin={rightPaneConfig.minWidth}
-              aria-valuemax={rightPaneMaxWidth}
-              aria-valuenow={rightPaneWidth}
-              tabIndex={0}
-              title={`ドラッグで幅を変更 · ダブルクリックでデフォルト幅 (${sidebarState.defaults[rightPaneMenuKey]}px) にリセット`}
-              onPointerDown={handleRightPaneResizePointerDown}
-              onDoubleClick={handleRightPaneResizeDoubleClick}
-              onKeyDown={handleRightPaneResizeKeyDown}
-            />
-            {/* 選択先が変わったら前の詳細とスクロール位置をリセットする。 */}
-            <div
-              className="right-pane-scroll"
-              key={`${detailScope}:${selection?.historyItem?.record_id ?? selection?.key ?? ""}`}
-            >
-              {selection ? (
-                <DetailPanel
-                  selection={selection}
-                  onSelect={setSelection}
-                  pinned={pinned}
-                  scope={detailScope}
+          <div ref={workspaceBodyRef} className="workspace-body">
+            <main className="workspace-main">
+              {tab === "timeline" && (
+                <ActivityTimelinePanel
                   dayCutoffHour={dayCutoffHour}
-                  categories={categories}
+                  scope={scope}
+                  isPaused={isPaused}
+                  initialDayVm={bootTimeline}
                   refreshTrigger={refreshTick}
-                  onChanged={refreshAfterChange}
+                  selectedBlockKey={selectedBlock?.block_key ?? null}
+                  onSelectBlock={handleSelectTimelineBlock}
+                  onActiveBlockSync={handleSyncActiveBlock}
+                  onHeaderSummaryChange={setTimelineSummary}
+                  onTodaySnapshot={handleTodaySnapshot}
+                  onWeekTodaySummary={handleWeekTodaySummary}
+                  onResumeCollection={() => void handleResume()}
+                  onOpenCategoryManager={() => setShowCategoryModal(true)}
                 />
-              ) : (
-                <InspectorPlaceholder tab={rightPaneMenuKey} />
               )}
-            </div>
-          </aside>
-        )}
+
+              {tab === "apps" && appsData && (
+                <AppsSitesView
+                  data={appsData}
+                  period={appsPeriod}
+                  selectedKey={selection?.backTarget?.key ?? selection?.key ?? null}
+                  onChangePeriod={setAppsPeriod}
+                  onSelectEntity={(key) => setSelection({ key, period: appsPeriod })}
+                  onOpenCategoryManager={() => setShowCategoryModal(true)}
+                  onSummaryChange={setAppsSummary}
+                />
+              )}
+
+              {tab === "apps" && !appsData && (
+                <section className="tab-view" aria-label="アプリ・サイト">
+                  <div className="tab-scroll">
+                    <div className="card list-empty" role="status">
+                      読み込み中…
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {tab === "history" && (
+                <WebHistoryView
+                  dayCutoffHour={dayCutoffHour}
+                  scope={scope}
+                  onChangeScope={setScope}
+                  selectedId={selection?.historyItem?.record_id}
+                  onInspectItem={(item) =>
+                    setSelection({
+                      key:
+                        item.item_kind === "app"
+                          ? (item.app_key ?? item.subtitle)
+                          : (item.domain ?? item.subtitle).toLowerCase(),
+                      period: "all",
+                      historyItem: item,
+                    })
+                  }
+                  onSummaryChange={setHistorySummary}
+                />
+              )}
+            </main>
+
+            {/* Unified Resizable Right Sidebar — Identical Top Alignment Across All 3 Tabs */}
+            <aside
+              className={`right-pane ${isRightPaneResizing ? "is-resizing" : ""}`}
+              data-inspector-mode={inspectorMode}
+              style={{ "--right-pane-width": `${rightPaneWidth}px` } as CSSProperties}
+              aria-label={rightPaneAriaLabel}
+            >
+              <div
+                className={`pane-resizer ${isRightPaneResizing ? "active" : ""}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={`${rightPaneConfig.label}の右サイドバー幅を変更`}
+                aria-valuemin={rightPaneConfig.minWidth}
+                aria-valuemax={rightPaneMaxWidth}
+                aria-valuenow={rightPaneWidth}
+                tabIndex={0}
+                title={`ドラッグで幅を変更 · ダブルクリックでデフォルト幅 (${sidebarState.defaults[rightPaneMenuKey]}px) にリセット`}
+                onPointerDown={handleRightPaneResizePointerDown}
+                onDoubleClick={handleRightPaneResizeDoubleClick}
+                onKeyDown={handleRightPaneResizeKeyDown}
+              />
+
+              <div
+                ref={rightPaneScrollRef}
+                className={`right-pane-scroll ${showingBlockInspector ? "is-block-inspector" : ""}`}
+                key={
+                  showingBlockInspector
+                    ? `block:${selectedBlock.block_key}`
+                    : `${tab}:${detailScope}:${selection?.historyItem?.record_id ?? selection?.key ?? "empty"}`
+                }
+              >
+                {showingBlockInspector ? (
+                  <TimelineBlockInspector
+                    block={selectedBlock}
+                    onClearSelection={() => setSelectedBlock(null)}
+                    onInspectEntity={(key) => setSelection({ key, period: "today" })}
+                  />
+                ) : selection ? (
+                  <DetailPanel
+                    selection={selection}
+                    onSelect={setSelection}
+                    onClearSelection={() => {
+                      setSelection(null);
+                      if (tab === "timeline") setSelectedBlock(null);
+                    }}
+                    parentBack={timelineParentBack}
+                    pinned
+                    scope={detailScope}
+                    dayCutoffHour={dayCutoffHour}
+                    categories={categories}
+                    refreshTrigger={refreshTick}
+                    onChanged={refreshAfterChange}
+                  />
+                ) : (
+                  <InspectorPlaceholder tab={rightPaneMenuKey} />
+                )}
+              </div>
+            </aside>
+          </div>
+        </div>
       </div>
+
+      {/* Shared Category Manager Modal (accessible from both Timeline & Apps tabs) */}
+      {showCategoryModal && (
+        <CategoryManagerModal
+          categories={categories}
+          onClose={() => setShowCategoryModal(false)}
+          onUpdated={(next) => {
+            setCategories(next);
+            void refreshAfterChange();
+          }}
+        />
+      )}
 
       {/* 左下から開く2ペイン設定ウィンドウ */}
       {settingsState.open && (

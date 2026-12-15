@@ -22,6 +22,8 @@ type DetailState = EntityDetailViewModel | null | "loading" | "error";
 interface PanelProps {
   selection: DetailSelection;
   onSelect: (selection: DetailSelection | null) => void;
+  onClearSelection?: () => void;
+  parentBack?: { label: string; onBack: () => void };
   pinned: boolean;
   categories: CategoryDef[];
   dayCutoffHour?: number;
@@ -124,24 +126,33 @@ export function DetailPanel({ scope, dayCutoffHour, refreshTrigger, ...props }: 
 }
 
 export function DetailPanelContent({
-  selection, onSelect, pinned, categories, dayCutoffHour = 4, onChanged, detail,
+  selection,
+  onSelect,
+  onClearSelection,
+  parentBack,
+  pinned,
+  categories,
+  dayCutoffHour = 4,
+  onChanged,
+  detail,
 }: PanelProps & { detail: DetailState }) {
   const { period, historyItem, backTarget } = selection;
   const hasTopDetail = Boolean(historyItem);
+  const clear = onClearSelection ?? (() => onSelect(null));
 
   const action = pinned ? (
-    <button type="button" className="pill-btn" title="選択を解除 (Esc)" onClick={() => onSelect(null)}>
+    <button type="button" className="pill-btn" title="選択を解除 (Esc)" onClick={clear}>
       選択解除
     </button>
   ) : (
-    <button type="button" className="icon-circle-btn" aria-label="詳細パネルを閉じる" onClick={() => onSelect(null)}>
+    <button type="button" className="icon-circle-btn" aria-label="詳細パネルを閉じる" onClick={clear}>
       ×
     </button>
   );
 
   return (
     <>
-      {backTarget && (
+      {backTarget ? (
         <div className="inspector-breadcrumb">
           <button
             type="button"
@@ -151,7 +162,17 @@ export function DetailPanelContent({
             ← {backTarget.label} に戻る
           </button>
         </div>
-      )}
+      ) : parentBack ? (
+        <div className="inspector-breadcrumb">
+          <button
+            type="button"
+            className="inspector-back-btn"
+            onClick={parentBack.onBack}
+          >
+            ← {parentBack.label} に戻る
+          </button>
+        </div>
+      ) : null}
       {historyItem && <HistoryItemDetails item={historyItem} action={action} />}
       {detail !== null && typeof detail === "object" ? (
         <DetailInspector
