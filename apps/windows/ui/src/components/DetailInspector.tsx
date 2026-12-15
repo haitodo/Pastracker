@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import { refreshNativeAppIcon, supportsNativeAppIcon } from "../iconCache";
 import { EntityIcon } from "./EntityIcon";
+import { CheckIcon } from "./NavIcons";
 import {
   formatCategoryLabel,
   formatDuration,
@@ -262,35 +263,43 @@ export function DetailInspector({
           onInspectDomain={onInspectDomain}
         />
 
-        {/* カテゴリ分類ピッカー */}
-        <div>
-          <div className="emphasis" style={{ fontSize: 12.5, marginBottom: isBrowser ? 2 : 6 }}>
-            カテゴリ分類
+        {/* カテゴリピッカー（柔らかいタグピル） */}
+        <section className="inspector-section-card" aria-label="カテゴリ">
+          <div className="inspector-section-head">
+            <span className="inspector-section-title">カテゴリ</span>
+            <span className="inspector-section-hint">クリックで切替</span>
           </div>
           {isBrowser && (
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6 }}>
-              未識別・ブラウザ内部の時間に適用されます。各 Web サイトの分類は上のドメイン横の
-              › から変更できます。
+            <div className="inspector-section-note">
+              未識別・ブラウザ内部の時間に適用されます。各 Web サイトは上のドメイン横の › から変更できます。
             </div>
           )}
-          <div className="cat-picker-2x2">
-            {options.map((c) => (
-              <button
-                key={c.categoryId}
-                className={`cat-pick-btn ${activeCategoryId === c.categoryId ? "active" : ""}`}
-                onClick={() =>
-                  onUpdate({
-                    category: c.id,
-                    categoryId: c.categoryId,
-                  })
-                }
-              >
-                <span className="cat-swatch" style={{ background: c.color }} />
-                <span>{c.label}</span>
-              </button>
-            ))}
+          <div className="cat-pill-flow" role="radiogroup" aria-label="カテゴリ">
+            {options.map((c) => {
+              const isActive = activeCategoryId === c.categoryId;
+              return (
+                <button
+                  key={c.categoryId}
+                  type="button"
+                  role="radio"
+                  aria-checked={isActive}
+                  className={`cat-pick-pill ${isActive ? "active" : ""}`}
+                  style={{ "--cat-color": c.color } as CSSProperties}
+                  onClick={() =>
+                    onUpdate({
+                      category: c.id,
+                      categoryId: c.categoryId,
+                    })
+                  }
+                >
+                  <span className="cat-pill-dot" style={{ background: c.color }} aria-hidden="true" />
+                  <span>{c.label}</span>
+                  {isActive && <CheckIcon className="cat-pill-check" />}
+                </button>
+              );
+            })}
           </div>
-        </div>
+        </section>
 
         {detail.entity_type === "app" && (
           <details key={detail.key} className="inspector-technical">

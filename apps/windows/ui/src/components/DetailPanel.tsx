@@ -9,6 +9,7 @@ import {
   type HistorySearchItemView,
 } from "../types";
 import { DetailInspector } from "./DetailInspector";
+import { ExternalLinkIcon } from "./NavIcons";
 
 export interface DetailSelection {
   key: string;
@@ -96,13 +97,14 @@ function HistoryItemDetails({
         )}
       </div>
       {(url.startsWith("https://") || url.startsWith("http://")) && (
-        <div style={{ marginTop: 8 }}>
+        <div className="visit-actions">
           <button
             type="button"
             className="pill-btn primary"
             onClick={() => void openExternalUrl(url)}
           >
-            ブラウザで開く
+            <ExternalLinkIcon className="btn-icon-sm" />
+            <span>ブラウザで開く</span>
           </button>
         </div>
       )}

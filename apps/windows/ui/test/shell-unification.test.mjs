@@ -14,6 +14,7 @@ test("integrated titlebar replaces PT logo and hosts shared cross-tab controls, 
   const { App } = await vite.ssrLoadModule("/src/App.tsx");
   const { AppsSitesView } = await vite.ssrLoadModule("/src/views/AppsSitesView.tsx");
   const { WebHistoryView } = await vite.ssrLoadModule("/src/views/WebHistoryView.tsx");
+  const { DetailInspector } = await vite.ssrLoadModule("/src/components/DetailInspector.tsx");
 
   const appHtml = renderToStaticMarkup(createElement(App));
 
@@ -73,6 +74,42 @@ test("integrated titlebar replaces PT logo and hosts shared cross-tab controls, 
   assert.match(appsHtml, /class="filter-chip active"[^>]*aria-pressed="true"[^>]*><span>すべて<\/span>/);
   assert.match(appsHtml, /仕事・開発/);
   assert.match(appsHtml, /カテゴリ編集/);
+  // Usage column renders modern translucent data-bar meter instead of legacy blue progress bar
+  assert.match(appsHtml, /class="rank-usage-meter"/);
+  assert.match(appsHtml, /class="rank-usage-fill"/);
+  assert.match(appsHtml, /class="rank-usage-pct tabular">100%</);
+  assert.doesNotMatch(appsHtml, /background:var\(--stamp\)/);
+
+  // Category picker in DetailInspector renders soft colored pills instead of a stiff 2x2 grid
+  const inspectorHtml = renderToStaticMarkup(createElement(DetailInspector, {
+    detail: {
+      key: "github.com",
+      display_name: "GitHub",
+      entity_type: "website",
+      category: "productivity",
+      category_id: "work",
+      brand_color: "#24292f",
+      today_sec: 1200,
+      week_sec: 5400,
+      all_time_sec: 18000,
+      visits_total: 10,
+      last_30d_sec: [1200],
+      active_days_30d: 1,
+      avg_daily_30d_sec: 1200,
+      recent_pages: [],
+    },
+    categories: [
+      { id: "work", name: "仕事・開発", subtitle: "", color_hex: "#29b6f6", role: "focus", sort_order: 0, is_system: true },
+      { id: "social", name: "コミュニケーション", subtitle: "", color_hex: "#a78bfa", role: "communication", sort_order: 1, is_system: true },
+    ],
+    period: "week",
+    onChangePeriod: () => {},
+    onRename: async () => {},
+    onUpdate: () => {},
+  }));
+  assert.match(inspectorHtml, /class="cat-pill-flow"[^>]*role="radiogroup"/);
+  assert.match(inspectorHtml, /role="radio"[^>]*aria-checked="true"[^>]*class="cat-pick-pill active"/);
+  assert.doesNotMatch(inspectorHtml, /cat-picker-2x2/);
 
   // WebHistoryView uses the unified 2-tier toolbar + filterbar without a duplicate device switcher
   const historyHtml = renderToStaticMarkup(createElement(WebHistoryView, {

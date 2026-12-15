@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { openExternalUrl, searchUnifiedHistory } from "../api";
 import { EntityIcon } from "../components/EntityIcon";
-import { CloseIcon, SearchIcon } from "../components/NavIcons";
+import { CheckIcon, CloseIcon, CopyIcon, ExternalLinkIcon, SearchIcon } from "../components/NavIcons";
 import {
   copyTextToClipboard,
   formatDuration,
@@ -420,36 +420,39 @@ export function WebHistoryView({
                       {isApp ? (
                         <button
                           type="button"
-                          className="pill-btn"
+                          className={`row-action-btn ${copiedId === it.record_id ? "is-copied" : ""}`}
                           onClick={(event) => {
                             event.stopPropagation();
                             void handleCopyText(it.record_id, it.title);
                           }}
                         >
-                          {copiedId === it.record_id ? "コピー済" : "タイトルコピー"}
+                          {copiedId === it.record_id ? <CheckIcon /> : <CopyIcon />}
+                          <span>{copiedId === it.record_id ? "コピー済" : "タイトルコピー"}</span>
                         </button>
                       ) : (
                         <div className="history-actions">
                           <button
                             type="button"
-                            className="pill-btn primary"
+                            className="row-action-btn is-open"
                             onClick={(event) => {
                               event.stopPropagation();
                               void openExternalUrl(url);
                             }}
                             title="既定のブラウザでページを開く"
                           >
-                            開く
+                            <ExternalLinkIcon />
+                            <span>開く</span>
                           </button>
                           <button
                             type="button"
-                            className="pill-btn"
+                            className={`row-action-btn ${copiedId === it.record_id ? "is-copied" : ""}`}
                             onClick={(event) => {
                               event.stopPropagation();
                               void handleCopyText(it.record_id, url);
                             }}
                           >
-                            {copiedId === it.record_id ? "コピー済" : "URLコピー"}
+                            {copiedId === it.record_id ? <CheckIcon /> : <CopyIcon />}
+                            <span>{copiedId === it.record_id ? "コピー済" : "URLコピー"}</span>
                           </button>
                         </div>
                       )}

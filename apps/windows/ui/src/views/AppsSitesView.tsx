@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { EntityIcon } from "../components/EntityIcon";
 import { CloseIcon, SearchIcon, SlidersIcon } from "../components/NavIcons";
 import { StockSparkline } from "../components/StockTrendChart";
@@ -219,7 +219,10 @@ export function AppsSitesView({
               <button
                 key={chip.id}
                 type="button"
-                className={`filter-chip ${active ? "active" : ""}`}
+                className={["filter-chip", active && "active", chip.color && "has-color"]
+                  .filter(Boolean)
+                  .join(" ")}
+                style={chip.color ? ({ "--chip-color": chip.color } as CSSProperties) : undefined}
                 aria-pressed={active}
                 onClick={() =>
                   setCatFilter((cur) => (chip.id !== "all" && cur === chip.id ? "all" : chip.id))
@@ -286,12 +289,13 @@ export function AppsSitesView({
                     過去14日間
                   </th>
                   <th style={{ width: 68, textAlign: "right" }}>利用回数</th>
-                  <th style={{ width: 112, textAlign: "right" }}>利用時間</th>
+                  <th style={{ width: 156, textAlign: "right" }}>利用時間</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((item) => {
-                  const barPct = (item.duration_sec / maxSec) * 100;
+                  const barPct = Math.max(4, Math.min(100, (item.duration_sec / maxSec) * 100));
+                  const sharePct = Math.round(item.share_pct);
                   return (
                     <tr
                       key={item.key}
@@ -350,26 +354,20 @@ export function AppsSitesView({
                       >
                         {item.visits}回
                       </td>
-                      <td style={{ textAlign: "right" }}>
-                        <div className="tabular emphasis" style={{ fontSize: 12 }}>
-                          {formatDuration(item.duration_sec)}
-                        </div>
+                      <td className="rank-usage-cell">
                         <div
-                          style={{
-                            height: 3,
-                            background: "var(--bg-well)",
-                            borderRadius: 99,
-                            marginTop: 3,
-                            overflow: "hidden",
-                          }}
+                          className="rank-usage-meter"
+                          title={`構成比 ${sharePct}% · ${formatDuration(item.duration_sec)}`}
                         >
-                          <div
-                            style={{
-                              width: `${Math.max(4, barPct)}%`,
-                              height: "100%",
-                              background: "var(--stamp)",
-                            }}
+                          <span
+                            className="rank-usage-fill"
+                            style={{ width: `${barPct}%` }}
+                            aria-hidden="true"
                           />
+                          <span className="rank-usage-pct tabular">{sharePct}%</span>
+                          <span className="rank-usage-dur tabular emphasis">
+                            {formatDuration(item.duration_sec)}
+                          </span>
                         </div>
                       </td>
                     </tr>

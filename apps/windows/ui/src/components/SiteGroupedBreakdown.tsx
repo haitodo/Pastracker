@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { EntityIcon } from "./EntityIcon";
 import {
   formatDuration,
@@ -194,10 +194,12 @@ export function SiteGroupedBreakdown({
                           <div className="site-bar-track">
                             <div
                               className="site-bar-fill"
-                              style={{
-                                width: `${barPct}%`,
-                                background: isUnknown ? "var(--cat-away)" : g.brand_color,
-                              }}
+                              style={
+                                {
+                                  width: `${barPct}%`,
+                                  "--bar-accent": isUnknown ? "var(--cat-away)" : g.brand_color,
+                                } as CSSProperties
+                              }
                             />
                           </div>
                         </div>
@@ -246,7 +248,12 @@ export function SiteGroupedBreakdown({
                                     <div className="site-page-bar-track">
                                       <div
                                         className="site-page-bar-fill"
-                                        style={{ width: `${pPct}%`, background: g.brand_color }}
+                                        style={
+                                          {
+                                            width: `${pPct}%`,
+                                            "--bar-accent": g.brand_color,
+                                          } as CSSProperties
+                                        }
                                       />
                                     </div>
                                   </li>
@@ -332,7 +339,12 @@ export function SiteGroupedBreakdown({
                   <div className="site-page-bar-track">
                     <div
                       className="site-page-bar-fill"
-                      style={{ width: `${pct}%`, background: brandColor }}
+                      style={
+                        {
+                          width: `${pct}%`,
+                          "--bar-accent": brandColor,
+                        } as CSSProperties
+                      }
                     />
                   </div>
                 </li>

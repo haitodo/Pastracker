@@ -237,10 +237,11 @@ export function TitleBar({
                     </button>
                     <button
                       type="button"
-                      className="pause-opt primary"
+                      className="pause-opt recommended"
                       onClick={() => onTimedPause(60)}
                     >
-                      1時間 一時停止（自動再開）
+                      <span>1時間 一時停止（自動再開）</span>
+                      <span className="pause-opt-tag">標準</span>
                     </button>
                     <button
                       type="button"
