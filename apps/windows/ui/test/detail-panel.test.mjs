@@ -87,6 +87,21 @@ test("pinned inspectors retain history details independently of domain or app us
   assert.match(other, /PC ブラウザ/);
   assert.ok(!other.includes(webItem.url));
 
+  const webRun = render(null, {
+    ...selection,
+    historyItem: {
+      ...webItem,
+      time_label: "02:03–02:10",
+      end_at: ts + 420_000,
+      active_sec: 65,
+      pages: [{ record_id: "b" }, { record_id: "a" }],
+    },
+  });
+  assert.match(webRun, /02:03–02:10/);
+  assert.match(webRun, /閲覧計 1分5秒/);
+  assert.match(webRun, /最初と最後の訪問/);
+  assert.doesNotMatch(webRun, /利用計|合計に含みません/);
+
   const apps = render(usage, { key: usage.key, period: "week" });
   assert.match(apps, />選択解除</);
   assert.doesNotMatch(apps, /訪問ページ|詳細パネルを閉じる/);
@@ -116,6 +131,7 @@ test("pinned inspectors retain history details independently of domain or app us
   assert.match(appHtml, /山田商事_見積書_v3\.xlsx - Excel/);
   assert.match(appHtml, /14:00–14:40/);
   assert.match(appHtml, /利用 40分/);
+  assert.doesNotMatch(appHtml, /利用計|合計に含みません/);
   assert.match(appHtml, /過去30日間.*このアプリの利用時間を集計できる記録がありません/);
 
   const mobileHtml = render(null, {
@@ -134,4 +150,19 @@ test("pinned inspectors retain history details independently of domain or app us
   assert.equal(mobileHtml.match(/メモ帳/g)?.length, 1);
   assert.ok(!mobileHtml.includes("com.example.notes"));
   assert.doesNotMatch(mobileHtml, /アプリタイトル/);
+
+  const grouped = render(null, {
+    key: appHistoryItem.app_key,
+    period: "all",
+    historyItem: {
+      ...appHistoryItem,
+      end_at: appHistoryItem.start_at + 420_000,
+      time_label: "14:00–14:07",
+      active_sec: 75,
+      gap_sec: 345,
+    },
+  });
+  assert.match(grouped, /14:00–14:07/);
+  assert.match(grouped, /利用計 1分15秒/);
+  assert.match(grouped, /間の5分45秒は合計に含みません/);
 });

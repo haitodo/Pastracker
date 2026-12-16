@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { getEntityDetail, openExternalUrl, setAppName, updateEntityMeta } from "../api";
 import {
-  formatDuration,
+  historyTimingNote,
+  historyUsage,
   type CategoryDef,
   type DetailPeriod,
   type DeviceScope,
@@ -38,12 +39,6 @@ interface Props extends PanelProps {
 }
 
 // 訪問日時には日付の区切りを適用する前の時刻を使う。
-const visitDateTime = new Intl.DateTimeFormat("ja-JP", {
-  timeZone: "Asia/Tokyo",
-  dateStyle: "long",
-  timeStyle: "short",
-});
-
 const visitDateOnly = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo",
   dateStyle: "long",
@@ -56,6 +51,7 @@ function HistoryItemDetails({
   item: HistorySearchItemView;
   action: ReactNode;
 }) {
+  const timingNote = historyTimingNote(item);
   if (item.item_kind === "app") {
     const heading = item.origin_kind === 1 ? "Android アプリ" : "アプリタイトル";
     return (
@@ -73,9 +69,10 @@ function HistoryItemDetails({
             {visitDateOnly.format(item.start_at)} {item.time_label}
           </time>
           {item.active_sec > 0 && (
-            <span className="tabular">利用 {formatDuration(item.active_sec)}</span>
+            <span className="tabular">{historyUsage(item, true)}</span>
           )}
         </div>
+        {timingNote && <div className="visit-meta">{timingNote}</div>}
       </section>
     );
   }
@@ -92,13 +89,14 @@ function HistoryItemDetails({
       <div className="mono inspector-key">{url}</div>
       <div className="visit-meta">
         <time className="tabular" dateTime={new Date(item.start_at).toISOString()}>
-          {visitDateTime.format(item.start_at)}
+          {visitDateOnly.format(item.start_at)} {item.time_label}
         </time>
         <span>{origin}</span>
         {item.active_sec > 0 && (
-          <span className="tabular">閲覧 {formatDuration(item.active_sec)}</span>
+          <span className="tabular">{historyUsage(item, true)}</span>
         )}
       </div>
+      {timingNote && <div className="visit-meta">{timingNote}</div>}
       {(url.startsWith("https://") || url.startsWith("http://")) && (
         <div className="visit-actions">
           <button

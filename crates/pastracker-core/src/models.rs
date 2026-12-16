@@ -860,6 +860,9 @@ pub struct HistorySearchItemView {
     pub app_name: Option<String>,
     pub origin_kind: u8,
     pub active_sec: u32,
+    /// Time between uses in a grouped app row. Web timestamps mark visits, not usage bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_sec: Option<u32>,
     pub brand_color: String,
 }
 

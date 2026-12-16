@@ -73,6 +73,7 @@ fn search_uses_android_labels_packages_and_share_intents_without_collecting_titl
     );
     assert_eq!(all[0].title, "Notes.txt");
     assert_eq!(all[0].origin_kind, 0);
+    assert_eq!(all[0].gap_sec, None);
     assert_eq!(all[1].origin_kind, 1);
     assert_eq!(all[2].title, "メモ帳");
     assert_eq!(all[2].app_name.as_deref(), Some("メモ帳"));
@@ -80,6 +81,8 @@ fn search_uses_android_labels_packages_and_share_intents_without_collecting_titl
     assert_eq!(all[2].subtitle, "メモ帳");
     assert_eq!(all[2].origin_kind, 1);
     assert_eq!(all[2].active_sec, 20);
+    assert_eq!(all[2].time_label, "09:00");
+    assert_eq!(all[2].gap_sec, Some(10));
     assert_eq!(search("all", Some(0), None, None).len(), 1);
     assert_eq!(search("all", Some(1), None, None).len(), 2);
     assert_eq!(search("web", Some(1), None, None)[0].record_id, "share");
@@ -101,6 +104,28 @@ fn search_uses_android_labels_packages_and_share_intents_without_collecting_titl
             .iter()
             .all(|r| r.window_title.is_none())
     );
+}
+
+#[test]
+fn app_history_separates_net_use_from_gaps_without_counting_adjacent_checkpoints() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let start = (3 * 60 + 11) * 60_000; // 12:11 JST
+    // Two 30-second uses, each stored as three adjoining ten-second records.
+    let records: Vec<_> = [0, 10, 20, 390, 400, 410]
+        .into_iter()
+        .map(|s| app(&format!("use-{s}"), KEY, None, start + s * 1000))
+        .collect();
+    store
+        .enqueue_and_cache_batch("phone", "android", None, &records)
+        .unwrap();
+    let rows = search_unified_history(
+        &store, start, start + 420_000, None, None, "app", None, Tokyo, 4, 20,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].time_label, "12:11–12:18");
+    assert_eq!(rows[0].active_sec, 60);
+    assert_eq!(rows[0].gap_sec, Some(360));
 }
 
 #[test]
@@ -183,7 +208,8 @@ fn encrypted_android_history_merges_hot_archived_and_unsynced_sessions() {
     let cloud = json!({"app_items": [{
         "record_id": "hot", "source_id": "phone", "os": "android",
         "app_tag": tag, "enc_app_meta": encrypted, "title_tag": null,
-        "enc_window_title": null, "start_at": 2_000_000, "end_at": 2_010_000
+        "enc_window_title": null, "start_at": 2_000_000, "end_at": 2_070_000,
+        "active_ms": 10_000
     }]})
     .to_string();
     let archives = [encode_psta_v1(&[PstaRawRecord {
@@ -255,6 +281,7 @@ fn encrypted_android_history_merges_hot_archived_and_unsynced_sessions() {
         hits.iter()
             .all(|h| h.origin_kind == 1 && h.active_sec == 10)
     );
+    assert_eq!(hits[1].gap_sec, Some(60));
     assert_eq!(search(None, Some("メモ帳")).len(), 2);
     assert!(search(Some(0), None).is_empty());
     assert!(search(None, Some("unrelated")).is_empty());

@@ -2107,6 +2107,7 @@ pub fn enrich_history_search_items(
             app_name: None,
             origin_kind: w.origin_kind,
             active_sec,
+            gap_sec: None,
             brand_color: w.brand_color,
         });
     }
@@ -2137,6 +2138,10 @@ pub fn enrich_history_search_items(
             format!("{start_hhmm}–{end_hhmm}")
         };
         let active_sec = ((a.active_ms.max(0) + 500) / 1000) as u32;
+        // Cloud hits may already be grouped. Use the net duration before rounding
+        // so a continuous session never acquires a gap from the HH:mm labels.
+        let gap_ms = (a.end_at - a.start_at - a.active_ms).max(0);
+        let gap_sec = ((gap_ms + 500) / 1000) as u32;
         items.push(HistorySearchItemView {
             record_id: a.record_id,
             item_kind: "app".to_string(),
@@ -2156,6 +2161,7 @@ pub fn enrich_history_search_items(
             app_name: Some(resolved_name),
             origin_kind,
             active_sec: active_sec.max(1),
+            gap_sec: (gap_sec > 0).then_some(gap_sec),
             brand_color: color,
         });
     }

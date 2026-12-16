@@ -584,6 +584,7 @@ export interface HistorySearchItemView {
   app_name?: string | null;
   origin_kind: number;
   active_sec: number;
+  gap_sec?: number;
   brand_color: string;
 }
 
@@ -608,6 +609,28 @@ export function formatDuration(sec: number): string {
   if (h > 0) return `${h}時間`;
   if (m > 0) return `${m}分`;
   return s > 0 ? `${s}秒` : "0分";
+}
+
+function preciseHistoryDuration(sec: number): string {
+  const remainder = sec >= 60 && sec % 60 !== 0 ? `${sec % 60}秒` : "";
+  return formatDuration(sec) + remainder;
+}
+
+export function historyUsage(item: HistorySearchItemView, precise = false): string {
+  const label = item.item_kind === "web"
+    ? (item.pages?.length ?? 0) > 1 ? "閲覧計" : "閲覧"
+    : item.gap_sec ? "利用計" : "利用";
+  const duration = precise ? preciseHistoryDuration(item.active_sec) : formatDuration(item.active_sec);
+  return `${label} ${duration}`;
+}
+
+export function historyTimingNote(item: HistorySearchItemView): string | undefined {
+  if (item.item_kind === "app" && item.gap_sec) {
+    return `複数回の利用をまとめています。間の${preciseHistoryDuration(item.gap_sec)}は合計に含みません。`;
+  }
+  if (item.item_kind === "web" && (item.pages?.length ?? 0) > 1) {
+    return "時刻は最初と最後の訪問を示します。閲覧時間は各ページの合計です。";
+  }
 }
 
 export function formatDurationCompact(sec: number): string {

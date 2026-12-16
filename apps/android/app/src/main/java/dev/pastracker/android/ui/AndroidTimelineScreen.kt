@@ -296,7 +296,6 @@ internal fun AndroidTimelineScreen(
                     inspectedBlock = null
                 },
                 modifier = Modifier.width(82.dp),
-                height = 28.dp,
             )
         }
 
@@ -356,7 +355,6 @@ internal fun AndroidTimelineScreen(
                 selected = trimToActive,
                 onSelect = { trimToActive = it },
                 modifier = Modifier.width(96.dp),
-                height = 28.dp,
             )
 
             if (mode == TimelineMode.DAY && dayVm?.isToday == true) {
@@ -517,13 +515,13 @@ private fun ZoomPillSegment(
             .clip(PillShape)
             .then(if (active) Modifier.raisedPill(colors, selected = true) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = 4.dp),
+            .padding(horizontal = 7.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             fontFamily = SansFont,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             color = if (active) colors.textPrimary else colors.textSecondary,
             maxLines = 1,
@@ -543,13 +541,13 @@ private fun ZoomIconSegment(
         modifier = Modifier
             .clip(PillShape)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = description, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         OutlineIcon(
             icon = icon,
             tint = if (enabled) colors.textSecondary else colors.textMuted.copy(alpha = 0.4f),
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(18.dp),
         )
     }
 }

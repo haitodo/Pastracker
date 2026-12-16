@@ -192,14 +192,12 @@ internal fun AndroidAppsScreen(
                     selected = groupMode,
                     onSelect = { groupMode = it },
                     modifier = Modifier.weight(1f),
-                    height = 30.dp,
                 )
                 CompactSegments(
                     options = listOf("today" to "今日", "week" to "今週", "all" to "30日間"),
                     selected = period,
                     onSelect = onChangePeriod,
-                    modifier = Modifier.weight(1.2f),
-                    height = 30.dp,
+                    modifier = Modifier.weight(1.1f),
                 )
             }
         }

@@ -23,10 +23,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
@@ -128,9 +128,12 @@ internal fun AppEntityBadge(
         )
     } else {
         val label = displayName.ifBlank { entityKey.orEmpty().substringAfterLast(':').removePrefix("www.") }
-        val monogram = initialsFor(label)
+        val small = size < 18.dp
+        val initials = initialsFor(label)
+        val monogram = if (small) initials.take(initials.offsetByCodePoints(0, 1)) else initials
         val badgeBg = mixColor(Color(0xFF161616), brandColor, 0.84f)
-        val fontSp = maxOf(7.5f, size.value * 0.42f).sp
+        // The monogram is part of the fixed-size icon, independent of the label's font scale.
+        val fontSp = with(LocalDensity.current) { (size * if (small) 0.62f else 0.42f).toSp() }
         Box(
             Modifier
                 .size(size)

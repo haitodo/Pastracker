@@ -4,8 +4,9 @@ import { EntityIcon } from "../components/EntityIcon";
 import { CheckIcon, CloseIcon, CopyIcon, ExternalLinkIcon, SearchIcon } from "../components/NavIcons";
 import {
   copyTextToClipboard,
-  formatDuration,
   formatIsoDateJa,
+  historyTimingNote,
+  historyUsage,
   type DeviceScope,
   type HistorySearchItemView,
   type HistorySearchKind,
@@ -322,6 +323,8 @@ export function WebHistoryView({
                   const subtitle = isApp ? appName : url;
                   const pages = it.pages;
                   const isExpanded = expanded === it.record_id;
+                  const [startTime, endTime] = it.time_label.split("–");
+                  const timingNote = historyTimingNote(it);
                   return (
                     <div
                       key={`${it.item_kind}:${it.record_id}`}
@@ -331,9 +334,9 @@ export function WebHistoryView({
                       <time
                         className="tabular"
                         dateTime={new Date(it.start_at).toISOString()}
-                        title={it.time_label}
+                        title={timingNote ?? it.time_label}
                       >
-                        {it.time_label}
+                        {startTime}{endTime && <span>–{endTime}</span>}
                       </time>
                       {isApp ? (
                         <span
@@ -394,18 +397,11 @@ export function WebHistoryView({
                       </button>
                       <div className="history-badges">
                         {isApp ? (
-                          <>
-                            {it.origin_kind === 1 ? (
-                              <span className="badge-tag android">Android アプリ</span>
-                            ) : (
-                              <span className="badge-tag">アプリ</span>
-                            )}
-                            {it.active_sec > 0 && (
-                              <span className="badge-tag tabular">
-                                利用 {formatDuration(it.active_sec)}
-                              </span>
-                            )}
-                          </>
+                          it.origin_kind === 1 ? (
+                            <span className="badge-tag android" title="Android アプリ">Android</span>
+                          ) : (
+                            <span className="badge-tag" title="Windows アプリ">Win</span>
+                          )
                         ) : (
                           <>
                             {it.origin_kind === 1 && (
@@ -425,12 +421,12 @@ export function WebHistoryView({
                                 {pages.length}ページ {isExpanded ? "▴" : "▾"}
                               </button>
                             )}
-                            {it.active_sec > 0 && (
-                              <span className="badge-tag tabular">
-                                閲覧 {formatDuration(it.active_sec)}
-                              </span>
-                            )}
                           </>
+                        )}
+                        {it.active_sec > 0 && (
+                          <span className="badge-tag tabular" title={timingNote ?? historyUsage(it, true)}>
+                            {historyUsage(it)}
+                          </span>
                         )}
                       </div>
                       {isApp ? (

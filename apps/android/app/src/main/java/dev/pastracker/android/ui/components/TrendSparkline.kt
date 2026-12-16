@@ -154,7 +154,6 @@ internal fun EntityTrendChart(
                 selected = rangeDays,
                 onSelect = { rangeDays = it },
                 modifier = Modifier.width(126.dp),
-                height = 26.dp,
             )
         }
 

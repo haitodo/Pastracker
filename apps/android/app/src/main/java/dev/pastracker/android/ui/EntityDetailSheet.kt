@@ -91,8 +91,30 @@ internal data class HistoryInspectItem(
     val logicalDate: String,
     val timeLabel: String,
     val activeSec: Int,
+    val gapSec: Int,
     val originKind: Int,
-)
+    val pageCount: Int,
+) {
+    val durationLabel: String
+        get() = when {
+            !isApp && pageCount > 1 -> "閲覧計"
+            !isApp -> "閲覧"
+            gapSec > 0 -> "利用計"
+            else -> "利用"
+        }
+
+    val timingNote: String?
+        get() = when {
+            isApp && gapSec > 0 -> "複数回の利用をまとめています。間の${preciseHistoryDuration(gapSec)}は合計に含みません。"
+            !isApp && pageCount > 1 -> "時刻は最初と最後の訪問を示します。閲覧時間は各ページの合計です。"
+            else -> null
+        }
+}
+
+internal fun preciseHistoryDuration(sec: Int): String {
+    val remainder = if (sec >= 60 && sec % 60 != 0) "${sec % 60}秒" else ""
+    return formatDurationShort(sec) + remainder
+}
 
 /**
  * Full entity detail bottom sheet mirroring Windows `DetailPanel` + `DetailInspector` + `SiteGroupedBreakdown`:
@@ -234,7 +256,7 @@ internal fun EntityDetailSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        val durPart = if (h.activeSec > 0) " · ${if (h.isApp) "利用" else "閲覧"} ${formatDurationShort(h.activeSec)}" else ""
+                        val durPart = if (h.activeSec > 0) " · ${h.durationLabel} ${preciseHistoryDuration(h.activeSec)}" else ""
                         val originPart = if (!h.isApp) (if (h.originKind == 1) " · 同期モバイル" else " · PCブラウザ") else ""
                         Text(
                             text = "${h.logicalDate} ${h.timeLabel}$originPart$durPart",
@@ -242,6 +264,14 @@ internal fun EntityDetailSheet(
                             fontSize = 11.sp,
                             color = colors.textMuted,
                         )
+                        h.timingNote?.let { note ->
+                            Text(
+                                text = note,
+                                fontFamily = SansFont,
+                                fontSize = 12.sp,
+                                color = colors.textSecondary,
+                            )
+                        }
                         val openUrl = h.url
                         if (!h.isApp && !openUrl.isNullOrBlank() && (openUrl.startsWith("https://") || openUrl.startsWith("http://"))) {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
@@ -445,7 +475,6 @@ internal fun EntityDetailSheet(
                                 selected = period,
                                 onSelect = { period = it },
                                 modifier = Modifier.width(136.dp),
-                                height = 26.dp,
                             )
                         }
 

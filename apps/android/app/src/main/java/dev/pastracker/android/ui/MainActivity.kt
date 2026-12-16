@@ -328,7 +328,7 @@ private fun PastrackerAndroidApp() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            OutlineIcon(tab.icon, colors.stamp, Modifier.size(17.dp))
+                            OutlineIcon(tab.icon, colors.stamp, Modifier.size(19.dp))
                             Column(Modifier.weight(1f).padding(start = 3.dp)) {
                                 Text(
                                     text = tab.title,
@@ -377,7 +377,7 @@ private fun PastrackerAndroidApp() {
                                 Text(
                                     text = if (isPaused) "一時停止" else formatDurationCompact(headerActiveSec),
                                     fontFamily = SansFont,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (isPaused) colors.statusWarn else colors.textPrimary,
                                     maxLines = 1,
@@ -415,7 +415,6 @@ private fun PastrackerAndroidApp() {
                                 options = deviceScopes,
                                 selected = scope,
                                 onSelect = { scope = it },
-                                height = 28.dp,
                                 dotColor = { key ->
                                     when (key) {
                                         "windows" -> colors.devPc
@@ -664,7 +663,7 @@ private fun BottomTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 56.dp)
                         .semantics { contentDescription = tab.title }
                         .selectable(active, role = Role.Tab) { onSelect(tab) }
                         .padding(vertical = 4.dp),
@@ -673,20 +672,20 @@ private fun BottomTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
                 ) {
                     Box(
                         Modifier
-                            .size(width = 40.dp, height = 27.dp)
+                            .size(width = 44.dp, height = 30.dp)
                             .background(if (active) colors.elevated else Color.Transparent, PanelShape)
                             .border(1.dp, if (active) colors.borderActive else Color.Transparent, PanelShape),
                         contentAlignment = Alignment.Center,
                     ) {
-                        OutlineIcon(tab.icon, tint)
+                        OutlineIcon(tab.icon, tint, Modifier.size(20.dp))
                     }
                     Text(
                         tab.label,
                         Modifier.clearAndSetSemantics {},
                         color = tint,
                         fontFamily = SansFont,
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
+                        fontSize = 12.sp,
+                        lineHeight = 15.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

@@ -54,6 +54,7 @@ fn page_runs_are_expandable_before_limit_and_respect_search_meaning_and_elapsed_
     assert_eq!(items.len(), 4);
     let run = &items[3];
     assert_eq!((run.start_at, run.end_at, run.active_sec), (10_000, 30_000, 15));
+    assert_eq!(run.gap_sec, None);
     assert_eq!(run.pages.len(), 3);
     assert!(run.url.as_deref().unwrap().ends_with("page=3&q=desk"));
     assert!(run.pages[2].url.ends_with("page=1&q=desk"));

@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -35,8 +37,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +57,7 @@ import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
 import dev.pastracker.android.ui.theme.SansFont
+import dev.pastracker.android.ui.theme.TabularStyle
 import dev.pastracker.android.ui.theme.formatDurationShort
 import dev.pastracker.android.ui.theme.parseHexColor
 import org.json.JSONObject
@@ -68,8 +74,8 @@ private val historyPeriodOptions = listOf(
     0 to "全期間",
 )
 private val historyDayHeaderFormat = DateTimeFormatter.ofPattern("yyyy年M月d日(E)", Locale.JAPAN)
+private val historyTimeStyle = TabularStyle.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AndroidHistoryScreen(
     context: Context,
@@ -137,7 +143,6 @@ internal fun AndroidHistoryScreen(
                 options = historyPeriodOptions,
                 selected = days,
                 onSelect = onDaysChange,
-                height = 30.dp,
             )
         }
 
@@ -233,6 +238,11 @@ internal fun AndroidHistoryScreen(
             return
         }
 
+        // Reserve the same width for single visits and the two lines of a range, at any font scale.
+        val measurer = rememberTextMeasurer()
+        val timeWidth = with(LocalDensity.current) {
+            measurer.measure("–00:00", historyTimeStyle).size.width.toDp()
+        }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(bottom = 16.dp),
@@ -281,125 +291,84 @@ internal fun AndroidHistoryScreen(
                     val appKey = rawAppKey.ifBlank { subtitle }
                     val appName = rawAppName.ifBlank { subtitle }
                     val title = rawTitle.ifBlank { if (isApp) appName else domain.ifBlank { url } }
-                    val activeSec = item.optInt("active_sec", 0)
-                    val originKind = item.optInt("origin_kind", 0)
-                    val timeLabel = item.optString("time_label")
+                    val pages = item.optJSONArray("pages")
+                    val summary = HistoryInspectItem(
+                        isApp = isApp,
+                        title = title,
+                        subtitle = if (isApp) appName else domain.ifBlank { subtitle },
+                        url = url.takeIf { it.isNotBlank() },
+                        logicalDate = logicalDate,
+                        timeLabel = item.optString("time_label"),
+                        activeSec = item.optInt("active_sec", 0),
+                        gapSec = item.optInt("gap_sec", 0),
+                        originKind = item.optInt("origin_kind", 0),
+                        pageCount = pages?.length() ?: 0,
+                    )
                     val brandColor = parseHexColor(item.optString("brand_color"), colors.stamp)
-                    val pagesArr = item.optJSONArray("pages")
-                    val pages = if (pagesArr == null) emptyList() else List(pagesArr.length()) { pagesArr.getJSONObject(it) }
-                    val pagesOpen = expandedPagesId == id
                     val rowKey = "$itemKind:$id"
+                    val pagesOpen = expandedPagesId == rowKey
                     val inspectEntityKey = if (isApp) appKey else domain.ifBlank { subtitle }.lowercase()
 
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(colors.canvas)
-                            .clickable(role = Role.Button) {
-                                onInspectItem(
-                                    inspectEntityKey,
-                                    HistoryInspectItem(
-                                        isApp = isApp,
-                                        title = title,
-                                        subtitle = if (isApp) appName else domain.ifBlank { subtitle },
-                                        url = url.takeIf { it.isNotBlank() },
-                                        logicalDate = logicalDate,
-                                        timeLabel = timeLabel,
-                                        activeSec = activeSec,
-                                        originKind = originKind,
-                                    ),
-                                )
-                            }
-                            .padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 3.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                            .clickable(role = Role.Button) { onInspectItem(inspectEntityKey, summary) }
+                            .padding(start = 8.dp, end = 4.dp),
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = timeLabel,
-                                fontFamily = SansFont,
-                                fontSize = 11.sp,
+                                text = summary.timeLabel.replace("–", "\n–"),
+                                style = historyTimeStyle,
                                 color = colors.textMuted,
+                                textAlign = TextAlign.End,
+                                softWrap = false,
+                                modifier = Modifier.width(timeWidth),
                             )
-                            Box(
-                                modifier = Modifier.clickable(enabled = !isApp && domain.isNotBlank()) {
+                            val filter = if (!isApp && domain.isNotBlank()) {
+                                Modifier.clickable(role = Role.Button, onClickLabel = "$domain で絞り込む") {
                                     onDomainFilterChange(if (domainFilter == domain) null else domain)
-                                },
+                                }
+                            } else Modifier
+                            Box(
+                                modifier = Modifier.size(width = 42.dp, height = 48.dp).then(filter),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 AppEntityBadge(
                                     entityKey = if (isApp) appKey else domain,
                                     brandColor = brandColor,
                                     displayName = if (isApp) appName else domain.ifBlank { title },
-                                    size = 24.dp,
+                                    size = 26.dp,
                                 )
                             }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text(
-                                    text = title,
-                                    fontFamily = SansFont,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.textPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            Column(
+                                modifier = Modifier.weight(1f).padding(vertical = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 if (!isApp || title != appName) {
                                     Text(
-                                        text = if (isApp) appName else url.ifBlank { domain },
+                                        text = title,
                                         fontFamily = SansFont,
-                                        fontSize = 10.5.sp,
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                            }
-                        }
-
-                        // Badges + Quick actions row
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 42.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            FlowRow(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                if (isApp && originKind == 1) {
-                                    HistoryBadge("Android アプリ", colors.devAndroidSoft, colors.statusWarn)
-                                } else if (isApp) {
-                                    HistoryBadge("アプリ", colors.well, colors.textSecondary)
-                                } else if (originKind == 1) {
-                                    HistoryBadge("同期モバイル", colors.devAndroidSoft, colors.statusWarn)
-                                }
-                                if (activeSec > 0) {
-                                    HistoryBadge(
-                                        text = "${if (isApp) "利用" else "閲覧"} ${formatDurationShort(activeSec)}",
-                                        bg = colors.well,
-                                        fg = colors.textSecondary,
-                                    )
-                                }
-                                if (pages.size > 1) {
-                                    Text(
-                                        text = "${pages.size}ページ ${if (pagesOpen) "▴" else "▾"}",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.textPrimary,
-                                        modifier = Modifier
-                                            .clip(PillShape)
-                                            .background(colors.stampSoft)
-                                            .clickable(role = Role.Button) { expandedPagesId = if (pagesOpen) null else id }
-                                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                                    )
+                                if (isApp) {
+                                    HistoryAppLine(summary)
+                                } else {
+                                    HistoryWebInfo(summary, pagesOpen) {
+                                        expandedPagesId = if (pagesOpen) null else rowKey
+                                    }
                                 }
                             }
                             if (!isApp && (url.startsWith("https://") || url.startsWith("http://"))) {
-                                CompactAction(icon = AppIcon.ExternalLink, description = "ブラウザで開く", compactTouch = true) {
+                                CompactAction(icon = AppIcon.ExternalLink, description = "ブラウザで開く") {
                                     openExternalBrowser(context, url)
                                 }
                             }
@@ -408,7 +377,6 @@ internal fun AndroidHistoryScreen(
                                 CompactAction(
                                     icon = if (copiedId == rowKey) AppIcon.Check else AppIcon.Copy,
                                     description = if (copiedId == rowKey) "コピー済み" else "コピー",
-                                    compactTouch = true,
                                 ) {
                                     copyToClipboard(context, copyTarget)
                                     copiedId = rowKey
@@ -417,18 +385,19 @@ internal fun AndroidHistoryScreen(
                         }
 
                         // Expanded pagination pages
-                        if (pagesOpen && pages.isNotEmpty()) {
+                        if (pagesOpen && pages != null && summary.pageCount > 1) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 42.dp, top = 2.dp)
+                                    .padding(start = timeWidth + 8.dp, end = 6.dp, bottom = 6.dp)
                                     .clip(ControlShape)
                                     .background(colors.panel)
                                     .border(0.5.dp, colors.borderSubtle, ControlShape)
                                     .padding(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                pages.forEach { pg ->
+                                repeat(summary.pageCount) { index ->
+                                    val pg = pages.getJSONObject(index)
                                     val pUrl = pg.optString("url")
                                     val pId = pg.optString("record_id")
                                     Row(
@@ -467,12 +436,91 @@ internal fun AndroidHistoryScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HistoryWebInfo(item: HistoryInspectItem, pagesOpen: Boolean, onTogglePages: () -> Unit) {
+    val colors = LocalPastrackerColors.current
+    Text(
+        text = item.url ?: item.subtitle,
+        fontFamily = SansFont,
+        fontSize = 11.sp,
+        color = colors.textSecondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    if (item.originKind != 1 && item.activeSec <= 0 && item.pageCount <= 1) return
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        if (item.originKind == 1) {
+            HistoryBadge("同期モバイル", colors.devAndroidSoft, colors.statusWarn)
+        }
+        if (item.activeSec > 0) {
+            HistoryBadge("${item.durationLabel} ${formatDurationShort(item.activeSec)}", colors.well, colors.textSecondary)
+        }
+        if (item.pageCount > 1) {
+            Text(
+                text = "${item.pageCount}ページ ${if (pagesOpen) "▴" else "▾"}",
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.textPrimary,
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(colors.stampSoft)
+                    .clickable(role = Role.Button, onClick = onTogglePages)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HistoryAppLine(item: HistoryInspectItem) {
+    val colors = LocalPastrackerColors.current
+    val primary = item.title == item.subtitle
+    // Keep the name readable and wrap the badges together only when they won't fit.
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = item.subtitle,
+            modifier = Modifier.align(Alignment.CenterVertically).padding(end = 5.dp),
+            fontFamily = SansFont,
+            fontSize = if (primary) 13.5.sp else 11.5.sp,
+            fontWeight = if (primary) FontWeight.Medium else FontWeight.Normal,
+            color = if (primary) colors.textPrimary else colors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        FlowRow(
+            modifier = Modifier.align(Alignment.CenterVertically),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (item.originKind == 1) {
+                HistoryBadge("Android", colors.devAndroidSoft, colors.statusWarn)
+            } else {
+                HistoryBadge("Win", colors.well, colors.textSecondary)
+            }
+            if (item.activeSec > 0) {
+                HistoryBadge("${item.durationLabel} ${formatDurationShort(item.activeSec)}", colors.well, colors.textSecondary)
+            }
+        }
+    }
+}
+
 @Composable
 private fun HistoryBadge(text: String, bg: androidx.compose.ui.graphics.Color, fg: androidx.compose.ui.graphics.Color) {
     Text(
         text = text,
         fontFamily = SansFont,
-        fontSize = 10.sp,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
         fontWeight = FontWeight.Medium,
         color = fg,
         modifier = Modifier

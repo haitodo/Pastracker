@@ -477,6 +477,7 @@ fn unified_history_search_coalesces_app_titles_matches_percent_encoded_x_queries
     assert_eq!(app_hits.len(), 1);
     assert_eq!(app_hits[0].item_kind, "app");
     assert_eq!(app_hits[0].active_sec, 1_800);
+    assert_eq!(app_hits[0].gap_sec, Some(180));
     assert_eq!(app_hits[0].title, "山田商事_見積書.xlsx - Excel");
 }
 

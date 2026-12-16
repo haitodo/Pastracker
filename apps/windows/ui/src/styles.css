@@ -3548,7 +3548,7 @@ input.activity-timeline-date {
 
 .history-row {
   display: grid;
-  grid-template-columns: minmax(38px, auto) 24px minmax(0, 1fr) auto auto;
+  grid-template-columns: 68px 24px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 8px;
   min-height: 36px;
@@ -3691,16 +3691,33 @@ input.activity-timeline-date {
   color: var(--status-live);
 }
 
-@container (max-width: 480px) {
+@container (max-width: 620px) {
   .history-row {
-    grid-template-columns: minmax(36px, auto) 24px minmax(0, 1fr) auto;
+    grid-template-columns: 38px 24px minmax(0, 1fr) auto auto;
     gap: 4px 6px;
   }
+  .history-row > time {
+    text-align: end;
+    line-height: 1.25;
+  }
+  .history-row > time span {
+    display: block;
+  }
   .history-badges {
-    grid-column: 3;
-    grid-row: 2;
-    justify-content: start;
+    max-width: 132px;
     flex-wrap: wrap;
+  }
+}
+
+@container (max-width: 480px) {
+  .history-row {
+    grid-template-columns: 38px 24px minmax(0, 1fr) auto;
+  }
+  .history-badges {
+    grid-column: 3 / -1;
+    grid-row: 2;
+    max-width: none;
+    justify-content: start;
   }
   .history-badges:empty {
     display: none;

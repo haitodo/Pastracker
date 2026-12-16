@@ -46,20 +46,20 @@ internal fun CompactSearch(
             .background(if (focused) colors.card else colors.canvas, PillShape)
             .border(1.dp, if (focused) colors.stamp else colors.borderSubtle, PillShape)
             .semantics { contentDescription = placeholder },
-        textStyle = TabularStyle.copy(fontSize = 13.sp, color = colors.textPrimary),
+        textStyle = TabularStyle.copy(fontSize = 14.sp, color = colors.textPrimary),
         interactionSource = interaction,
         cursorBrush = SolidColor(colors.stamp),
         singleLine = true,
     ) { field ->
         Row(
-            modifier = Modifier.heightIn(min = 38.dp).padding(start = 12.dp, end = 4.dp),
+            modifier = Modifier.heightIn(min = 42.dp).padding(start = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             OutlineIcon(AppIcon.Search, colors.textMuted)
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (value.isEmpty()) {
-                    Text(placeholder, color = colors.textMuted, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(placeholder, color = colors.textMuted, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 field()
             }
