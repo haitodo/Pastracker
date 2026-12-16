@@ -278,6 +278,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_get_app_icons,
             commands::cmd_refresh_app_icon,
             commands::cmd_set_window_theme,
+            commands::cmd_parse_pairing_uri,
+            commands::cmd_decode_qr_luma,
+            commands::cmd_create_pairing_invite,
+            commands::cmd_get_pairing_session_status,
+            commands::cmd_claim_pairing_invite,
+            commands::cmd_start_approval_wait,
+            commands::cmd_cancel_approval_wait,
+            commands::cmd_poll_approval_wait,
+            commands::cmd_approve_pairing_request,
+            commands::cmd_self_register_ingest_token,
+            commands::cmd_list_remote_devices,
+            commands::cmd_revoke_remote_device,
         ])
         .setup(move |app| {
             let collector = ResidentClient::connect(app.handle())?;
@@ -288,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 collector,
                 cloud,
                 icons,
+                pending_approval: Mutex::new(None),
             });
             drop(refresh_historical_app_names(&app.state::<AppState>()));
             open_main_window(app.handle())?;

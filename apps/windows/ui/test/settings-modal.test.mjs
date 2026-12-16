@@ -223,6 +223,27 @@ test("settings button lives in the bottom-left rail dock and opens as a two-pane
   assert.match(syncHtml, /ゼロ知識 E2EE マスターキー/);
   assert.match(syncHtml, /key-1234/);
   assert.match(syncHtml, /3件 \(\+設定1\)/);
+  assert.match(syncHtml, /かんたん端末追加・ペアリング/);
+  assert.match(syncHtml, /新しい端末を追加（QR \/ コード発行）/);
+  assert.match(syncHtml, /登録済み端末一覧・連携解除/);
+
+  // Unconfigured Windows PC renders multi-pattern quick pairing options right away.
+  const unconfiguredSyncHtml = renderToStaticMarkup(
+    createElement(SettingsModal, {
+      ...baseProps,
+      initialSection: "sync",
+      initialStatus: {
+        ...baseProps.initialStatus,
+        ingest_endpoint: "",
+        has_ingest_token: false,
+        has_app_sync_token: false,
+      },
+    }),
+  );
+  assert.match(unconfiguredSyncHtml, /既存の端末と連携してかんたん設定/);
+  assert.match(unconfiguredSyncHtml, /PC に QR を表示（カメラなし PC 向け）/);
+  assert.match(unconfiguredSyncHtml, /ペアリングコードを貼り付け/);
+  assert.match(unconfiguredSyncHtml, /QR 画像 \/ Webカメラ読取/);
 
   const cloudflareHtml = renderToStaticMarkup(
     createElement(SettingsModal, { ...baseProps, initialSection: "cloudflare" }),

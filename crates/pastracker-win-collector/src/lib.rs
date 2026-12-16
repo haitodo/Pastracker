@@ -3,6 +3,7 @@ mod cloud_sync;
 pub mod credentials;
 pub mod installed_apps;
 pub mod native_messaging;
+pub mod pairing;
 pub mod startup;
 pub mod task_scheduler;
 #[cfg(windows)]

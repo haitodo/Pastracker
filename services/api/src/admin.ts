@@ -1,3 +1,4 @@
+import { type AuthContext, clearAuthCache } from "./auth";
 import {
   archiveColdPartitions,
   findMatchingColdManifests,
@@ -477,4 +478,230 @@ export async function handleArchiveRun(req: Request, env: Env): Promise<Response
     body.max_days ?? 10,
   );
   return jsonResponse(summary);
+}
+
+interface DeviceRow {
+  device_id: string;
+  name: string;
+  os: "windows" | "android";
+  os_version: string | null;
+  device_type: "desktop" | "mobile";
+  registered_at: number;
+  last_seen_at: number;
+}
+
+interface DeviceSourceRow {
+  source_no: number;
+  source_id: string;
+  device_id: string;
+  source_type: string;
+  name: string;
+  last_covered_at: number | null;
+  archived_at: number | null;
+}
+
+interface ActiveCredentialRow {
+  token_id: string;
+  scope: "ingest" | "app_sync";
+  source_no: number | null;
+  last_used_at: number | null;
+}
+
+export async function handleListDevices(env: Env, auth: AuthContext): Promise<Response> {
+  const [devicesRes, sourcesRes, credsRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT device_id, name, os, os_version, device_type, registered_at, last_seen_at
+       FROM devices
+       ORDER BY last_seen_at DESC, registered_at DESC`,
+    ),
+    env.DB.prepare(
+      `SELECT source_no, source_id, device_id, source_type, name, last_covered_at, archived_at
+       FROM sources
+       ORDER BY source_no ASC`,
+    ),
+    env.DB.prepare(
+      `SELECT token_id, scope, source_no, last_used_at
+       FROM api_credentials
+       WHERE revoked_at IS NULL`,
+    ),
+  ]);
+
+  const deviceRows = devicesRes.results as DeviceRow[];
+  const sourceRows = sourcesRes.results as DeviceSourceRow[];
+  const credRows = credsRes.results as ActiveCredentialRow[];
+
+  const sourcesByDevice = new Map<string, DeviceSourceRow[]>();
+  const deviceBySourceNo = new Map<number, string>();
+  for (const s of sourceRows) {
+    deviceBySourceNo.set(s.source_no, s.device_id);
+    const list = sourcesByDevice.get(s.device_id);
+    if (list) list.push(s);
+    else sourcesByDevice.set(s.device_id, [s]);
+  }
+
+  let totalActiveAppSyncTokens = 0;
+  const credStatsByDevice = new Map<
+    string,
+    { ingest: number; appSync: number; lastUsed: number | null; hasCurrentToken: boolean }
+  >();
+  for (const c of credRows) {
+    if (c.scope === "app_sync") {
+      totalActiveAppSyncTokens++;
+    }
+    if (c.source_no === null) continue;
+    const devId = deviceBySourceNo.get(c.source_no);
+    if (!devId) continue;
+    let st = credStatsByDevice.get(devId);
+    if (!st) {
+      st = { ingest: 0, appSync: 0, lastUsed: null, hasCurrentToken: false };
+      credStatsByDevice.set(devId, st);
+    }
+    if (c.scope === "ingest") st.ingest++;
+    if (c.scope === "app_sync") st.appSync++;
+    if (c.last_used_at !== null && (st.lastUsed === null || c.last_used_at > st.lastUsed)) {
+      st.lastUsed = c.last_used_at;
+    }
+    if (c.token_id === auth.tokenId) {
+      st.hasCurrentToken = true;
+    }
+  }
+
+  const devices = deviceRows.map((d) => {
+    const sources = sourcesByDevice.get(d.device_id) ?? [];
+    const st = credStatsByDevice.get(d.device_id) ?? {
+      ingest: 0,
+      appSync: 0,
+      lastUsed: null,
+      hasCurrentToken: false,
+    };
+    const isCurrentAuthDevice =
+      st.hasCurrentToken || (auth.deviceId !== null && auth.deviceId === d.device_id);
+    const archived =
+      st.ingest === 0 &&
+      st.appSync === 0 &&
+      sources.length > 0 &&
+      sources.every((s) => s.archived_at !== null);
+
+    let canRevoke = true;
+    let revokeBlockedReason: string | null = null;
+    if (isCurrentAuthDevice) {
+      canRevoke = false;
+      revokeBlockedReason = "CURRENT_DEVICE";
+    } else if (st.appSync > 0 && totalActiveAppSyncTokens - st.appSync <= 0) {
+      canRevoke = false;
+      revokeBlockedReason = "LAST_APP_SYNC_TOKEN";
+    }
+
+    return {
+      device_id: d.device_id,
+      name: d.name,
+      os: d.os,
+      os_version: d.os_version,
+      device_type: d.device_type,
+      registered_at: d.registered_at,
+      last_seen_at: d.last_seen_at,
+      is_current_auth_device: isCurrentAuthDevice,
+      active_ingest_tokens: st.ingest,
+      active_app_sync_tokens: st.appSync,
+      last_credential_used_at: st.lastUsed,
+      archived,
+      can_revoke: canRevoke,
+      revoke_blocked_reason: revokeBlockedReason,
+      sources: sources.map((s) => ({
+        source_no: s.source_no,
+        source_id: s.source_id,
+        source_type: s.source_type,
+        name: s.name,
+        last_covered_at: s.last_covered_at,
+        archived_at: s.archived_at,
+      })),
+    };
+  });
+
+  return jsonResponse({
+    current_token_id: auth.tokenId,
+    current_device_id: auth.deviceId,
+    total_active_app_sync_tokens: totalActiveAppSyncTokens,
+    devices,
+  });
+}
+
+export async function handleRevokeDevice(
+  deviceId: string,
+  env: Env,
+  auth: AuthContext,
+): Promise<Response> {
+  const existing = await env.DB.prepare(
+    `SELECT device_id FROM devices WHERE device_id = ?1`,
+  )
+    .bind(deviceId)
+    .first<{ device_id: string }>();
+  if (!existing) {
+    return jsonResponse({ error: "UNKNOWN_DEVICE" }, 404);
+  }
+
+  const sourcesRes = await env.DB.prepare(
+    `SELECT source_no FROM sources WHERE device_id = ?1`,
+  )
+    .bind(deviceId)
+    .all<{ source_no: number }>();
+  const sourceNos = sourcesRes.results.map((r) => r.source_no);
+
+  if (auth.deviceId === deviceId) {
+    return jsonResponse({ error: "CANNOT_REVOKE_CURRENT_DEVICE" }, 409);
+  }
+
+  let targetCreds: Array<{ token_id: string; scope: "ingest" | "app_sync" }> = [];
+  if (sourceNos.length > 0) {
+    const ph = sourceNos.map((_, idx) => `?${idx + 1}`).join(",");
+    const targetCredsRes = await env.DB.prepare(
+      `SELECT token_id, scope FROM api_credentials WHERE revoked_at IS NULL AND source_no IN (${ph})`,
+    )
+      .bind(...sourceNos)
+      .all<{ token_id: string; scope: "ingest" | "app_sync" }>();
+    targetCreds = targetCredsRes.results;
+  }
+
+  if (targetCreds.some((c) => c.token_id === auth.tokenId)) {
+    return jsonResponse({ error: "CANNOT_REVOKE_CURRENT_DEVICE" }, 409);
+  }
+
+  const targetAppSyncCount = targetCreds.filter((c) => c.scope === "app_sync").length;
+  if (targetAppSyncCount > 0) {
+    const totalRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM api_credentials WHERE scope = 'app_sync' AND revoked_at IS NULL`,
+    ).first<{ cnt: number }>();
+    const totalAppSync = Number(totalRow?.cnt ?? 0);
+    if (totalAppSync - targetAppSyncCount <= 0) {
+      return jsonResponse({ error: "LAST_APP_SYNC_TOKEN" }, 409);
+    }
+  }
+
+  const nowMs = Date.now();
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE sources SET archived_at = COALESCE(archived_at, ?1) WHERE device_id = ?2`,
+    ).bind(nowMs, deviceId),
+  ];
+  if (sourceNos.length > 0) {
+    const ph = sourceNos.map((_, idx) => `?${idx + 2}`).join(",");
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE api_credentials SET revoked_at = ?1 WHERE revoked_at IS NULL AND source_no IN (${ph})`,
+      ).bind(nowMs, ...sourceNos),
+      env.DB.prepare(
+        `UPDATE health_alerts SET resolved_at = ?1 WHERE resolved_at IS NULL AND source_no IN (${ph})`,
+      ).bind(nowMs, ...sourceNos),
+    );
+  }
+
+  await env.DB.batch(stmts);
+  clearAuthCache();
+
+  return jsonResponse({
+    ok: true,
+    device_id: deviceId,
+    revoked_token_count: targetCreds.length,
+    archived_source_count: sourceNos.length,
+  });
 }

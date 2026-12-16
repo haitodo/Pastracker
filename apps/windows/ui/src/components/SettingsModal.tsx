@@ -7,6 +7,7 @@ import {
   getSystemStatus,
   registerLogonTask,
   saveSettings,
+  selfRegisterIngestToken,
   setStartupEnabled,
   triggerSyncNow,
   unregisterLogonTask,
@@ -30,6 +31,7 @@ import {
 } from "../types";
 import { BrowserIntegration } from "./BrowserIntegration";
 import { CloudflareFreeTierMonitor } from "./CloudflareFreeTierMonitor";
+import { DevicePairingPanel } from "./DevicePairingPanel";
 import {
   ActivityPulseIcon,
   CheckIcon,
@@ -308,6 +310,7 @@ export function SettingsModal({
   const [confirmRegenKey, setConfirmRegenKey] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [selfRegBusy, setSelfRegBusy] = useState(false);
 
   // General / collector feedback messages
   const [copiedSourceId, setCopiedSourceId] = useState(false);
@@ -471,6 +474,25 @@ export function SettingsModal({
     } finally {
       await reloadStatus();
       setSyncing(false);
+    }
+  };
+
+  const handleSelfRegisterIngest = async () => {
+    if (selfRegBusy) return;
+    setSelfRegBusy(true);
+    try {
+      const msg = await selfRegisterIngestToken({
+        endpoint: endpoint.trim() || null,
+        appSyncToken: appSyncTokenInput.trim() || null,
+        deviceName: status?.device_name ?? null,
+      });
+      setAppSyncTokenInput("");
+      await reloadStatus();
+      setSyncMsg(msg);
+    } catch (e) {
+      setSyncMsg(`書込トークン自動発行エラー: ${String(e)}`);
+    } finally {
+      setSelfRegBusy(false);
     }
   };
 
@@ -1192,11 +1214,24 @@ export function SettingsModal({
                     </div>
                   </div>
 
-                  {/* 接続先 & 認証トークン */}
+                  {/* かんたん端末追加・ペアリング & 登録済み端末一覧 */}
+                  <DevicePairingPanel
+                    status={status}
+                    dayCutoffHour={dayCutoffHour}
+                    endpointDraft={endpoint}
+                    onEndpointDraftChange={setEndpoint}
+                    onDayCutoffAdopted={onChangeDayCutoff}
+                    onPairingCompleted={async (msg) => {
+                      setSyncMsg(msg);
+                      await reloadStatus();
+                    }}
+                  />
+
+                  {/* 接続先 & 認証トークン（手動設定・1台目初期構築） */}
                   <div className="settings-card">
-                    <h3 className="settings-card-title">API エンドポイントと認証トークン</h3>
+                    <h3 className="settings-card-title">手動設定：API エンドポイントと認証トークン</h3>
                     <p className="settings-description">
-                      トークンは Windows 資格情報マネージャー (DPAPI) に暗号化保管されます。
+                      1 台目の初回構築時や個別に差し替える場合に使用します。トークンは Windows 資格情報マネージャー (DPAPI) に暗号化保管されます。
                     </p>
 
                     <div className="settings-form-stack">
@@ -1257,6 +1292,26 @@ export function SettingsModal({
                           onChange={(e) => setAppSyncTokenInput(e.target.value)}
                         />
                       </div>
+
+                      {!status?.has_ingest_token &&
+                        endpoint.trim().length > 0 &&
+                        (status?.has_app_sync_token || appSyncTokenInput.trim().length > 0) && (
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="pill-btn primary"
+                              disabled={selfRegBusy}
+                              onClick={() => void handleSelfRegisterIngest()}
+                            >
+                              {selfRegBusy
+                                ? "書込トークン発行中..."
+                                : "この PC の書込トークン (pst_ing_*) を自動発行"}
+                            </button>
+                            <span className="settings-description" style={{ margin: 0 }}>
+                              API URL と pst_app_* から 1 台目用の書込トークンを自動取得します
+                            </span>
+                          </div>
+                        )}
                     </div>
                   </div>
 

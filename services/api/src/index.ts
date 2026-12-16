@@ -5,13 +5,23 @@ import {
   handleExport,
   handleGetArchiveBlob,
   handleListArchiveManifests,
+  handleListDevices,
   handleListSources,
   handlePatchMeta,
   handlePatchSource,
+  handleRevokeDevice,
 } from "./admin";
 import { authenticateBearer } from "./auth";
 import { runHealthCheckCron } from "./cron";
 import { handleIngest } from "./ingest";
+import {
+  handleClaimPairingInvite,
+  handleCreatePairingApproval,
+  handleCreatePairingInvite,
+  handleGetPairingSessionStatus,
+  handlePollPairingApproval,
+  handleProvisionDevice,
+} from "./pairing";
 import { handleSearchHistory, handleSyncPull, handleSyncPushMeta } from "./sync";
 import { type Env, jsonResponse } from "./types";
 
@@ -32,11 +42,20 @@ export default {
       return jsonResponse({
         ok: true,
         service: "pastracker-api",
-        version: "3.1",
+        version: "3.2",
         e2ee: true,
+        pairing: true,
         archive_format: "psta_v1",
         r2_enabled: Boolean(env.ARCHIVE_BUCKET),
       });
+    }
+
+    // ---- One-Time Zero-Knowledge Device Pairing Claim / Poll Plane (Pre-D1 Syntax Guard) ----
+    if (method === "POST" && path === "/v1/pairing/claim") {
+      return handleClaimPairingInvite(req, env);
+    }
+    if (method === "POST" && path === "/v1/pairing/poll") {
+      return handlePollPairingApproval(req, env);
     }
 
     // ---- Write-only Zero-Knowledge Collector Ingest Plane (pst_ing_*) ----
@@ -57,6 +76,32 @@ export default {
     if (method === "GET" && path === "/v1/history/search") return handleSearchHistory(req, env);
     if (method === "GET" && path === "/v1/sources") return handleListSources(env);
     if (method === "POST" && path === "/v1/admin/sources") return handleCreateSource(req, env);
+    if (method === "GET" && path === "/v1/admin/devices") return handleListDevices(env, appAuth);
+    if (method === "POST" && path === "/v1/admin/devices/provision") {
+      return handleProvisionDevice(req, env);
+    }
+    if (
+      method === "POST" &&
+      path.startsWith("/v1/admin/devices/") &&
+      path.endsWith("/revoke")
+    ) {
+      const deviceId = decodeURIComponent(
+        path.slice("/v1/admin/devices/".length, path.length - "/revoke".length),
+      );
+      if (!deviceId) return jsonResponse({ error: "MISSING_DEVICE_ID" }, 400);
+      return handleRevokeDevice(deviceId, env, appAuth);
+    }
+    if (method === "POST" && path === "/v1/admin/pairing/invites") {
+      return handleCreatePairingInvite(req, env, appAuth);
+    }
+    if (method === "POST" && path === "/v1/admin/pairing/approvals") {
+      return handleCreatePairingApproval(req, env, appAuth);
+    }
+    if (method === "GET" && path.startsWith("/v1/admin/pairing/sessions/")) {
+      const sessionId = decodeURIComponent(path.slice("/v1/admin/pairing/sessions/".length));
+      if (!sessionId) return jsonResponse({ error: "MISSING_SESSION_ID" }, 400);
+      return handleGetPairingSessionStatus(sessionId, env);
+    }
     if (method === "PATCH" && path.startsWith("/v1/admin/sources/")) {
       const sourceId = decodeURIComponent(path.slice("/v1/admin/sources/".length));
       if (!sourceId) return jsonResponse({ error: "MISSING_SOURCE_ID" }, 400);

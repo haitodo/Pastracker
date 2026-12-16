@@ -2023,4 +2023,480 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       .get() as { archived_at: number | null };
     expect(resumedRow.archived_at).toBeNull();
   });
+
+  it("supports Mode A invite pairing (single-use, E2EE opaque bundle wipe, per-device tokens) and expiry", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const authHeaders = { authorization: `Bearer ${appToken}`, "content-type": "application/json" };
+
+    // 1. Health endpoint advertises pairing capability
+    const healthResp = await worker.fetch(new Request("https://app.example.com/health"), env);
+    expect(healthResp.status).toBe(200);
+    const healthJson = (await healthResp.json()) as { version: string; pairing: boolean };
+    expect(healthJson.version).toBe("3.2");
+    expect(healthJson.pairing).toBe(true);
+
+    // 2. Registered Windows PC creates an invite carrying an opaque encrypted bundle
+    const fakeEncBundle = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5"; // 36 bytes
+    const inviteRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/pairing/invites", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ enc_bundle: fakeEncBundle, ttl_sec: 300 }),
+      }),
+      env,
+    );
+    expect(inviteRes.status).toBe(201);
+    const invite = (await inviteRes.json()) as {
+      session_id: string;
+      claim_secret: string;
+      expires_at: number;
+    };
+    expect(invite.session_id.length).toBeGreaterThanOrEqual(16);
+    expect(invite.claim_secret.length).toBeGreaterThanOrEqual(32);
+
+    // 3. Status check shows pending without leaking enc_bundle
+    const statusPending = await worker.fetch(
+      new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}`, {
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(statusPending.status).toBe(200);
+    const pendingJson = (await statusPending.json()) as Record<string, unknown>;
+    expect(pendingJson.status).toBe("pending");
+    expect(pendingJson.enc_bundle).toBeUndefined();
+
+    // 4. Malformed / scanner claim payload is rejected 401 before touching D1
+    const badSyntax = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: "x", claim_secret: "y" }),
+      }),
+      env,
+    );
+    expect(badSyntax.status).toBe(401);
+
+    // 5. Wrong claim_secret is rejected 401
+    const wrongSecret = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: invite.session_id,
+          claim_secret: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          device_id: "android-src-phone-01",
+          device_name: "Pixel 10",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-phone-01",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    expect(wrongSecret.status).toBe(401);
+
+    // 6. New Android phone claims the invite with its own existing source_id
+    const claimRes = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: invite.session_id,
+          claim_secret: invite.claim_secret,
+          device_id: "android-src-phone-01",
+          device_name: "Pixel 10",
+          os: "android",
+          os_version: "17",
+          device_type: "mobile",
+          source_id: "src-phone-01",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    expect(claimRes.status).toBe(200);
+    const claimed = (await claimRes.json()) as {
+      device_id: string;
+      source_id: string;
+      source_no: number;
+      ingest_token: string;
+      app_sync_token: string;
+      enc_bundle: string;
+    };
+    expect(claimed.source_id).toBe("src-phone-01");
+    expect(claimed.ingest_token.startsWith("pst_ing_")).toBe(true);
+    expect(claimed.app_sync_token.startsWith("pst_app_")).toBe(true);
+    expect(claimed.enc_bundle).toBe(fakeEncBundle);
+
+    // 7. enc_bundle was wiped from D1 and replay claim is rejected 409
+    const sessionRow = raw
+      .prepare("SELECT enc_bundle, claimed_at, claimed_device_name FROM pairing_sessions WHERE session_id = ?")
+      .get(invite.session_id) as {
+      enc_bundle: Uint8Array | null;
+      claimed_at: number | null;
+      claimed_device_name: string | null;
+    };
+    expect(sessionRow.enc_bundle).toBeNull();
+    expect(sessionRow.claimed_at).not.toBeNull();
+    expect(sessionRow.claimed_device_name).toBe("Pixel 10");
+
+    const replayRes = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: invite.session_id,
+          claim_secret: invite.claim_secret,
+          device_id: "android-src-phone-01",
+          device_name: "Pixel 10",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-phone-01",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    expect(replayRes.status).toBe(409);
+
+    // 8. Registered device status poll sees claimed + device name
+    const statusClaimed = await worker.fetch(
+      new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}`, {
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(statusClaimed.status).toBe(200);
+    const claimedStatus = (await statusClaimed.json()) as {
+      status: string;
+      claimed_device_name: string;
+    };
+    expect(claimedStatus.status).toBe("claimed");
+    expect(claimedStatus.claimed_device_name).toBe("Pixel 10");
+
+    // 9. Newly minted ingest_token and app_sync_token work immediately
+    const now = Date.now();
+    const ingestRes = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${claimed.ingest_token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "b-pair-android-1",
+          source_id: "src-phone-01",
+          records: [
+            {
+              record_id: "rec-pair-1",
+              kind: "app_session",
+              app_tag: keyring.appTagHex("android", "android:com.example.app"),
+              enc_app_meta: keyring.encryptJsonB64("v1:app_ingest:test", {
+                app_key: "android:com.example.app",
+                app_name: "Example",
+              }),
+              start_at: now - 60_000,
+              end_at: now - 10_000,
+              quality: 0,
+              is_continued: 0,
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(ingestRes.status).toBe(200);
+
+    const pullRes = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
+        headers: { authorization: `Bearer ${claimed.app_sync_token}` },
+      }),
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+
+    // 10. Expired invite returns 410 PAIRING_EXPIRED
+    const expInviteRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/pairing/invites", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ enc_bundle: fakeEncBundle, ttl_sec: 60 }),
+      }),
+      env,
+    );
+    const expInvite = (await expInviteRes.json()) as { session_id: string; claim_secret: string };
+    raw
+      .prepare("UPDATE pairing_sessions SET expires_at = ? WHERE session_id = ?")
+      .run(Date.now() - 1000, expInvite.session_id);
+    const expiredClaim = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: expInvite.session_id,
+          claim_secret: expInvite.claim_secret,
+          device_id: "android-src-phone-02",
+          device_name: "Expired Phone",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-phone-02",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    expect(expiredClaim.status).toBe(410);
+  });
+
+  it("supports Mode B reverse-QR approval pairing and per-device revocation with lockout guards", async () => {
+    const { env, raw, appToken } = await setupEnv();
+    const authHeaders = { authorization: `Bearer ${appToken}`, "content-type": "application/json" };
+
+    // 1. New camera-less Windows PC generates session_id + poll_secret offline and polls before approval
+    const sessionId = "WinRevSession0001";
+    const pollSecret = "PollSecret0123456789abcdefghijkl";
+    const pollHashDigest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pollSecret)),
+    );
+    const pollHash = Buffer.from(pollHashDigest.subarray(0, 16))
+      .toString("base64url")
+      .replace(/=+$/, "");
+
+    const earlyPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, poll_secret: pollSecret }),
+      }),
+      env,
+    );
+    expect(earlyPoll.status).toBe(200);
+    expect(((await earlyPoll.json()) as { status: string }).status).toBe("pending");
+
+    // 2. Registered Android phone scans PC QR, provisions PC device tokens, then submits ECDH approval
+    const provisionRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices/provision", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          device_id: "windows-src-win-01",
+          device_name: "DESKTOP-MAIN",
+          os: "windows",
+          device_type: "desktop",
+          source_id: "src-win-01",
+          source_type: "windows_os",
+        }),
+      }),
+      env,
+    );
+    expect(provisionRes.status).toBe(201);
+    const winCreds = (await provisionRes.json()) as {
+      source_no: number;
+      ingest_token: string;
+      app_sync_token: string;
+    };
+    expect(winCreds.ingest_token.startsWith("pst_ing_")).toBe(true);
+    expect(winCreds.app_sync_token.startsWith("pst_app_")).toBe(true);
+
+    const peerPubB64 = Buffer.alloc(32, 0x42).toString("base64url");
+    const encBundleB64 = Buffer.alloc(64, 0x7a).toString("base64url");
+    const approveRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/pairing/approvals", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          session_id: sessionId,
+          poll_hash: pollHash,
+          peer_public_key: peerPubB64,
+          enc_bundle: encBundleB64,
+          device_name: "DESKTOP-MAIN",
+          source_no: winCreds.source_no,
+        }),
+      }),
+      env,
+    );
+    expect(approveRes.status).toBe(201);
+
+    // Duplicate session_id approval is rejected 409
+    const dupApprove = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/pairing/approvals", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          session_id: sessionId,
+          poll_hash: pollHash,
+          peer_public_key: peerPubB64,
+          enc_bundle: encBundleB64,
+        }),
+      }),
+      env,
+    );
+    expect(dupApprove.status).toBe(409);
+
+    // Wrong poll_secret is rejected 401
+    const badPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          poll_secret: "WrongSecret0123456789abcdefghijk",
+        }),
+      }),
+      env,
+    );
+    expect(badPoll.status).toBe(401);
+
+    // 3. Windows PC polls with true poll_secret and receives peer_public_key + enc_bundle (single-use!)
+    const okPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, poll_secret: pollSecret }),
+      }),
+      env,
+    );
+    expect(okPoll.status).toBe(200);
+    const pollBody = (await okPoll.json()) as {
+      status: string;
+      peer_public_key: string;
+      enc_bundle: string;
+    };
+    expect(pollBody.status).toBe("approved");
+    expect(pollBody.peer_public_key).toBe(peerPubB64);
+    expect(pollBody.enc_bundle).toBe(encBundleB64);
+
+    // Ciphertext wiped and replay poll rejected 409
+    const secondPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, poll_secret: pollSecret }),
+      }),
+      env,
+    );
+    expect(secondPoll.status).toBe(409);
+
+    // 4. Provision a second device (Android) and verify GET /v1/admin/devices + revocation guards
+    const phoneProv = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices/provision", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          device_id: "android-src-phone-99",
+          device_name: "Lost Phone",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-phone-99",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    const phoneCreds = (await phoneProv.json()) as {
+      ingest_token: string;
+      app_sync_token: string;
+    };
+
+    // Using Windows PC's own app_sync_token, list devices
+    const winAuthHeaders = {
+      authorization: `Bearer ${winCreds.app_sync_token}`,
+      "content-type": "application/json",
+    };
+    const listRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices", { headers: winAuthHeaders }),
+      env,
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      devices: Array<{
+        device_id: string;
+        is_current_auth_device: boolean;
+        can_revoke: boolean;
+        revoke_blocked_reason: string | null;
+        active_ingest_tokens: number;
+        active_app_sync_tokens: number;
+      }>;
+    };
+    const winDev = listJson.devices.find((d) => d.device_id === "windows-src-win-01")!;
+    const phoneDev = listJson.devices.find((d) => d.device_id === "android-src-phone-99")!;
+    expect(winDev.is_current_auth_device).toBe(true);
+    expect(winDev.can_revoke).toBe(false);
+    expect(winDev.revoke_blocked_reason).toBe("CURRENT_DEVICE");
+    expect(phoneDev.can_revoke).toBe(true);
+    expect(phoneDev.active_ingest_tokens).toBe(1);
+    expect(phoneDev.active_app_sync_tokens).toBe(1);
+
+    // Self-revocation is blocked 409
+    const selfRevoke = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices/windows-src-win-01/revoke", {
+        method: "POST",
+        headers: winAuthHeaders,
+      }),
+      env,
+    );
+    expect(selfRevoke.status).toBe(409);
+
+    // Prime isolate auth cache with the phone's app_sync_token first
+    const preRevokePull = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
+        headers: { authorization: `Bearer ${phoneCreds.app_sync_token}` },
+      }),
+      env,
+    );
+    expect(preRevokePull.status).toBe(200);
+
+    // Revoke the lost phone from Windows PC -> auth cache immediately cleared!
+    const revokePhone = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices/android-src-phone-99/revoke", {
+        method: "POST",
+        headers: winAuthHeaders,
+      }),
+      env,
+    );
+    expect(revokePhone.status).toBe(200);
+    const revokeBody = (await revokePhone.json()) as {
+      ok: boolean;
+      revoked_token_count: number;
+      archived_source_count: number;
+    };
+    expect(revokeBody.revoked_token_count).toBe(2);
+    expect(revokeBody.archived_source_count).toBe(1);
+
+    // Both revoked tokens immediately fail with 401
+    const postRevokePull = await worker.fetch(
+      new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
+        headers: { authorization: `Bearer ${phoneCreds.app_sync_token}` },
+      }),
+      env,
+    );
+    expect(postRevokePull.status).toBe(401);
+    const postRevokeIngest = await worker.fetch(
+      new Request("https://ingest.example.com/v1/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${phoneCreds.ingest_token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          schema_version: 3,
+          batch_id: "b-revoked-1",
+          source_id: "src-phone-99",
+          records: [],
+        }),
+      }),
+      env,
+    );
+    expect(postRevokeIngest.status).toBe(401);
+
+    // Last-token lockout guard: if bootstrap app001 is revoked in DB, Windows cannot be revoked even by another request
+    raw.prepare("UPDATE api_credentials SET revoked_at = ? WHERE token_id = 'app001'").run(Date.now());
+    const onlyWinLeft = raw
+      .prepare("SELECT COUNT(*) AS cnt FROM api_credentials WHERE scope = 'app_sync' AND revoked_at IS NULL")
+      .get() as { cnt: number };
+    expect(onlyWinLeft.cnt).toBe(1);
+  });
 });

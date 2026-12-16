@@ -21,6 +21,11 @@ use pastracker_core::models::{
     CategoryDef, CategoryRole, CoverageUpdate, DeviceScope, IngestRecord,
     UnifiedHistorySearchResponse,
 };
+use pastracker_core::pairing::{
+    build_invite_uri, create_approval_request, decrypt_approval_bundle, decrypt_invite_bundle,
+    encrypt_approval_bundle, encrypt_invite_bundle, generate_invite_key, generate_qr_matrix,
+    parse_pairing_uri, PairingSecretBundle,
+};
 use pastracker_core::psta::verify_psta_sha256;
 use pastracker_core::sync::{normalize_cloud_base_url, SansIoSync};
 use pastracker_core::timeline_blocks::{compute_timeline_day_view, compute_week_timeline_view};
@@ -1635,5 +1640,211 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGetCa
     let rep = load_cached_usage_report(&store, &cfg, now_ms);
     let out = serde_json::to_string(&rep).unwrap_or_else(|_| "{}".to_string());
     to_jstring(&mut env, &out)
+}
+
+// =========================================================================
+// Zero-Knowledge Multi-Pattern Device Pairing JNI Bridge
+// =========================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeParsePairingUriJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_uri: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &raw_uri);
+    let out = match parse_pairing_uri(&raw) {
+        Ok(parsed) => serde_json::json!({ "ok": true, "parsed": parsed }).to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGenerateQrMatrixJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    content: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &content);
+    let out = match generate_qr_matrix(&raw) {
+        Ok(mat) => serde_json::json!({
+            "ok": true,
+            "width": mat.width,
+            "modules": mat.modules,
+        })
+        .to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareInviteBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    bundle_json: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &bundle_json);
+    let out = match serde_json::from_str::<PairingSecretBundle>(&raw) {
+        Ok(bundle) => {
+            let pair_key = generate_invite_key();
+            match encrypt_invite_bundle(&pair_key, &bundle) {
+                Ok(enc_bundle) => serde_json::json!({
+                    "ok": true,
+                    "pair_key": pair_key,
+                    "enc_bundle": enc_bundle,
+                })
+                .to_string(),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+            }
+        }
+        Err(err) => {
+            serde_json::json!({ "ok": false, "error": format!("バンドル解析失敗: {err}") }).to_string()
+        }
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildInviteUriJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    base_url: JString,
+    session_id: JString,
+    claim_secret: JString,
+    pair_key: JString,
+) -> jstring {
+    let bu = read_jstr(&mut env, &base_url);
+    let sid = read_jstr(&mut env, &session_id);
+    let cs = read_jstr(&mut env, &claim_secret);
+    let pk = read_jstr(&mut env, &pair_key);
+    let out = match build_invite_uri(&bu, &sid, &cs, &pk)
+        .and_then(|uri| generate_qr_matrix(&uri).map(|mat| (uri, mat)))
+    {
+        Ok((uri, mat)) => serde_json::json!({
+            "ok": true,
+            "pairing_uri": uri,
+            "qr_width": mat.width,
+            "qr_modules": mat.modules,
+        })
+        .to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeDecryptInviteBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    pair_key: JString,
+    enc_bundle: JString,
+) -> jstring {
+    let pk = read_jstr(&mut env, &pair_key);
+    let enc = read_jstr(&mut env, &enc_bundle);
+    let out = match decrypt_invite_bundle(&pk, &enc) {
+        Ok(bundle) => serde_json::json!({ "ok": true, "bundle": bundle }).to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeCreateApprovalSessionJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_id: JString,
+    os: JString,
+    device_name: JString,
+) -> jstring {
+    let sid = read_jstr(&mut env, &source_id);
+    let os_str = read_jstr(&mut env, &os);
+    let name = read_jstr(&mut env, &device_name);
+    let out = match create_approval_request(&sid, &os_str, &name) {
+        Ok(sess) => serde_json::json!({
+            "ok": true,
+            "session_id": sess.session_id,
+            "poll_secret": sess.poll_secret,
+            "poll_hash": sess.poll_hash,
+            "secret_key_b64": sess.secret_key_b64,
+            "public_key_b64": sess.public_key_b64,
+            "confirmation_code": sess.confirmation_code,
+            "qr_uri": sess.qr_uri,
+            "qr_width": sess.qr_matrix.width,
+            "qr_modules": sess.qr_matrix.modules,
+        })
+        .to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeEncryptApprovalBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_id: JString,
+    target_pk_b64: JString,
+    bundle_json: JString,
+) -> jstring {
+    let sid = read_jstr(&mut env, &session_id);
+    let target_pk = read_jstr(&mut env, &target_pk_b64);
+    let raw = read_jstr(&mut env, &bundle_json);
+    let out = match serde_json::from_str::<PairingSecretBundle>(&raw)
+        .map_err(|e| format!("バンドル解析失敗: {e}"))
+        .and_then(|bundle| encrypt_approval_bundle(&sid, &target_pk, &bundle))
+    {
+        Ok(enc) => serde_json::json!({
+            "ok": true,
+            "peer_public_key": enc.peer_public_key,
+            "enc_bundle": enc.enc_bundle,
+        })
+        .to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeDecryptApprovalBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_id: JString,
+    own_sk_b64: JString,
+    peer_pk_b64: JString,
+    enc_bundle: JString,
+) -> jstring {
+    let sid = read_jstr(&mut env, &session_id);
+    let own_sk = read_jstr(&mut env, &own_sk_b64);
+    let peer_pk = read_jstr(&mut env, &peer_pk_b64);
+    let enc = read_jstr(&mut env, &enc_bundle);
+    let out = match decrypt_approval_bundle(&sid, &own_sk, &peer_pk, &enc) {
+        Ok(bundle) => serde_json::json!({ "ok": true, "bundle": bundle }).to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareForPairedCloud(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    new_endpoint: JString,
+    new_key_id: JString,
+    previous_key_id: JString,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let endpoint = read_jstr(&mut env, &new_endpoint);
+    let next_kid = read_jstr(&mut env, &new_key_id);
+    let prev_kid = read_opt_jstr(&mut env, &previous_key_id);
+    let Ok(store) = LocalStore::open(&path) else {
+        return 0;
+    };
+    match store.prepare_for_paired_cloud(&endpoint, &next_kid, prev_kid.as_deref()) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
 }
 

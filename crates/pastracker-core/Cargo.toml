@@ -19,3 +19,7 @@ url.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 percent-encoding.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+qrcode.workspace = true
+rqrr.workspace = true

@@ -398,6 +398,12 @@ export function randomTokenSecret(byteLen = 32): string {
   return bytesToHex(buf);
 }
 
+export function randomBase64Url(byteLen = 24): string {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return bytesToBase64Url(buf);
+}
+
 export function chunkArray<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) {

@@ -7,6 +7,7 @@ pub mod db;
 pub mod id;
 pub mod models;
 pub mod native_bridge;
+pub mod pairing;
 pub mod presets;
 pub mod privacy;
 pub mod psta;

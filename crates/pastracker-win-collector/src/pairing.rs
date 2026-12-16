@@ -1,0 +1,733 @@
+//! Windows WinHTTP client for Zero-Knowledge Device Pairing (Mode A & Mode B),
+//! 1st-device self-registration, and per-device listing / credential revocation.
+
+use pastracker_core::cf_analytics::{load_monitor_config, save_monitor_config};
+use pastracker_core::pairing::{
+    build_invite_uri, decrypt_approval_bundle, decrypt_invite_bundle, encrypt_approval_bundle,
+    encrypt_invite_bundle, generate_invite_key, generate_qr_svg, parse_pairing_uri,
+    PairingCfMonitorBundle, PairingSecretBundle, ParsedApprovalUri, ParsedPairingUri,
+    PendingApprovalSession, PAIRING_PROTOCOL_VERSION,
+};
+use pastracker_core::sync::normalize_cloud_base_url;
+use pastracker_core::{E2eeKeyring, LocalStore};
+use serde::{Deserialize, Serialize};
+
+use crate::credentials::{
+    load_or_init_e2ee_keyring, load_secret, save_secret, CRED_APP_SYNC_TOKEN_KEY,
+    CRED_CF_ANALYTICS_TOKEN_KEY, CRED_E2EE_MASTER_KEY, CRED_INGEST_TOKEN_KEY,
+};
+use crate::{winhttp, WindowsCloud};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingInviteView {
+    pub session_id: String,
+    pub pairing_uri: String,
+    pub qr_svg: String,
+    pub expires_at: i64,
+    pub includes_cutoff_hour: bool,
+    pub includes_cf_monitor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingSessionStatus {
+    pub session_id: String,
+    pub mode: String,
+    pub status: String,
+    pub expires_at: i64,
+    pub claimed_at: Option<i64>,
+    pub claimed_device_name: Option<String>,
+    pub claimed_source_no: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingApplyResult {
+    pub base_url: String,
+    pub source_id: String,
+    pub device_name: String,
+    pub e2ee_key_id: String,
+    pub applied_day_cutoff_hour: Option<u8>,
+    pub applied_cf_monitor: bool,
+    pub sync_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalWaitView {
+    pub session_id: String,
+    pub confirmation_code: String,
+    pub qr_svg: String,
+    pub device_name: String,
+    pub source_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalPollResult {
+    pub status: String,
+    pub applied: Option<PairingApplyResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDeviceSource {
+    pub source_no: i64,
+    pub source_id: String,
+    pub source_type: String,
+    pub name: String,
+    pub last_covered_at: Option<i64>,
+    pub archived_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub os: String,
+    pub os_version: Option<String>,
+    pub device_type: String,
+    pub registered_at: i64,
+    pub last_seen_at: i64,
+    pub is_current_auth_device: bool,
+    pub active_ingest_tokens: usize,
+    pub active_app_sync_tokens: usize,
+    pub last_credential_used_at: Option<i64>,
+    pub archived: bool,
+    pub can_revoke: bool,
+    pub revoke_blocked_reason: Option<String>,
+    pub sources: Vec<RemoteDeviceSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDevicesResponse {
+    pub current_token_id: String,
+    pub current_device_id: Option<String>,
+    pub total_active_app_sync_tokens: usize,
+    pub devices: Vec<RemoteDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeDeviceResponse {
+    pub ok: bool,
+    pub device_id: String,
+    pub revoked_token_count: usize,
+    pub archived_source_count: usize,
+}
+
+pub fn default_windows_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows PC".to_string())
+}
+
+fn format_api_error(status: u16, body: &str) -> String {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    match code.as_str() {
+        "INVALID_PAIRING_SESSION" | "INVALID_PAIRING_SECRET" | "INVALID_PAIRING_CREDENTIALS" => {
+            "ペアリングコードが無効です。新しいコードを発行してください。".to_string()
+        }
+        "PAIRING_ALREADY_CLAIMED" => {
+            "このペアリングコードはすでに使用済みです。新しく発行してください。".to_string()
+        }
+        "PAIRING_EXPIRED" => {
+            "ペアリングコードの有効期限が切れました。新しく発行してください。".to_string()
+        }
+        "SESSION_ALREADY_EXISTS" => "この承認リクエストはすでに処理済みです。".to_string(),
+        "CANNOT_REVOKE_CURRENT_DEVICE" => {
+            "操作中の端末自身の連携は解除できません。別の登録済み端末から実行してください。".to_string()
+        }
+        "LAST_APP_SYNC_TOKEN" => {
+            "有効な同期トークンが 0 件になるため、この端末は解除できません。".to_string()
+        }
+        "UNAUTHORIZED" => {
+            "クラウド API の認証に失敗しました（双方向同期トークンを確認してください）。".to_string()
+        }
+        "" => format!("クラウド API エラー (HTTP {status})"),
+        other => format!("クラウド API エラー (HTTP {status}: {other})"),
+    }
+}
+
+fn build_local_secret_bundle(
+    store: &LocalStore,
+    include_cutoff_hour: bool,
+    include_cf_monitor: bool,
+    ingest_token: Option<String>,
+    app_sync_token: Option<String>,
+) -> Result<(PairingSecretBundle, bool, bool), String> {
+    let (master_key, _) = load_or_init_e2ee_keyring()?;
+    let day_cutoff_hour = if include_cutoff_hour {
+        store
+            .get_kv("day_cutoff_hour")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u8>().ok())
+            .or(Some(4))
+    } else {
+        None
+    };
+
+    let cf_monitor = if include_cf_monitor {
+        let cf_tok = load_secret(CRED_CF_ANALYTICS_TOKEN_KEY)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cfg = load_monitor_config(store, cf_tok.is_some());
+        if !cfg.account_id.trim().is_empty() {
+            Some(PairingCfMonitorBundle {
+                account_id: cfg.account_id,
+                api_token: cf_tok,
+                d1_database_id: cfg.d1_database_id,
+                r2_bucket_name: cfg.r2_bucket_name,
+                worker_script_name: cfg.worker_script_name,
+                billable_enabled: cfg.billable_enabled,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let has_cutoff = day_cutoff_hour.is_some();
+    let has_cf = cf_monitor.is_some();
+    Ok((
+        PairingSecretBundle {
+            v: PAIRING_PROTOCOL_VERSION,
+            e2ee_master_key: master_key,
+            ingest_token,
+            app_sync_token,
+            day_cutoff_hour,
+            cf_monitor,
+        },
+        has_cutoff,
+        has_cf,
+    ))
+}
+
+fn require_configured_admin(cloud: &WindowsCloud) -> Result<(LocalStore, String, String), String> {
+    let store = LocalStore::open(&cloud.db_path).map_err(|e| e.to_string())?;
+    let raw_endpoint = store
+        .get_kv("ingest_endpoint")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let base_url = normalize_cloud_base_url(&raw_endpoint)
+        .ok_or_else(|| "クラウド API URL が設定されていません。".to_string())?;
+    let app_token = load_secret(CRED_APP_SYNC_TOKEN_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "双方向同期トークン（pst_app_*）が設定されていません。".to_string())?;
+    Ok((store, base_url, app_token))
+}
+
+fn apply_paired_credentials(
+    cloud: &WindowsCloud,
+    base_url: &str,
+    device_name: &str,
+    ingest_token: &str,
+    app_sync_token: &str,
+    bundle: &PairingSecretBundle,
+) -> Result<PairingApplyResult, String> {
+    let new_ring = E2eeKeyring::from_secret(&bundle.e2ee_master_key)?;
+    let prev_key_id = load_secret(CRED_E2EE_MASTER_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| E2eeKeyring::from_secret(&raw).ok())
+        .map(|r| r.key_id_hex().to_string());
+
+    save_secret(CRED_E2EE_MASTER_KEY, bundle.e2ee_master_key.trim())?;
+    save_secret(CRED_INGEST_TOKEN_KEY, ingest_token.trim())?;
+    save_secret(CRED_APP_SYNC_TOKEN_KEY, app_sync_token.trim())?;
+
+    let mut applied_cutoff = None;
+    let mut applied_cf = false;
+    {
+        let store = LocalStore::open(&cloud.db_path).map_err(|e| e.to_string())?;
+        store
+            .prepare_for_paired_cloud(base_url, new_ring.key_id_hex(), prev_key_id.as_deref())
+            .map_err(|e| e.to_string())?;
+
+        if let Some(hr) = bundle.day_cutoff_hour {
+            let clamped = hr.min(12);
+            store
+                .set_kv("day_cutoff_hour", &clamped.to_string())
+                .map_err(|e| e.to_string())?;
+            applied_cutoff = Some(clamped);
+        }
+
+        if let Some(cf) = bundle.cf_monitor.as_ref() {
+            if !cf.account_id.trim().is_empty() {
+                if let Some(tok) = cf.api_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    save_secret(CRED_CF_ANALYTICS_TOKEN_KEY, tok)?;
+                }
+                save_monitor_config(
+                    &store,
+                    &cf.account_id,
+                    cf.d1_database_id.as_deref(),
+                    cf.r2_bucket_name.as_deref(),
+                    cf.worker_script_name.as_deref(),
+                    cf.billable_enabled,
+                )?;
+                applied_cf = true;
+            }
+        }
+    }
+
+    let sync_message = match cloud.sync_full(base_url, Some(ingest_token), Some(app_sync_token)) {
+        Ok(res) => format!(
+            "初回同期完了（送信 {}件 / 受信 {}件）",
+            res.pushed_records, res.pulled_records
+        ),
+        Err(err) => format!("資格情報を保存しました（初回同期は後で再試行されます: {err}）"),
+    };
+
+    Ok(PairingApplyResult {
+        base_url: base_url.to_string(),
+        source_id: cloud.source_id.clone(),
+        device_name: device_name.to_string(),
+        e2ee_key_id: new_ring.key_id_hex().to_string(),
+        applied_day_cutoff_hour: applied_cutoff,
+        applied_cf_monitor: applied_cf,
+        sync_message,
+    })
+}
+
+impl WindowsCloud {
+    pub fn create_pairing_invite(
+        &self,
+        include_cutoff_hour: bool,
+        include_cf_monitor: bool,
+    ) -> Result<PairingInviteView, String> {
+        let (store, base_url, app_token) = require_configured_admin(self)?;
+        let (bundle, has_cutoff, has_cf) =
+            build_local_secret_bundle(&store, include_cutoff_hour, include_cf_monitor, None, None)?;
+
+        let pair_key = generate_invite_key();
+        let enc_bundle = encrypt_invite_bundle(&pair_key, &bundle)?;
+
+        let url = format!("{base_url}/v1/admin/pairing/invites");
+        let auth = format!("Bearer {app_token}");
+        let body = serde_json::json!({
+            "enc_bundle": enc_bundle,
+            "ttl_sec": 600,
+        })
+        .to_string();
+        let resp = winhttp::send_https_request(
+            "POST",
+            &url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            Some(&body),
+        )?;
+        if resp.status != 201 && resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+
+        #[derive(Deserialize)]
+        struct InviteResp {
+            session_id: String,
+            claim_secret: String,
+            expires_at: i64,
+        }
+        let parsed: InviteResp =
+            serde_json::from_str(&resp.body).map_err(|e| format!("招待応答の解析失敗: {e}"))?;
+        let pairing_uri = build_invite_uri(
+            &base_url,
+            &parsed.session_id,
+            &parsed.claim_secret,
+            &pair_key,
+        )?;
+        let qr_svg = generate_qr_svg(&pairing_uri)?;
+
+        Ok(PairingInviteView {
+            session_id: parsed.session_id,
+            pairing_uri,
+            qr_svg,
+            expires_at: parsed.expires_at,
+            includes_cutoff_hour: has_cutoff,
+            includes_cf_monitor: has_cf,
+        })
+    }
+
+    pub fn get_pairing_session_status(
+        &self,
+        session_id: &str,
+    ) -> Result<PairingSessionStatus, String> {
+        let (_, base_url, app_token) = require_configured_admin(self)?;
+        let encoded = winhttp::url_encode_component(session_id.trim());
+        let url = format!("{base_url}/v1/admin/pairing/sessions/{encoded}");
+        let auth = format!("Bearer {app_token}");
+        let resp = winhttp::send_https_request("GET", &url, &[("Authorization", &auth)], None)?;
+        if resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+        serde_json::from_str(&resp.body).map_err(|e| format!("セッション状態の解析失敗: {e}"))
+    }
+
+    pub fn claim_pairing_invite(
+        &self,
+        raw_uri: &str,
+        device_name: Option<&str>,
+    ) -> Result<PairingApplyResult, String> {
+        let invite = match parse_pairing_uri(raw_uri)? {
+            ParsedPairingUri::Invite(inv) => inv,
+            ParsedPairingUri::Approval(_) => {
+                return Err(
+                    "これは未登録端末の承認用 QR コードです。登録済み端末の「QRを承認」から読み取ってください。"
+                        .to_string(),
+                );
+            }
+        };
+
+        let resolved_name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(default_windows_device_name);
+        let device_id = format!("windows-{}", self.source_id);
+
+        let url = format!("{}/v1/pairing/claim", invite.base_url);
+        let body = serde_json::json!({
+            "session_id": invite.session_id,
+            "claim_secret": invite.claim_secret,
+            "device_id": device_id,
+            "device_name": resolved_name,
+            "os": "windows",
+            "device_type": "desktop",
+            "source_id": self.source_id,
+            "source_type": "windows_os",
+            "source_name": resolved_name,
+        })
+        .to_string();
+
+        let resp = winhttp::send_https_request(
+            "POST",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        )?;
+        if resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+
+        #[derive(Deserialize)]
+        struct ClaimResp {
+            ingest_token: String,
+            app_sync_token: String,
+            enc_bundle: String,
+        }
+        let claimed: ClaimResp =
+            serde_json::from_str(&resp.body).map_err(|e| format!("クレーム応答の解析失敗: {e}"))?;
+        let bundle = decrypt_invite_bundle(&invite.pair_key, &claimed.enc_bundle)?;
+
+        apply_paired_credentials(
+            self,
+            &invite.base_url,
+            &resolved_name,
+            &claimed.ingest_token,
+            &claimed.app_sync_token,
+            &bundle,
+        )
+    }
+
+    pub fn poll_approval_session(
+        &self,
+        endpoint_or_base: &str,
+        session: &PendingApprovalSession,
+        device_name: &str,
+    ) -> Result<ApprovalPollResult, String> {
+        let base_url = normalize_cloud_base_url(endpoint_or_base)
+            .ok_or_else(|| "有効なクラウド API URL（https://...）を入力してください。".to_string())?;
+        let url = format!("{base_url}/v1/pairing/poll");
+        let body = serde_json::json!({
+            "session_id": session.session_id,
+            "poll_secret": session.poll_secret,
+        })
+        .to_string();
+
+        let resp = winhttp::send_https_request(
+            "POST",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        )?;
+        if resp.status == 410 {
+            return Ok(ApprovalPollResult {
+                status: "expired".to_string(),
+                applied: None,
+            });
+        }
+        if resp.status == 409 {
+            return Ok(ApprovalPollResult {
+                status: "already_claimed".to_string(),
+                applied: None,
+            });
+        }
+        if resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+
+        #[derive(Deserialize)]
+        struct PollResp {
+            status: String,
+            peer_public_key: Option<String>,
+            enc_bundle: Option<String>,
+        }
+        let polled: PollResp =
+            serde_json::from_str(&resp.body).map_err(|e| format!("ポーリング応答の解析失敗: {e}"))?;
+        if polled.status != "approved" {
+            return Ok(ApprovalPollResult {
+                status: "pending".to_string(),
+                applied: None,
+            });
+        }
+
+        let peer_pk = polled
+            .peer_public_key
+            .ok_or_else(|| "承認公開鍵が応答に含まれていません。".to_string())?;
+        let enc_bundle = polled
+            .enc_bundle
+            .ok_or_else(|| "暗号化バンドルが応答に含まれていません。".to_string())?;
+        let bundle = decrypt_approval_bundle(
+            &session.session_id,
+            &session.secret_key_b64,
+            &peer_pk,
+            &enc_bundle,
+        )?;
+        let ingest_token = bundle
+            .ingest_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "承認バンドルに書込トークンが含まれていません。".to_string())?;
+        let app_sync_token = bundle
+            .app_sync_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "承認バンドルに双方向同期トークンが含まれていません。".to_string())?;
+
+        let applied = apply_paired_credentials(
+            self,
+            &base_url,
+            device_name,
+            ingest_token,
+            app_sync_token,
+            &bundle,
+        )?;
+        Ok(ApprovalPollResult {
+            status: "approved".to_string(),
+            applied: Some(applied),
+        })
+    }
+
+    pub fn approve_pairing_request(
+        &self,
+        req_info: &ParsedApprovalUri,
+        include_cutoff_hour: bool,
+        include_cf_monitor: bool,
+    ) -> Result<String, String> {
+        let (store, base_url, app_token) = require_configured_admin(self)?;
+        let auth = format!("Bearer {app_token}");
+        let device_type = if req_info.os == "android" {
+            "mobile"
+        } else {
+            "desktop"
+        };
+        let source_type = if req_info.os == "android" {
+            "android_usage"
+        } else {
+            "windows_os"
+        };
+        let device_id = format!("{}-{}", req_info.os, req_info.source_id);
+
+        // 1. Provision per-device tokens for the target device
+        let prov_url = format!("{base_url}/v1/admin/devices/provision");
+        let prov_body = serde_json::json!({
+            "device_id": device_id,
+            "device_name": req_info.device_name,
+            "os": req_info.os,
+            "device_type": device_type,
+            "source_id": req_info.source_id,
+            "source_type": source_type,
+            "source_name": req_info.device_name,
+            "issue_app_sync_token": true,
+        })
+        .to_string();
+        let prov_resp = winhttp::send_https_request(
+            "POST",
+            &prov_url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            Some(&prov_body),
+        )?;
+        if prov_resp.status != 201 && prov_resp.status != 200 {
+            return Err(format_api_error(prov_resp.status, &prov_resp.body));
+        }
+
+        #[derive(Deserialize)]
+        struct ProvResp {
+            source_no: i64,
+            ingest_token: String,
+            app_sync_token: Option<String>,
+        }
+        let prov: ProvResp = serde_json::from_str(&prov_resp.body)
+            .map_err(|e| format!("端末発行応答の解析失敗: {e}"))?;
+        let new_app_token = prov
+            .app_sync_token
+            .ok_or_else(|| "新端末用の双方向同期トークンが発行されませんでした。".to_string())?;
+
+        // 2. End-to-end encrypt tokens + E2EE master key + optional settings to `pk_new`
+        let (bundle, _, _) = build_local_secret_bundle(
+            &store,
+            include_cutoff_hour,
+            include_cf_monitor,
+            Some(prov.ingest_token),
+            Some(new_app_token),
+        )?;
+        let enc = encrypt_approval_bundle(&req_info.session_id, &req_info.peer_public_key, &bundle)?;
+
+        // 3. Upload ONLY opaque ciphertext + `pk_reg` for single-use polling
+        let appr_url = format!("{base_url}/v1/admin/pairing/approvals");
+        let appr_body = serde_json::json!({
+            "session_id": req_info.session_id,
+            "poll_hash": req_info.poll_hash,
+            "peer_public_key": enc.peer_public_key,
+            "enc_bundle": enc.enc_bundle,
+            "device_name": req_info.device_name,
+            "source_no": prov.source_no,
+            "ttl_sec": 300,
+        })
+        .to_string();
+        let appr_resp = winhttp::send_https_request(
+            "POST",
+            &appr_url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            Some(&appr_body),
+        )?;
+        if appr_resp.status != 201 && appr_resp.status != 200 {
+            return Err(format_api_error(appr_resp.status, &appr_resp.body));
+        }
+
+        Ok(format!(
+            "「{}」の追加を承認しました。相手端末が自動的に設定を受信して同期を開始します。",
+            req_info.device_name
+        ))
+    }
+
+    /// 1st-device convenience: auto-register this Windows PC using `base_url` + `pst_app_*`
+    /// and save the minted `pst_ing_*` directly into Windows DPAPI.
+    pub fn self_register_ingest_token(
+        &self,
+        endpoint_override: Option<&str>,
+        app_token_override: Option<&str>,
+        device_name: Option<&str>,
+    ) -> Result<String, String> {
+        let store = LocalStore::open(&self.db_path).map_err(|e| e.to_string())?;
+        let raw_endpoint = endpoint_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| store.get_kv("ingest_endpoint").ok().flatten())
+            .unwrap_or_default();
+        let base_url = normalize_cloud_base_url(&raw_endpoint)
+            .ok_or_else(|| "有効なクラウド API URL（https://...）を入力してください。".to_string())?;
+        let app_token = app_token_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| load_secret(CRED_APP_SYNC_TOKEN_KEY).ok().flatten())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                "双方向同期トークン（pst_app_*）を先に入力または保存してください。".to_string()
+            })?;
+
+        let resolved_name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(default_windows_device_name);
+        let device_id = format!("windows-{}", self.source_id);
+
+        let url = format!("{base_url}/v1/admin/devices/provision");
+        let auth = format!("Bearer {}", app_token.trim());
+        let body = serde_json::json!({
+            "device_id": device_id,
+            "device_name": resolved_name,
+            "os": "windows",
+            "device_type": "desktop",
+            "source_id": self.source_id,
+            "source_type": "windows_os",
+            "source_name": resolved_name,
+            "issue_app_sync_token": false,
+        })
+        .to_string();
+
+        let resp = winhttp::send_https_request(
+            "POST",
+            &url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            Some(&body),
+        )?;
+        if resp.status != 201 && resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+
+        #[derive(Deserialize)]
+        struct ProvResp {
+            source_no: i64,
+            ingest_token: String,
+        }
+        let prov: ProvResp = serde_json::from_str(&resp.body)
+            .map_err(|e| format!("書込トークン発行応答の解析失敗: {e}"))?;
+
+        store
+            .set_kv("ingest_endpoint", &base_url)
+            .map_err(|e| e.to_string())?;
+        save_secret(CRED_APP_SYNC_TOKEN_KEY, app_token.trim())?;
+        save_secret(CRED_INGEST_TOKEN_KEY, prov.ingest_token.trim())?;
+        let _ = load_or_init_e2ee_keyring()?;
+
+        Ok(format!(
+            "この PC（{} / Source #{}）を登録し、書込専用トークンを DPAPI に自動保存しました。",
+            resolved_name, prov.source_no
+        ))
+    }
+
+    pub fn list_remote_devices(&self) -> Result<RemoteDevicesResponse, String> {
+        let (_, base_url, app_token) = require_configured_admin(self)?;
+        let url = format!("{base_url}/v1/admin/devices");
+        let auth = format!("Bearer {app_token}");
+        let resp = winhttp::send_https_request("GET", &url, &[("Authorization", &auth)], None)?;
+        if resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+        serde_json::from_str(&resp.body).map_err(|e| format!("端末一覧の解析失敗: {e}"))
+    }
+
+    pub fn revoke_remote_device(&self, device_id: &str) -> Result<RevokeDeviceResponse, String> {
+        let (_, base_url, app_token) = require_configured_admin(self)?;
+        let encoded = winhttp::url_encode_component(device_id.trim());
+        let url = format!("{base_url}/v1/admin/devices/{encoded}/revoke");
+        let auth = format!("Bearer {app_token}");
+        let resp = winhttp::send_https_request(
+            "POST",
+            &url,
+            &[("Authorization", &auth)],
+            None,
+        )?;
+        if resp.status != 200 {
+            return Err(format_api_error(resp.status, &resp.body));
+        }
+        serde_json::from_str(&resp.body).map_err(|e| format!("端末解除応答の解析失敗: {e}"))
+    }
+}

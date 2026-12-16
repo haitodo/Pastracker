@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.collector.CloudSyncWorker
+import dev.pastracker.android.collector.DevicePairingClient
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.KeystoreVault
 import dev.pastracker.android.core.NativeBridge
@@ -93,6 +94,7 @@ internal fun AndroidSettingsScreen(
     var isRefreshingCf by remember { mutableStateOf(false) }
     var feedbackMsg by remember { mutableStateOf<String?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
+    var isSelfRegistering by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -169,7 +171,46 @@ internal fun AndroidSettingsScreen(
         }
 
         item {
-            CompactPanel("クラウド双方向同期（Cloudflare D1 + R2）") {
+            DevicePairingSection(
+                context = context,
+                sourceId = sourceId,
+                isConfigured = hasAppSyncToken && endpoint.isNotBlank(),
+                hasCfMonitorConfig = cfAccountId.isNotBlank(),
+                cutoffHour = cutoffHour,
+                endpointDraft = endpoint,
+                onEndpointChanged = { endpoint = it },
+                onCutoffAdopted = onChangeCutoff,
+                onPairingCompleted = { outcome ->
+                    endpoint = outcome.baseUrl
+                    hasIngestToken = true
+                    hasAppSyncToken = true
+                    e2eeKeyId = outcome.e2eeKeyId
+                    feedbackMsg = outcome.syncMessage
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            syncStatusJson = runCatching {
+                                JSONObject(NativeBridge.nativeGetSyncStatusJson(dbPath))
+                            }.getOrNull()
+                            if (outcome.appliedCfMonitor) {
+                                hasCfToken = !KeystoreVault.loadSecret(
+                                    context,
+                                    CloudSyncWorker.SECRET_CF_ANALYTICS_TOKEN,
+                                ).isNullOrBlank()
+                                val cfg = runCatching {
+                                    JSONObject(NativeBridge.nativeGetCfMonitorConfigJson(dbPath, hasCfToken))
+                                }.getOrNull()
+                                cfAccountId = cfg?.optString("account_id", "") ?: ""
+                                cfUsageJson = CloudSyncWorker.fetchCloudflareUsageReport(context, forceRefresh = false)
+                            }
+                        }
+                        onSynced()
+                    }
+                },
+            )
+        }
+
+        item {
+            CompactPanel("クラウド双方向同期（手動設定・同期操作）") {
                 val pending = syncStatusJson?.optInt("pending_count", 0) ?: 0
                 val lastPush = syncStatusJson?.optLong("last_push_at", 0L) ?: 0L
                 val lastPull = syncStatusJson?.optLong("last_pull_at", 0L) ?: 0L
@@ -277,6 +318,35 @@ internal fun AndroidSettingsScreen(
                             appSyncToken = ""
                         }
                         feedbackMsg = "Android Keystore (AES-256-GCM) に保存しました。"
+                    }
+                    if (!hasIngestToken && endpoint.isNotBlank() && (hasAppSyncToken || appSyncToken.isNotBlank())) {
+                        CompactAction(
+                            label = if (isSelfRegistering) "発行中…" else "書込トークン自動発行",
+                            outlined = true,
+                            enabled = !isSelfRegistering,
+                        ) {
+                            isSelfRegistering = true
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        DevicePairingClient.selfRegisterIngestToken(
+                                            context = context,
+                                            endpointOverride = endpoint.trim(),
+                                            appTokenOverride = appSyncToken.trim().takeIf { it.isNotEmpty() },
+                                        )
+                                    }
+                                }
+                                isSelfRegistering = false
+                                res.onSuccess { msg ->
+                                    hasIngestToken = true
+                                    hasAppSyncToken = true
+                                    appSyncToken = ""
+                                    feedbackMsg = msg
+                                }.onFailure {
+                                    feedbackMsg = it.message ?: "書込トークン自動発行エラー"
+                                }
+                            }
+                        }
                     }
                     CompactAction("E2EEキーをコピー", outlined = true) {
                         val mk = CloudSyncWorker.loadOrInitMasterKey(context)

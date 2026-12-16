@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ApprovalPollResult,
+  ApprovalWaitView,
   AppsSitesViewModel,
   CategoryDef,
   CategoryRole,
@@ -14,7 +16,13 @@ import type {
   HistorySearchKind,
   LocalSystemStatus,
   NativeMessagingStatus,
+  PairingApplyResult,
+  PairingInviteView,
+  PairingSessionStatus,
+  ParsedPairingUri,
   PauseState,
+  RemoteDevicesResponse,
+  RevokeDeviceResponse,
   SanitizedWebResult,
   StartupStatus,
   TimelineDayViewModel,
@@ -353,4 +361,86 @@ export async function setWindowTheme(theme: "light" | "dark"): Promise<void> {
   } catch {
     // ignore on older runtimes
   }
+}
+
+export async function parsePairingUri(rawUri: string): Promise<ParsedPairingUri> {
+  return invoke<ParsedPairingUri>("cmd_parse_pairing_uri", { rawUri });
+}
+
+export async function decodeQrLuma(
+  width: number,
+  height: number,
+  lumaB64: string,
+): Promise<string | null> {
+  return invoke<string | null>("cmd_decode_qr_luma", { width, height, lumaB64 });
+}
+
+export async function createPairingInvite(
+  includeCutoffHour: boolean,
+  includeCfMonitor: boolean,
+): Promise<PairingInviteView> {
+  return invoke<PairingInviteView>("cmd_create_pairing_invite", {
+    includeCutoffHour,
+    includeCfMonitor,
+  });
+}
+
+export async function getPairingSessionStatus(sessionId: string): Promise<PairingSessionStatus> {
+  return invoke<PairingSessionStatus>("cmd_get_pairing_session_status", { sessionId });
+}
+
+export async function claimPairingInvite(
+  rawUri: string,
+  deviceName?: string | null,
+): Promise<PairingApplyResult> {
+  return invoke<PairingApplyResult>("cmd_claim_pairing_invite", {
+    rawUri,
+    deviceName: deviceName ?? null,
+  });
+}
+
+export async function startApprovalWait(deviceName?: string | null): Promise<ApprovalWaitView> {
+  return invoke<ApprovalWaitView>("cmd_start_approval_wait", {
+    deviceName: deviceName ?? null,
+  });
+}
+
+export async function cancelApprovalWait(): Promise<void> {
+  return invoke<void>("cmd_cancel_approval_wait");
+}
+
+export async function pollApprovalWait(endpoint: string): Promise<ApprovalPollResult> {
+  return invoke<ApprovalPollResult>("cmd_poll_approval_wait", { endpoint });
+}
+
+export async function approvePairingRequest(
+  rawUri: string,
+  includeCutoffHour: boolean,
+  includeCfMonitor: boolean,
+): Promise<string> {
+  return invoke<string>("cmd_approve_pairing_request", {
+    rawUri,
+    includeCutoffHour,
+    includeCfMonitor,
+  });
+}
+
+export async function selfRegisterIngestToken(params: {
+  endpoint?: string | null;
+  appSyncToken?: string | null;
+  deviceName?: string | null;
+}): Promise<string> {
+  return invoke<string>("cmd_self_register_ingest_token", {
+    endpoint: params.endpoint ?? null,
+    appSyncToken: params.appSyncToken ?? null,
+    deviceName: params.deviceName ?? null,
+  });
+}
+
+export async function listRemoteDevices(): Promise<RemoteDevicesResponse> {
+  return invoke<RemoteDevicesResponse>("cmd_list_remote_devices");
+}
+
+export async function revokeRemoteDevice(deviceId: string): Promise<RevokeDeviceResponse> {
+  return invoke<RevokeDeviceResponse>("cmd_revoke_remote_device", { deviceId });
 }

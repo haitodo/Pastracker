@@ -328,4 +328,48 @@ object NativeBridge {
         hasApiToken: Boolean,
         nowMs: Long,
     ): String
+
+    external fun nativeParsePairingUriJson(rawUri: String): String
+
+    external fun nativeGenerateQrMatrixJson(content: String): String
+
+    external fun nativePrepareInviteBundleJson(bundleJson: String): String
+
+    external fun nativeBuildInviteUriJson(
+        baseUrl: String,
+        sessionId: String,
+        claimSecret: String,
+        pairKey: String,
+    ): String
+
+    external fun nativeDecryptInviteBundleJson(
+        pairKey: String,
+        encBundle: String,
+    ): String
+
+    external fun nativeCreateApprovalSessionJson(
+        sourceId: String,
+        os: String,
+        deviceName: String,
+    ): String
+
+    external fun nativeEncryptApprovalBundleJson(
+        sessionId: String,
+        targetPkB64: String,
+        bundleJson: String,
+    ): String
+
+    external fun nativeDecryptApprovalBundleJson(
+        sessionId: String,
+        ownSkB64: String,
+        peerPkB64: String,
+        encBundle: String,
+    ): String
+
+    external fun nativePrepareForPairedCloud(
+        dbPath: String,
+        newEndpoint: String,
+        newKeyId: String,
+        previousKeyId: String?,
+    ): Boolean
 }

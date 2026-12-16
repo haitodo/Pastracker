@@ -602,6 +602,50 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Update cloud endpoint and reset pull cursors / unassigned pending batches when switching
+    /// cloud endpoint or E2EE master key during device pairing so local pre-pairing history
+    /// encrypts cleanly under the shared key and remote history catches up immediately.
+    pub fn prepare_for_paired_cloud(
+        &self,
+        new_endpoint: &str,
+        new_key_id: &str,
+        previous_key_id: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let trimmed = new_endpoint.trim();
+        let prev_endpoint = self
+            .get_kv("ingest_endpoint")?
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let next_norm = trimmed.trim_end_matches('/');
+        let endpoint_changed = prev_endpoint.is_empty() || prev_endpoint != next_norm;
+        let key_changed = previous_key_id != Some(new_key_id);
+        let needs_reset = endpoint_changed || key_changed;
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO sync_state (key, value) VALUES ('ingest_endpoint', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![trimmed],
+        )?;
+        if needs_reset {
+            for (k, v) in [("last_pull_batch_seq", "0"), ("last_pull_meta_seq", "0")] {
+                tx.execute(
+                    "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
+            tx.execute(
+                "UPDATE pending_logs SET assigned_batch_id = NULL WHERE assigned_batch_id IS NOT NULL",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(needs_reset)
+    }
+
     // ---------- Active Session Checkpoints & Crash Recovery ----------
 
     pub fn save_active_checkpoint(&self, cp: &ActiveSessionCheckpoint) -> rusqlite::Result<()> {

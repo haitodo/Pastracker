@@ -306,6 +306,8 @@ export interface LocalSystemStatus {
   has_app_sync_token: boolean;
   has_e2ee_key?: boolean;
   e2ee_key_id?: string | null;
+  has_cf_monitor_config?: boolean;
+  device_name?: string;
   last_push_at: number | null;
   last_pull_at: number | null;
   last_pull_batch_seq: number;
@@ -347,6 +349,110 @@ export interface CloudArchiveRunResult {
   pruned_batches?: number;
   r2_cap_reached?: boolean;
   r2_cap_reason?: string | null;
+}
+
+export interface PairingInviteView {
+  session_id: string;
+  pairing_uri: string;
+  qr_svg: string;
+  expires_at: number;
+  includes_cutoff_hour: boolean;
+  includes_cf_monitor: boolean;
+}
+
+export interface PairingSessionStatus {
+  session_id: string;
+  mode: string;
+  status: "pending" | "claimed" | "expired";
+  expires_at: number;
+  claimed_at: number | null;
+  claimed_device_name: string | null;
+  claimed_source_no: number | null;
+}
+
+export interface PairingApplyResult {
+  base_url: string;
+  source_id: string;
+  device_name: string;
+  e2ee_key_id: string;
+  applied_day_cutoff_hour: number | null;
+  applied_cf_monitor: boolean;
+  sync_message: string;
+}
+
+export interface ApprovalWaitView {
+  session_id: string;
+  confirmation_code: string;
+  qr_svg: string;
+  device_name: string;
+  source_id: string;
+}
+
+export interface ApprovalPollResult {
+  status: "pending" | "approved" | "expired" | "already_claimed";
+  applied: PairingApplyResult | null;
+}
+
+export interface ParsedInviteUri {
+  kind: "invite";
+  base_url: string;
+  session_id: string;
+  claim_secret: string;
+  pair_key: string;
+}
+
+export interface ParsedApprovalUri {
+  kind: "approval";
+  session_id: string;
+  peer_public_key: string;
+  poll_hash: string;
+  source_id: string;
+  os: "windows" | "android";
+  device_name: string;
+  confirmation_code: string;
+}
+
+export type ParsedPairingUri = ParsedInviteUri | ParsedApprovalUri;
+
+export interface RemoteDeviceSource {
+  source_no: number;
+  source_id: string;
+  source_type: string;
+  name: string;
+  last_covered_at: number | null;
+  archived_at: number | null;
+}
+
+export interface RemoteDeviceInfo {
+  device_id: string;
+  name: string;
+  os: "windows" | "android";
+  os_version: string | null;
+  device_type: "desktop" | "mobile";
+  registered_at: number;
+  last_seen_at: number;
+  is_current_auth_device: boolean;
+  active_ingest_tokens: number;
+  active_app_sync_tokens: number;
+  last_credential_used_at: number | null;
+  archived: boolean;
+  can_revoke: boolean;
+  revoke_blocked_reason: string | null;
+  sources: RemoteDeviceSource[];
+}
+
+export interface RemoteDevicesResponse {
+  current_token_id: string;
+  current_device_id: string | null;
+  total_active_app_sync_tokens: number;
+  devices: RemoteDeviceInfo[];
+}
+
+export interface RevokeDeviceResponse {
+  ok: boolean;
+  device_id: string;
+  revoked_token_count: number;
+  archived_source_count: number;
 }
 
 // ---------- Cloudflare Official GraphQL Free Tier Usage Monitor ----------
