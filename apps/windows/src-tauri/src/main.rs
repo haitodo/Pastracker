@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod icon_extractor;
 mod ui_process;
 
 use std::path::PathBuf;
@@ -12,6 +11,7 @@ use pastracker_core::analytics::{logical_date_for_utc, parse_tz};
 use pastracker_core::models::DeviceScope;
 use pastracker_core::timeline_blocks::compute_timeline_day_view;
 use pastracker_win_collector::WindowsCloud;
+use pastracker_win_collector::icon_extractor::{self, IconCache};
 use pastracker_win_collector::win_events::now_utc_ms;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use ui_process::{ResidentClient, UiHost};
@@ -19,7 +19,6 @@ use ui_process::{ResidentClient, UiHost};
 const SYNC_ARG: &str = "--sync-child";
 
 use crate::commands::AppState;
-use crate::icon_extractor::IconCache;
 
 const DARK_CANVAS: tauri::window::Color = tauri::window::Color(16, 16, 16, 255);
 
@@ -276,6 +275,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_get_cloudflare_usage_report,
             commands::cmd_export_ndjson,
             commands::cmd_get_app_icons,
+            commands::cmd_get_app_icon_status,
+            commands::cmd_get_last_pull_at,
             commands::cmd_refresh_app_icon,
             commands::cmd_set_window_theme,
             commands::cmd_parse_pairing_uri,

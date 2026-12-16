@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::icon_extractor::IconCache;
 use crate::ui_process::ResidentClient;
 
 use chrono::NaiveDate;
@@ -26,6 +25,7 @@ use pastracker_win_collector::credentials::{
     CRED_APP_SYNC_TOKEN_KEY, CRED_CF_ANALYTICS_TOKEN_KEY, CRED_E2EE_MASTER_KEY,
     CRED_INGEST_TOKEN_KEY, delete_secret, load_or_init_e2ee_keyring, load_secret, save_secret,
 };
+use pastracker_win_collector::icon_extractor::IconCache;
 use pastracker_win_collector::native_messaging::{
     get_native_messaging_status, register_native_messaging_host, unregister_native_messaging_host,
     NativeMessagingStatus,
@@ -731,7 +731,10 @@ pub fn cmd_unregister_native_messaging(
 }
 
 #[tauri::command]
-pub async fn cmd_trigger_sync_now(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn cmd_trigger_sync_now(
+    state: State<'_, AppState>,
+    replay_icons: Option<bool>,
+) -> Result<String, String> {
     let endpoint = {
         let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
         store
@@ -746,6 +749,14 @@ pub async fn cmd_trigger_sync_now(state: State<'_, AppState>) -> Result<String, 
     tauri::async_runtime::spawn_blocking(move || {
         let ingest_token = load_secret(CRED_INGEST_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
         let app_token = load_secret(CRED_APP_SYNC_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
+        if replay_icons == Some(true) {
+            if app_token.is_none() {
+                return Err("画像の受信にはアプリ同期トークンが必要です".into());
+            }
+            LocalStore::open(&cloud.db_path)
+                .and_then(|store| store.set_kv("replay_icon_meta", "1"))
+                .map_err(|e| e.to_string())?;
+        }
         if ingest_token.is_none() && app_token.is_none() {
             return Err(
                 "トークン（pst_ing_* または pst_app_*）が資格情報マネージャーに保存されていません。"
@@ -889,6 +900,18 @@ pub async fn cmd_export_ndjson(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn cmd_get_app_icon_status(state: State<'_, AppState>, app_key: String) -> Result<String, String> {
+    state.store.lock().map_err(|_| "store lock poisoned".to_string())?
+        .app_icon_status(&app_key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cmd_get_last_pull_at(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state.store.lock().map_err(|_| "store lock poisoned".to_string())?
+        .get_kv("last_pull_at").map_err(|e| e.to_string())
 }
 
 #[tauri::command]

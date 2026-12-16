@@ -158,10 +158,57 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRemem
     };
     let mut map = std::collections::HashMap::with_capacity(1);
     map.insert(key, bytes);
-    match store.remember_android_icons(&map, now_ms) {
+    match store.remember_app_icons("android", &map, now_ms) {
         Ok(n) if n > 0 => 1,
         _ => 0,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeCanExtractMissingIcon(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    app_key: JString,
+    now_ms: jlong,
+) -> jboolean {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &app_key);
+    LocalStore::open(path)
+        .and_then(|store| store.can_extract_missing_icon("android", &key, now_ms))
+        .unwrap_or(false) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeRecordIconFailure(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    app_key: JString,
+    reason: JString,
+    now_ms: jlong,
+) {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &app_key);
+    let reason = read_jstr(&mut env, &reason);
+    if let Ok(store) = LocalStore::open(path) {
+        let _ = store.record_icon_failure("android", &key, &reason, now_ms);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeAppIconStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    app_key: JString,
+) -> jstring {
+    let path = read_jstr(&mut env, &db_path);
+    let key = read_jstr(&mut env, &app_key);
+    let status = LocalStore::open(path)
+        .and_then(|store| store.app_icon_status(&key))
+        .unwrap_or_else(|_| "画像の保存状態を確認できませんでした".into());
+    to_jstring(&mut env, &status)
 }
 
 #[unsafe(no_mangle)]
@@ -1242,6 +1289,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     db_path: JString,
     base_url: JString,
     exclude_source_id: JString,
+    replay_icons: jboolean,
 ) -> jstring {
     let path = read_jstr(&mut env, &db_path);
     let base = read_jstr(&mut env, &base_url);
@@ -1249,6 +1297,9 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     let Ok(store) = LocalStore::open(&path) else {
         return to_jstring(&mut env, "");
     };
+    if replay_icons != 0 && store.set_kv("replay_icon_meta", "1").is_err() {
+        return to_jstring(&mut env, "");
+    }
     let now_ms = Utc::now().timestamp_millis();
     let out = SansIoSync::build_pull_url_with_opts(&store, &base, excl.as_deref(), now_ms, true)
         .unwrap_or_default();

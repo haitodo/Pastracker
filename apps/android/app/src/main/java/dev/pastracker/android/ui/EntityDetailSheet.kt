@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +49,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
+import dev.pastracker.android.collector.AppIconUpdates
+import dev.pastracker.android.collector.CloudSyncWorker
+import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
@@ -73,6 +77,59 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
+
+@Composable
+private fun AppIconControls(appKey: String, dbPath: String) {
+    val local = appKey.startsWith("android:")
+    if (!local && !appKey.startsWith("windows:")) return
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    val colors = LocalPastrackerColors.current
+    val revision by AppIconUpdates.revision.collectAsState()
+    var status by remember(appKey) { mutableStateOf("") }
+    var busy by remember(appKey) { mutableStateOf(false) }
+    var notice by remember(appKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(appKey, revision) {
+        status = withContext(Dispatchers.IO) { NativeBridge.nativeAppIconStatus(dbPath, appKey) }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CompactAction(
+                label = if (busy) "更新中…" else if (local) "アイコンを再取得" else "アイコンを再同期",
+                icon = AppIcon.Refresh,
+                outlined = true,
+                compactTouch = true,
+                enabled = !busy,
+            ) {
+                busy = true
+                notice = null
+                scope.launch {
+                    try {
+                        notice = withContext(Dispatchers.IO) {
+                            if (local) {
+                                val png = UsageCollectWorker.captureAppIcon(context.packageManager, dbPath, appKey)
+                                AppIconUpdates.invalidate()
+                                if (png != null) "再取得しました" else "再取得できませんでした"
+                            } else {
+                                val result = CloudSyncWorker.syncNowDetailed(context, replayIcons = true)
+                                when {
+                                    !result.ok -> result.message
+                                    NativeBridge.nativeGetAppIconPng(dbPath, appKey) == null ->
+                                        "Windows 側でアイコンを再取得して同期してください"
+                                    else -> "同期画像を読み込みました"
+                                }
+                            }
+                        }
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+            Text(status, fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary, modifier = Modifier.weight(1f))
+        }
+        notice?.let { Text(it, fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary) }
+    }
+}
 
 internal data class EntityDetailRequest(
     val key: String,
@@ -307,6 +364,7 @@ internal fun EntityDetailSheet(
                         color = colors.textSecondary,
                     )
                 }
+                item(key = "archived-icon") { AppIconControls(request.key, dbPath) }
             } else {
                 val key = d.optString("key", request.key)
                 val displayName = d.optString("display_name", key)
@@ -357,6 +415,9 @@ internal fun EntityDetailSheet(
                             }
                         }
 
+                        if (entityType == "app" && editingName == null) {
+                            AppIconControls(key, dbPath)
+                        }
                         if (entityType == "app" && editingName != null) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 CompactField(

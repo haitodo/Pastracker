@@ -68,7 +68,6 @@ import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.OutlineIcon
 import dev.pastracker.android.ui.components.PanelShape
 import dev.pastracker.android.ui.components.PillShape
-import dev.pastracker.android.ui.components.refreshCachedAppIcons
 import dev.pastracker.android.ui.theme.DarkPastrackerColors
 import dev.pastracker.android.ui.theme.LightPastrackerColors
 import dev.pastracker.android.ui.components.SheetShape
@@ -180,7 +179,6 @@ private fun PastrackerAndroidApp() {
                 UsageCollectWorker.harvestNow(context)
                 CloudSyncWorker.syncNowDetailed(context)
             }
-            refreshCachedAppIcons()
             quickSyncing = false
             syncNotice = res.message to (!res.ok && !res.skipped)
             reloadTick++
@@ -477,7 +475,6 @@ private fun PastrackerAndroidApp() {
                                 },
                                 onOpenCategoryManager = { showCategorySheet = true },
                                 onSynced = {
-                                    refreshCachedAppIcons()
                                     reloadTick++
                                 },
                             )

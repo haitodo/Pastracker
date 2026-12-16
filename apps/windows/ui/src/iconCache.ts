@@ -11,6 +11,8 @@ interface IconEntry {
 
 const icons = new Map<string, IconEntry>();
 const queued = new Set<string>();
+const syncListeners = new Set<() => void>();
+let syncRevision = 0;
 let flushTimer: number | null = null;
 
 /** Local Windows apps support on-demand Shell icon refresh from the inspector. */
@@ -60,10 +62,10 @@ async function flush() {
   const results = await loading;
   for (const key of batch) {
     const entry = icons.get(key);
-    if (!entry) continue;
+    if (!entry || entry.loading !== loading) continue;
     entry.loading = undefined;
     const next = pngUrl(results[key]);
-    publish(entry, next);
+    if (next) publish(entry, next);
     schedule(key, entry, !!next);
   }
 }
@@ -81,23 +83,40 @@ async function refresh(key: string, entry: IconEntry) {
 }
 
 export function refreshNativeAppIcon(key: string): Promise<boolean> {
-  const entry = icons.get(key);
-  if (!entry || !supportsNativeAppIcon(key)) return Promise.resolve(false);
+  if (!supportsNativeAppIcon(key)) return Promise.resolve(false);
+  let entry = icons.get(key);
+  if (!entry) {
+    entry = { url: null, listeners: new Set() };
+    icons.set(key, entry);
+  }
   return entry.refreshing ??= refresh(key, entry);
 }
 
-/** Re-read synced Android app icons immediately after cloud sync completes. */
+/** Re-read both backfilled Windows icons and remote icons after sync. */
 export function refreshSyncedAppIcons(): void {
   if (!isTauriRuntime()) return;
+  syncRevision++;
+  for (const notify of syncListeners) notify();
   for (const [key, entry] of icons.entries()) {
-    if (!key.startsWith("android:")) continue;
+    if (entry.refreshing) continue;
     window.clearTimeout(entry.timer);
+    entry.loading = undefined;
     if (entry.listeners.size > 0) {
       enqueue(key);
     } else {
+      queued.delete(key);
       icons.delete(key);
     }
   }
+}
+
+function subscribeToSync(notify: () => void) {
+  syncListeners.add(notify);
+  return () => { syncListeners.delete(notify); };
+}
+
+export function useIconSyncRevision() {
+  return useSyncExternalStore(subscribeToSync, () => syncRevision, () => syncRevision);
 }
 
 export function subscribeNativeAppIcon(key: string | null | undefined, notify: () => void) {

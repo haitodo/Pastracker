@@ -8,6 +8,10 @@ license.workspace = true
 pastracker-core = { path = "../pastracker-core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+png = "0.18"
+base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

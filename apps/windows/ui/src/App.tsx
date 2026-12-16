@@ -10,6 +10,7 @@ import {
 } from "react";
 import {
   getAppsSitesView,
+  getLastPullAt,
   getSystemStatus,
   getTimelineDayView,
   listCategories,
@@ -421,6 +422,17 @@ export function App() {
     if (tab !== "apps") return;
     return refreshWhileVisible(refreshAfterChange);
   }, [tab, refreshAfterChange]);
+
+  // Automatic sync runs in a separate process. Check its committed cursor
+  // while visible so even an open history row picks up a replacement image.
+  useEffect(() => {
+    let lastPull: string | null | undefined;
+    return refreshWhileVisible(async () => {
+      const next = await getLastPullAt();
+      if (lastPull !== undefined && next && next !== lastPull) refreshSyncedAppIcons();
+      lastPull = next;
+    }, true);
+  }, []);
 
   const changeTab = useCallback(
     (next: NavTab) => {

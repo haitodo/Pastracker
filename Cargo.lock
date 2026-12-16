@@ -2550,9 +2550,13 @@ dependencies = [
 name = "pastracker-win-collector"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "hex",
  "pastracker-core",
+ "png",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "windows",
  "windows-sys 0.59.0",
 ]
@@ -2561,15 +2565,11 @@ dependencies = [
 name = "pastracker-windows-tauri"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "chrono",
- "hex",
  "pastracker-core",
  "pastracker-win-collector",
- "png",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "windows-sys 0.59.0",

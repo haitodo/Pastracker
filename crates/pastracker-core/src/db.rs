@@ -29,7 +29,7 @@ use crate::presets::{
 use crate::privacy::PrivacyEngine;
 use crate::sync::{DecryptedPullDelta, PendingMetaMutationRow};
 
-const LOCAL_DB_SCHEMA_VERSION: i32 = 11;
+const LOCAL_DB_SCHEMA_VERSION: i32 = 12;
 pub const LOCAL_CACHE_RETENTION_MS: i64 = 30 * 86_400_000;
 pub const LIVE_WEB_SESSION_STALE_MS: i64 = 390_000; // 6.5m cap (5m MV3 checkpoint + 90s grace)
 pub const MAX_CACHED_PSTA_BYTES: i64 = 32 * 1024 * 1024; // 32 MB local LRU cache for cold PSTA v1 blobs
@@ -228,6 +228,15 @@ impl LocalStore {
                     synced_hash TEXT NULL
                 ) WITHOUT ROWID;
 
+                -- Extraction attempts are local. Never advance the synced image version
+                -- just because we checked the same image or could not read the app.
+                CREATE TABLE IF NOT EXISTS app_icon_checks (
+                    app_key     TEXT PRIMARY KEY,
+                    checked_at  INTEGER NOT NULL,
+                    local_hash  TEXT NULL,
+                    failure     TEXT NULL
+                ) WITHOUT ROWID;
+
                 CREATE TABLE IF NOT EXISTS domains_meta (
                     domain            TEXT PRIMARY KEY,
                     display_name      TEXT NULL,
@@ -316,6 +325,10 @@ impl LocalStore {
                 CREATE INDEX IF NOT EXISTS idx_cached_psta_lru ON cached_psta_blobs(last_accessed_at ASC);
                 ",
             )?;
+        // Older clients may have progressed past an icon delta without storing it.
+        if ver >= 9 {
+            tx.execute("INSERT OR REPLACE INTO sync_state VALUES ('replay_icon_meta', '1')", [])?;
+        }
         Ok(())
     }
 
@@ -630,6 +643,14 @@ impl LocalStore {
             params![trimmed],
         )?;
         if needs_reset {
+            // Acknowledgements belong to the previous cloud. Only requeue icons
+            // we actually captured here, never another device's downloaded apps.
+            tx.execute(
+                "UPDATE app_icons SET synced_hash = NULL WHERE EXISTS
+                 (SELECT 1 FROM app_icon_checks c WHERE c.app_key = app_icons.app_key
+                  AND c.local_hash = app_icons.icon_hash)",
+                [],
+            )?;
             for (k, v) in [("last_pull_batch_seq", "0"), ("last_pull_meta_seq", "0")] {
                 tx.execute(
                     "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
@@ -2146,6 +2167,7 @@ impl LocalStore {
         }
 
         // Persist monotonic pull cursors & health alerts snapshot
+        tx.execute("DELETE FROM sync_state WHERE key = 'replay_icon_meta'", [])?;
         for (k, v) in [
             ("last_pull_batch_seq", delta.latest_batch_seq.to_string()),
             ("last_pull_meta_seq", delta.latest_meta_seq.to_string()),
@@ -2947,6 +2969,26 @@ impl LocalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v11_icon_upgrade_preserves_history_and_requests_metadata_only() -> rusqlite::Result<()> {
+        let store = LocalStore::open_in_memory()?;
+        store.set_kv("last_pull_batch_seq", "123")?;
+        store.set_kv("last_pull_meta_seq", "17")?;
+        store.conn.execute_batch(
+            "DROP TABLE app_icon_checks;
+             INSERT INTO cached_app_sessions(source_id, start_at, record_id, end_at, os, app_key)
+             VALUES ('pc', 100, 'old', 200, 'windows', 'windows:exe:old.exe');
+             PRAGMA user_version = 11;",
+        )?;
+        let upgraded = LocalStore::init(store.conn)?;
+        assert_eq!(upgraded.query_app_sessions(0, 300)?.len(), 1);
+        assert_eq!(upgraded.app_icons_due("pc", "windows", 300)?, ["windows:exe:old.exe"]);
+        assert_eq!(upgraded.get_kv("last_pull_batch_seq")?.as_deref(), Some("123"));
+        assert_eq!(upgraded.get_kv("last_pull_meta_seq")?.as_deref(), Some("17"));
+        assert_eq!(upgraded.get_kv("replay_icon_meta")?.as_deref(), Some("1"));
+        Ok(())
+    }
 
     #[test]
     fn outdated_prerelease_schema_resets_cleanly_to_current_version() -> rusqlite::Result<()> {

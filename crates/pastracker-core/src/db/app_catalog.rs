@@ -7,6 +7,8 @@ use crate::app_names::{AppNameResolver, matches_app_query, observed_name, valid_
 use crate::crypto::is_valid_png_bytes;
 use crate::id::sha256_hex;
 
+const ICON_RETRY_MS: i64 = 3_600_000;
+
 #[derive(Debug, Clone)]
 pub struct LocalAppIconRow {
     pub app_key: String,
@@ -14,6 +16,18 @@ pub struct LocalAppIconRow {
     pub png_bytes: Vec<u8>,
     pub icon_hash: String,
     pub updated_at: i64,
+}
+
+fn valid_icon_key(os: &str, key: &str) -> bool {
+    let prefixes: &[&str] = match os {
+        "android" => &["android:"],
+        "windows" => &["windows:exe:", "windows:aumid:"],
+        _ => return false,
+    };
+    key.len() <= 512
+        && prefixes
+            .iter()
+            .any(|p| key.starts_with(p) && key.len() > p.len())
 }
 
 #[derive(Clone, Copy)]
@@ -272,8 +286,8 @@ impl LocalStore {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Return recorded apps on this device whose icon has never been captured
-    /// or has not been refreshed within 7 days.
+    /// Retained local labels and prior checks outlive the 30-day session cache.
+    /// Never probe arbitrary paths from another device's synced metadata.
     pub fn app_icons_due(
         &self,
         source_id: &str,
@@ -281,69 +295,157 @@ impl LocalStore {
         now: i64,
     ) -> rusqlite::Result<Vec<String>> {
         let privacy = self.load_privacy_engine();
-        let prefix = if os == "android" {
-            "android:"
-        } else {
-            "windows:"
-        };
         let mut keys: Vec<String> = self
             .conn
             .prepare(
                 "SELECT k.app_key FROM (
-                    SELECT DISTINCT app_key FROM cached_app_sessions
+                    SELECT app_key FROM cached_app_sessions
                     WHERE source_id = ?1 AND os = ?2
                     UNION
-                    SELECT DISTINCT json_extract(payload_json, '$.key') FROM active_states
+                    SELECT app_key FROM app_metadata_cache WHERE os = ?2 AND name_source >= 2
+                    UNION
+                    SELECT app_key FROM app_icon_checks
+                    UNION
+                    SELECT json_extract(payload_json, '$.key') FROM active_states
                     WHERE source_id = ?1 AND json_valid(payload_json)
                       AND json_extract(payload_json, '$.kind') = 'app_session'
                       AND json_type(payload_json, '$.key') = 'text'
                  ) k
                  LEFT JOIN app_icons i ON k.app_key = i.app_key
-                 WHERE i.updated_at IS NULL OR i.updated_at < ?3
-                 ORDER BY CASE WHEN i.updated_at IS NULL THEN 0 ELSE 1 END ASC, k.app_key ASC",
+                 LEFT JOIN app_icon_checks c ON k.app_key = c.app_key
+                 WHERE (c.failure IS NULL AND (i.app_key IS NULL OR COALESCE(c.checked_at, i.updated_at) <= ?3))
+                    OR (c.failure IS NOT NULL AND c.checked_at <= ?4)
+                 ORDER BY c.checked_at IS NOT NULL, c.checked_at, i.app_key IS NOT NULL, k.app_key",
             )?
-            .query_map(params![source_id, os, now - 7 * 86_400_000], |r| r.get(0))?
+            .query_map(params![source_id, os, now - 7 * 86_400_000, now - ICON_RETRY_MS], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        keys.retain(|key| key.starts_with(prefix) && !privacy.is_app_excluded(os, key));
+        keys.retain(|key| valid_icon_key(os, key) && !privacy.is_app_excluded(os, key));
         Ok(keys)
     }
 
-    /// Store locally extracted Android app icons. Unchanged PNG hashes only touch
-    /// `updated_at` so already-synced icons are never re-uploaded.
-    pub fn remember_android_icons(
+    /// UI cache misses use the worker's retry window, even after a sync or restart.
+    pub fn can_extract_missing_icon(
         &self,
+        os: &str,
+        key: &str,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        if !valid_icon_key(os, key) || self.load_privacy_engine().is_app_excluded(os, key) {
+            return Ok(false);
+        }
+        self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM app_icon_checks
+             WHERE app_key = ?1 AND failure IS NOT NULL AND checked_at > ?2)",
+            params![key, now - ICON_RETRY_MS],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn record_icon_failure(
+        &self,
+        os: &str,
+        key: &str,
+        reason: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        if !valid_icon_key(os, key) || self.load_privacy_engine().is_app_excluded(os, key) {
+            return Ok(());
+        }
+        // Only persist known codes. Exception messages can contain paths or package data.
+        let code = match reason {
+            "package" | "permission" | "missing" | "render" | "storage" => reason,
+            _ => "extract",
+        };
+        self.conn.execute(
+            "INSERT INTO app_icon_checks(app_key, checked_at, failure) VALUES (?1, ?2, ?3)
+             ON CONFLICT(app_key) DO UPDATE SET checked_at = excluded.checked_at, failure = excluded.failure
+             WHERE excluded.checked_at >= app_icon_checks.checked_at",
+            params![key, now, code],
+        )?;
+        Ok(())
+    }
+
+    /// Same diagnostic text for both frontends. No device-local errors are synced.
+    pub fn app_icon_status(&self, key: &str) -> rusqlite::Result<String> {
+        let os = if key.starts_with("android:") {
+            "android"
+        } else {
+            "windows"
+        };
+        if !valid_icon_key(os, key) {
+            return Ok("この識別子はアイコン同期の対象外です".into());
+        }
+        if self.load_privacy_engine().is_app_excluded(os, key) {
+            return Ok("除外設定によりアイコンを同期しません".into());
+        }
+        let (failure, present, synced): (Option<String>, bool, bool) = self.conn.query_row(
+            "SELECT (SELECT failure FROM app_icon_checks WHERE app_key = ?1),
+                    EXISTS(SELECT 1 FROM app_icons WHERE app_key = ?1),
+                    EXISTS(SELECT 1 FROM app_icons WHERE app_key = ?1 AND synced_hash = icon_hash)",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let state = if synced {
+            "同期済み"
+        } else if present {
+            "次回の同期で送信"
+        } else {
+            "画像未取得"
+        };
+        let Some(code) = failure else {
+            return Ok(state.into());
+        };
+        let reason = match code.as_str() {
+            "package" => "未インストール、または Android からアプリを参照できません",
+            "permission" => "Android がアクセスを許可していません",
+            "missing" => "アプリの登録情報や実行ファイルが見つかりません",
+            "render" => "アイコンを画像に変換できませんでした",
+            "storage" => "画像を保存できませんでした",
+            _ => "アプリからアイコンを取得できませんでした",
+        };
+        Ok(format!("{state} · {reason}"))
+    }
+
+    /// Only changed pixels (PNG hashes) queue a new encrypted version.
+    pub fn remember_app_icons(
+        &self,
+        os: &str,
         icons: &HashMap<String, Vec<u8>>,
         now: i64,
     ) -> rusqlite::Result<usize> {
+        let privacy = self.load_privacy_engine();
         let hlc_ts = self.next_hlc_timestamp(now)?;
         let tx = self.conn.unchecked_transaction()?;
         let mut stored = 0usize;
         for (key, png_bytes) in icons {
-            if !key.starts_with("android:") || !is_valid_png_bytes(png_bytes) {
+            if !valid_icon_key(os, key)
+                || !is_valid_png_bytes(png_bytes)
+                || privacy.is_app_excluded(os, key)
+            {
                 continue;
             }
             let hash = sha256_hex(png_bytes);
+            tx.prepare_cached(
+                "INSERT INTO app_icon_checks(app_key, checked_at, local_hash, failure) VALUES (?1, ?2, ?3, NULL)
+                 ON CONFLICT(app_key) DO UPDATE SET checked_at = excluded.checked_at,
+                   local_hash = excluded.local_hash, failure = NULL",
+            )?.execute(params![key, now, hash])?;
             let existing_hash: Option<String> = tx
                 .prepare_cached("SELECT icon_hash FROM app_icons WHERE app_key = ?1")?
                 .query_row([key], |r| r.get(0))
                 .optional()?;
-            if existing_hash.as_deref() == Some(hash.as_str()) {
-                tx.prepare_cached(
-                    "UPDATE app_icons SET updated_at = MAX(updated_at, ?2) WHERE app_key = ?1",
-                )?
-                .execute(params![key, now])?;
-            } else {
+            if existing_hash.as_deref() != Some(hash.as_str()) {
                 tx.prepare_cached(
                     "INSERT INTO app_icons (app_key, os, png_bytes, icon_hash, updated_at, synced_hash)
-                     VALUES (?1, 'android', ?2, ?3, ?4, NULL)
+                     VALUES (?1, ?5, ?2, ?3, ?4, NULL)
                      ON CONFLICT(app_key) DO UPDATE SET
-                       os = 'android',
+                       os = excluded.os,
                        png_bytes = excluded.png_bytes,
                        icon_hash = excluded.icon_hash,
                        updated_at = MAX(app_icons.updated_at + 1, excluded.updated_at),
                        synced_hash = NULL",
                 )?
-                .execute(params![key, png_bytes, hash, hlc_ts])?;
+                .execute(params![key, png_bytes, hash, hlc_ts, os])?;
             }
             stored += 1;
         }
@@ -358,7 +460,7 @@ impl LocalStore {
         png_bytes: &[u8],
         updated_at: i64,
     ) -> rusqlite::Result<()> {
-        if key.trim().is_empty() || !is_valid_png_bytes(png_bytes) {
+        if !valid_icon_key(os, key) || !is_valid_png_bytes(png_bytes) {
             return Ok(());
         }
         let hash = sha256_hex(png_bytes);
@@ -384,33 +486,38 @@ impl LocalStore {
         limit: usize,
     ) -> rusqlite::Result<Vec<LocalAppIconRow>> {
         let privacy = self.load_privacy_engine();
-        let cap = limit.clamp(1, 64) as i64;
+        let cap = limit.clamp(1, 64);
         let mut stmt = self.conn.prepare_cached(
             "SELECT app_key, os, png_bytes, icon_hash, updated_at
              FROM app_icons
              WHERE (?1 IS NULL OR os = ?1)
                AND (synced_hash IS NULL OR synced_hash <> icon_hash)
-             ORDER BY updated_at ASC, app_key ASC
-             LIMIT ?2",
+             ORDER BY updated_at ASC, app_key ASC",
         )?;
-        let rows = stmt
-            .query_map(params![os_filter, cap], |r| {
-                Ok(LocalAppIconRow {
-                    app_key: r.get(0)?,
-                    os: r.get(1)?,
-                    png_bytes: r.get(2)?,
-                    icon_hash: r.get(3)?,
-                    updated_at: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| {
-                !privacy.is_app_excluded(&row.os, &row.app_key)
-                    && is_valid_png_bytes(&row.png_bytes)
+        let rows = stmt.query_map([os_filter], |r| {
+            Ok(LocalAppIconRow {
+                app_key: r.get(0)?,
+                os: r.get(1)?,
+                png_bytes: r.get(2)?,
+                icon_hash: r.get(3)?,
+                updated_at: r.get(4)?,
             })
-            .collect())
+        })?;
+        // Apply the limit after exclusions so blocked entries cannot starve the queue.
+        let mut valid = Vec::new();
+        for row in rows {
+            let row = row?;
+            if valid_icon_key(&row.os, &row.app_key)
+                && !privacy.is_app_excluded(&row.os, &row.app_key)
+                && is_valid_png_bytes(&row.png_bytes)
+            {
+                valid.push(row);
+                if valid.len() == cap {
+                    break;
+                }
+            }
+        }
+        Ok(valid)
     }
 
     pub fn mark_app_icons_synced(&self, items: &[(String, String)]) -> rusqlite::Result<usize> {
@@ -457,7 +564,9 @@ impl LocalStore {
                 continue;
             }
             if let Some((hash, png)) = stmt
-                .query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .query_row([key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
                 .optional()?
                 && is_valid_png_bytes(&png)
             {

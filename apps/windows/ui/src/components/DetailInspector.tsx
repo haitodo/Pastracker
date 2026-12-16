@@ -1,6 +1,9 @@
 import { categoryAccent } from "../categoryAccent";
-import { useState, type ReactNode } from "react";
-import { refreshNativeAppIcon, supportsNativeAppIcon } from "../iconCache";
+import { useEffect, useState, type ReactNode } from "react";
+import { getAppIcons, getAppIconStatus, triggerSyncNow } from "../api";
+import {
+  refreshNativeAppIcon, refreshSyncedAppIcons, supportsAppIconLookup, supportsNativeAppIcon, useIconSyncRevision,
+} from "../iconCache";
 import { EntityIcon } from "./EntityIcon";
 import { CheckIcon } from "./NavIcons";
 import {
@@ -131,24 +134,56 @@ function AppNameEditor({ detail, onRename }: Pick<Props, "detail" | "onRename">)
 }
 
 function AppIconRefresh({ appKey }: { appKey: string }) {
-  const [status, setStatus] = useState<"idle" | "busy" | "done" | "failed">("idle");
+  const local = supportsNativeAppIcon(appKey);
+  const revision = useIconSyncRevision();
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [status, setStatus] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    if (!busy) void getAppIconStatus(appKey).then((text) => { if (active) setStatus(text); });
+    return () => { active = false; };
+  }, [appKey, revision, busy]);
 
   async function refresh() {
-    setStatus("busy");
-    setStatus(await refreshNativeAppIcon(appKey) ? "done" : "failed");
+    setBusy(true);
+    setNotice("");
+    try {
+      if (local) {
+        setNotice(await refreshNativeAppIcon(appKey) ? "再取得しました" : "再取得できませんでした");
+      } else {
+        await triggerSyncNow(true);
+        const images = await getAppIcons([appKey]);
+        setNotice(images[appKey] ? "同期画像を読み込みました" : "Android 側でアイコンを再取得して同期してください");
+      }
+    } catch (error) {
+      setNotice(`同期未完了　${String(error)}`);
+    } finally {
+      if (!local) refreshSyncedAppIcons();
+      setBusy(false);
+    }
   }
 
   return (
     <div className="app-icon-refresh">
-      <button type="button" className="inspector-back-btn" disabled={status === "busy"}
+      <button type="button" className="inspector-back-btn" disabled={busy}
         onClick={() => void refresh()}>
-        {status === "busy" ? "再取得中…" : "アイコンを再取得"}
+        {busy ? "更新中…" : local ? "アイコンを再取得" : "アイコンを再同期"}
       </button>
-      <span role="status">
-        {status === "done" && "再取得しました"}
-        {status === "failed" && "再取得できませんでした"}
-      </span>
+      <span role="status">{[notice, status].filter(Boolean).join(" · ")}</span>
     </div>
+  );
+}
+
+export function AppTechnicalDetails({ appKey, showKey = true }: { appKey: string; showKey?: boolean }) {
+  if (!showKey && !supportsAppIconLookup(appKey)) return null;
+  return (
+    <details key={appKey} className="inspector-technical">
+      <summary>技術情報</summary>
+      {showKey && <div className="mono inspector-key">{appKey}</div>}
+      {supportsAppIconLookup(appKey) && <AppIconRefresh appKey={appKey} />}
+    </details>
   );
 }
 
@@ -301,13 +336,7 @@ export function DetailInspector({
           </div>
         </section>
 
-        {detail.entity_type === "app" && (
-          <details key={detail.key} className="inspector-technical">
-            <summary>技術情報</summary>
-            <div className="mono inspector-key">{detail.key}</div>
-            {supportsNativeAppIcon(detail.key) && <AppIconRefresh appKey={detail.key} />}
-          </details>
-        )}
+        {detail.entity_type === "app" && <AppTechnicalDetails appKey={detail.key} />}
 
         {/* このドメインの最近訪問したページ */}
         {detail.recent_pages.length > 0 && (

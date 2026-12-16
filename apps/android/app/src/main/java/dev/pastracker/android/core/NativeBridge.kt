@@ -14,6 +14,9 @@ object NativeBridge {
     external fun nativeAppIconsDue(dbPath: String, sourceId: String, nowMs: Long): String
     external fun nativeRememberAppIcon(dbPath: String, appKey: String, pngBytes: ByteArray, nowMs: Long): Boolean
     external fun nativeGetAppIconPng(dbPath: String, appKey: String): ByteArray?
+    external fun nativeCanExtractMissingIcon(dbPath: String, appKey: String, nowMs: Long): Boolean
+    external fun nativeRecordIconFailure(dbPath: String, appKey: String, reason: String, nowMs: Long)
+    external fun nativeAppIconStatus(dbPath: String, appKey: String): String
 
     external fun nativeIngestUsageChunk(
         dbPath: String,
@@ -241,6 +244,7 @@ object NativeBridge {
         dbPath: String,
         baseUrl: String,
         excludeSourceId: String?,
+        replayIcons: Boolean,
     ): String
 
     external fun nativeApplyPullDelta(

@@ -4,13 +4,95 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::installed_apps::{self, InstalledApps, RegisteredApp};
+use crate::win_events::now_utc_ms;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pastracker_core::LocalStore;
-use pastracker_win_collector::installed_apps::{self, InstalledApps, RegisteredApp};
+use pastracker_core::crypto::MAX_APP_ICON_PNG_BYTES;
 use sha2::{Digest, Sha256};
 
 const ICON_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_HARVEST: usize = 120;
+
+/// Run in the sync worker, including the headless automatic sync process.
+/// Shell calls happen outside of the SQLite write transaction.
+pub(crate) fn harvest_windows_icons(
+    store: &LocalStore,
+    source_id: &str,
+    data_dir: &Path,
+    now: i64,
+) -> Result<usize, String> {
+    let mut keys = store
+        .app_icons_due(source_id, "windows", now)
+        .map_err(|e| e.to_string())?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    keys.truncate(MAX_HARVEST);
+    let apps = installed_apps::load();
+    let mut images = HashMap::new();
+    for key in keys {
+        let registration = apps.lookup(&key);
+        match extract_windows_png(&key, registration.as_ref()) {
+            Ok(bytes) => {
+                images.insert(key, bytes);
+            }
+            Err(reason) => {
+                // Before icon sync, the UI kept only a disk cache. Salvage a known
+                // app's old image if it has since been uninstalled. Never replace a
+                // newer database image with a stale cache file.
+                if store
+                    .load_app_icon(&key)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                    && let Some(hash) = cache_hash(&key, registration.as_ref())
+                    && let Some(png) =
+                        recover_cached_png(&data_dir.join("icon-cache").join(format!("{hash}.png")))
+                {
+                    images.insert(key, png);
+                } else {
+                    store
+                        .record_icon_failure("windows", &key, reason, now)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    if images.is_empty() {
+        return Ok(0);
+    }
+    store
+        .remember_app_icons("windows", &images, now)
+        .map_err(|e| e.to_string())
+}
+
+fn cache_hash(key: &str, registration: Option<&RegisteredApp>) -> Option<String> {
+    let source = match registration {
+        Some(app) => format!("shell:v4:{}:{:?}", app.shell_id(), app.target_key),
+        None if key.starts_with("windows:exe:") => format!("exe:v3:{key}"),
+        None => return None,
+    };
+    Some(short_key_hash(&source))
+}
+
+fn extract_windows_png(
+    key: &str,
+    registration: Option<&RegisteredApp>,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(png) = registration.and_then(extract_registered_icon) {
+        return Ok(png);
+    }
+    let target = registration
+        .and_then(|app| app.target_key.as_deref())
+        .unwrap_or(key);
+    let path = expand_normalized_exe_path(target).ok_or(if registration.is_some() {
+        "extract"
+    } else {
+        "missing"
+    })?;
+    extract_exe_icon_png(&path).ok_or("extract")
+}
 
 #[derive(PartialEq)]
 enum IconRequest {
@@ -38,29 +120,19 @@ impl IconCache {
     }
 
     pub fn resolve_batch(&self, keys: &[String]) -> HashMap<String, String> {
-        let bounded: Vec<&String> = keys.iter().take(120).collect();
-        let has_windows_keys = bounded.iter().any(|k| k.starts_with("windows:"));
-        let apps = has_windows_keys.then(installed_apps::load);
+        let bounded = &keys[..keys.len().min(120)];
         let mut out = HashMap::new();
-        let mut synced_candidates = Vec::new();
+        self.resolve_synced_batch(bounded, &mut out);
+        let mut apps = None;
 
         for key in bounded {
-            if out.contains_key(key) {
+            if out.contains_key(key) || !key.starts_with("windows:") {
                 continue;
             }
-            if let Some(ref installed) = apps
-                && let Some(url) = self.resolve_one(key, installed, IconRequest::UseCache)
-            {
+            let installed = apps.get_or_insert_with(installed_apps::load);
+            if let Some(url) = self.resolve_one(key, installed, IconRequest::UseCache) {
                 out.insert(key.clone(), url);
-                continue;
             }
-            if key.starts_with("android:") {
-                synced_candidates.push(key.clone());
-            }
-        }
-
-        if !synced_candidates.is_empty() {
-            self.resolve_synced_batch(&synced_candidates, &mut out);
         }
         out
     }
@@ -111,12 +183,23 @@ impl IconCache {
 
     fn resolve_one(&self, key: &str, apps: &InstalledApps, request: IconRequest) -> Option<String> {
         let registration = apps.lookup(key);
-        let source = match &registration {
-            Some(app) => format!("shell:v4:{}:{:?}", app.shell_id(), app.target_key),
-            None if key.starts_with("windows:exe:") => format!("exe:v3:{key}"),
-            None => return None,
+        let manual_store = if request == IconRequest::Refresh {
+            match &self.db_path {
+                Some(path) => Some(LocalStore::open(path).ok()?),
+                None => None,
+            }
+        } else {
+            None
         };
-        let hash = short_key_hash(&source);
+        let fail = |code| {
+            if let Some(store) = &manual_store {
+                let _ = store.record_icon_failure("windows", key, code, now_utc_ms());
+            }
+            None
+        };
+        let Some(hash) = cache_hash(key, registration.as_ref()) else {
+            return fail("missing");
+        };
         if request == IconRequest::UseCache
             && let Ok(guard) = self.mem.lock()
             && let Some((added, url)) = guard.get(&hash)
@@ -130,15 +213,23 @@ impl IconCache {
         {
             png
         } else {
-            let png = match &registration {
-                Some(app) => extract_registered_icon(app).or_else(|| {
-                    let target = expand_normalized_exe_path(app.target_key.as_deref()?)?;
-                    extract_exe_icon_png(&target)
-                }),
-                None => extract_exe_icon_png(&expand_normalized_exe_path(key)?),
-            }?;
+            let png = match extract_windows_png(key, registration.as_ref()) {
+                Ok(png) => png,
+                Err(code) => return fail(code),
+            };
             if request == IconRequest::Refresh {
-                replace_cached_png(&cache_file, &png).ok()?;
+                if replace_cached_png(&cache_file, &png).is_err() {
+                    return fail("storage");
+                }
+                if let Some(store) = &manual_store {
+                    let images = HashMap::from([(key.to_owned(), png.clone())]);
+                    if !matches!(
+                        store.remember_app_icons("windows", &images, now_utc_ms()),
+                        Ok(1)
+                    ) {
+                        return fail("storage");
+                    }
+                }
             } else {
                 let _ = fs::write(&cache_file, &png);
             }
@@ -463,17 +554,79 @@ fn bitmap_to_png(
     }
 
     ensure_icon_contrast(&mut bgra);
-    // Encode PNG in memory
-    let mut png_buf = Vec::with_capacity(2048);
-    {
-        let mut encoder = png::Encoder::new(&mut png_buf, width as u32, height as u32);
+    bounded_png(&bgra, width as usize, height as usize)
+}
+
+fn recover_cached_png(path: &Path) -> Option<Vec<u8>> {
+    if path.metadata().ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let mut reader = png::Decoder::new(std::io::BufReader::new(fs::File::open(path).ok()?))
+        .read_info()
+        .ok()?;
+    let (w, h) = reader.info().size();
+    if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
+        return None;
+    }
+    let mut pixels = vec![0; w as usize * h as usize * 4];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    bounded_png(&pixels, w as usize, h as usize)
+}
+
+// Shell may return a bitmap larger than the requested 64px. Average premultiplied
+// colors so transparent edges stay clean, and retry at 48px for noisy bitmaps.
+fn bounded_png(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    if !rgba.chunks_exact(4).any(|p| p[3] != 0) {
+        return None;
+    }
+    for limit in [64, 48] {
+        let size = width.max(height);
+        let edge = size.min(limit);
+        let w = (width * edge / size).max(1);
+        let h = (height * edge / size).max(1);
+        let mut scaled = Vec::with_capacity(w * h * 4);
+        let data = if size <= limit {
+            rgba
+        } else {
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0;
+                    for sy in y * height / h..(y + 1) * height / h {
+                        for sx in x * width / w..(x + 1) * width / w {
+                            let p = &rgba[(sy * width + sx) * 4..];
+                            let a = u32::from(p[3]);
+                            for c in 0..3 {
+                                sum[c] += u32::from(p[c]) * a;
+                            }
+                            sum[3] += a;
+                            count += 1;
+                        }
+                    }
+                    let alpha = sum[3];
+                    for color in &sum[..3] {
+                        scaled.push(((color + alpha / 2) / alpha.max(1)) as u8);
+                    }
+                    scaled.push(((alpha + count / 2) / count) as u8);
+                }
+            }
+            &scaled
+        };
+        let mut png_buf = Vec::with_capacity(2048);
+        let mut encoder = png::Encoder::new(&mut png_buf, w as u32, h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&bgra).ok()?;
+        writer.write_image_data(data).ok()?;
+        writer.finish().ok()?;
+        if png_buf.len() <= MAX_APP_ICON_PNG_BYTES {
+            return Some(png_buf);
+        }
     }
-
-    Some(png_buf)
+    None
 }
 
 /// Some Shell icons consist entirely of white or black strokes on transparent
@@ -525,6 +678,132 @@ fn extract_exe_icon_png(_path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opt-in local coverage probe using a read-only history database"]
+    fn probe_history_icon_coverage() {
+        let dir = PathBuf::from(std::env::var_os("PASTRACKER_TEST_DATA_DIR").unwrap());
+        let store = LocalStore::open_in_memory().unwrap();
+        let uri = format!(
+            "file:{}/pastracker.db?mode=ro",
+            dir.to_string_lossy().replace('\\', "/")
+        );
+        store
+            .conn()
+            .execute("ATTACH DATABASE ?1 AS history", [uri])
+            .unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO main.app_metadata_cache(app_key, os, app_name, name_source, resolved_at)
+             SELECT DISTINCT app_key, 'windows', 'Local', 2, 0 FROM history.cached_app_sessions
+             WHERE os = 'windows' AND source_id =
+               (SELECT value FROM history.sync_state WHERE key = 'windows_source_id');
+             DETACH DATABASE history;",
+        ).unwrap();
+        let now = now_utc_ms();
+        let total = store.app_icons_due("pc", "windows", now).unwrap().len();
+        let mut captured = 0;
+        for _ in 0..total.div_ceil(MAX_HARVEST) {
+            captured += harvest_windows_icons(&store, "pc", &dir, now).unwrap();
+        }
+        println!("History icons: {captured}/{total}");
+        let mut counts = store.conn().prepare(
+            "SELECT failure, COUNT(*) FROM app_icon_checks WHERE failure IS NOT NULL GROUP BY failure"
+        ).unwrap();
+        let mut rows = counts.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            println!(
+                "{}: {}",
+                row.get::<_, String>(0).unwrap(),
+                row.get::<_, i64>(1).unwrap()
+            );
+        }
+        assert!(
+            store
+                .app_icons_due("pc", "windows", now)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn noisy_and_oversized_shell_images_fit_the_encrypted_png_budget() {
+        let mut state = 13u32;
+        for size in [64, 128, 256] {
+            let pixels = (0..size * size * 4)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect::<Vec<_>>();
+            let bytes = bounded_png(&pixels, size, size).unwrap();
+            assert!(pastracker_core::crypto::is_valid_png_bytes(&bytes));
+            let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let (w, h) = reader.info().size();
+            assert_eq!(w, h);
+            assert!([48, 64].contains(&w));
+            if size == 64 {
+                assert_eq!(w, 48);
+            }
+        }
+        assert!(bounded_png(&[0; 16], 2, 2).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_harvest_captures_explorer_and_recovers_a_removed_apps_cache() {
+        let dir = std::env::temp_dir().join(pastracker_core::id::new_uuid_v4());
+        let db_path = dir.join("test.db");
+        let ui = IconCache::new(&dir, Some(db_path.clone()));
+        let store = LocalStore::open(&db_path).unwrap();
+        let now = now_utc_ms();
+        let explorer = "windows:exe:<windir>/explorer.exe";
+        let gone = "windows:exe:<windir>/pastracker-gone-test.exe";
+        let absent = "windows:exe:<windir>/pastracker-missing-test.exe";
+        for key in [explorer, gone, absent] {
+            store
+                .remember_local_app_name(key, "windows", "History app", now)
+                .unwrap();
+        }
+        let hash = cache_hash(gone, None).unwrap();
+        let old = bounded_png(&[100, 0, 0, 255], 1, 1).unwrap();
+        fs::write(ui.cache_dir.join(format!("{hash}.png")), &old).unwrap();
+        assert_eq!(harvest_windows_icons(&store, "pc", &dir, now).unwrap(), 2);
+        assert_eq!(store.load_app_icon(gone).unwrap().unwrap().1, old);
+        let image = store.load_app_icon(explorer).unwrap().unwrap().1;
+        assert!(pastracker_core::crypto::is_valid_png_bytes(&image));
+        assert_eq!(
+            store
+                .list_unsynced_app_icons(Some("windows"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .app_icon_status(absent)
+                .unwrap()
+                .contains("見つかりません")
+        );
+        assert_eq!(
+            harvest_windows_icons(&store, "pc", &dir, now + 1).unwrap(),
+            0
+        );
+        assert!(ui.refresh(gone).is_none());
+        assert_eq!(
+            ui.resolve_batch(&[gone.into()])[gone],
+            encode_png_data_url(&old)
+        );
+        let fresh = ui.refresh(explorer).unwrap();
+        assert_eq!(
+            fresh,
+            encode_png_data_url(&store.load_app_icon(explorer).unwrap().unwrap().1)
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn transparent_monochrome_icons_stay_visible_and_color_icons_are_preserved() {
         for color in [0, 255] {
@@ -551,8 +830,8 @@ mod tests {
     #[test]
     #[ignore = "requires a local installation and explicit test keys"]
     fn probe_local_registrations() {
+        use crate::app_resolver::query_file_description;
         use pastracker_core::{IngestRecord, LocalStore};
-        use pastracker_win_collector::app_resolver::query_file_description;
         let apps = installed_apps::load();
         let dir = PathBuf::from(std::env::var_os("PASTRACKER_TEST_ICON_DIR").unwrap());
         let cache = IconCache::new(&dir, None);
@@ -621,7 +900,7 @@ mod tests {
         let apps = InstalledApps::default();
         let key = "windows:exe:<windir>/explorer.exe";
         let missing = "windows:exe:<windir>/pastracker-missing-icon-test.exe";
-        let old = include_bytes!("../icons/icon.png");
+        let old: &[u8] = &bounded_png(&[255, 0, 0, 255], 1, 1).unwrap();
         let read = |k: &str| cache.resolve_one(k, &apps, IconRequest::UseCache).unwrap();
         let refresh = |k: &str| cache.resolve_one(k, &apps, IconRequest::Refresh);
         let file = |k: &str| {
@@ -720,7 +999,9 @@ mod tests {
         let png_v2 = make_png(0x99);
         let mut map = HashMap::new();
         map.insert(key.to_string(), png_v1.clone());
-        store.remember_android_icons(&map, 1_765_500_000_000).unwrap();
+        store
+            .remember_app_icons("android", &map, 1_765_500_000_000)
+            .unwrap();
 
         let batch1 = cache.resolve_batch(&[key.to_string()]);
         assert_eq!(
@@ -729,7 +1010,9 @@ mod tests {
         );
 
         map.insert(key.to_string(), png_v2.clone());
-        store.remember_android_icons(&map, 1_765_500_100_000).unwrap();
+        store
+            .remember_app_icons("android", &map, 1_765_500_100_000)
+            .unwrap();
         let batch2 = cache.resolve_batch(&[key.to_string()]);
         assert_eq!(
             batch2.get(key).map(String::as_str),
@@ -743,8 +1026,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_description_repair_uses_local_files_and_keeps_canonical_labels() {
+        use crate::app_resolver::query_file_description;
         use pastracker_core::LocalStore;
-        use pastracker_win_collector::app_resolver::query_file_description;
         let store = LocalStore::open_in_memory().unwrap();
         for (key, expected) in [
             (

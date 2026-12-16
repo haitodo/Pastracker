@@ -277,8 +277,18 @@ export async function unregisterNativeMessaging(): Promise<NativeMessagingStatus
   return invoke<NativeMessagingStatus>("cmd_unregister_native_messaging");
 }
 
-export async function triggerSyncNow(): Promise<string> {
-  return invoke<string>("cmd_trigger_sync_now");
+export async function triggerSyncNow(replayIcons = false): Promise<string> {
+  return invoke<string>("cmd_trigger_sync_now", { replayIcons });
+}
+
+export async function getLastPullAt(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("cmd_get_last_pull_at").catch(() => null);
+}
+
+export async function getAppIconStatus(appKey: string): Promise<string> {
+  return invoke<string>("cmd_get_app_icon_status", { appKey })
+    .catch(() => "画像の保存状態を確認できませんでした");
 }
 
 export async function getCloudArchiveStatus(): Promise<CloudArchiveStatus> {

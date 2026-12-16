@@ -534,7 +534,7 @@ fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
     let mut batch_map = HashMap::new();
     batch_map.insert(app_key.to_string(), png_v1.clone());
     assert_eq!(
-        android_store.remember_android_icons(&batch_map, now_ms).unwrap(),
+        android_store.remember_app_icons("android", &batch_map, now_ms).unwrap(),
         1
     );
     assert!(android_store
@@ -595,7 +595,7 @@ fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
         android_store.app_icons_due(android_sid, "android", after_8d).unwrap(),
         vec![app_key.to_string()]
     );
-    android_store.remember_android_icons(&batch_map, after_8d).unwrap();
+    android_store.remember_app_icons("android", &batch_map, after_8d).unwrap();
     assert!(android_store
         .list_unsynced_app_icons(Some("android"), 10)
         .unwrap()
@@ -643,7 +643,7 @@ fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
     let mut updated_map = HashMap::new();
     updated_map.insert(app_key.to_string(), png_v2.clone());
     android_store
-        .remember_android_icons(&updated_map, after_8d + 10_000)
+        .remember_app_icons("android", &updated_map, after_8d + 10_000)
         .unwrap();
     let meta_push = SansIoSync::prepare_meta_push(&android_store, &ring)
         .unwrap()

@@ -1,6 +1,7 @@
 pub mod app_resolver;
 mod cloud_sync;
 pub mod credentials;
+pub mod icon_extractor;
 pub mod installed_apps;
 pub mod native_messaging;
 pub mod pairing;
@@ -190,10 +191,18 @@ fn execute_cloud_sync(
         return Err("有効なクラウド API URL（https://...）を設定してください。".to_string());
     };
 
+    // Both manual and scheduled sync use this worker. Keep Shell calls off the
+    // event collector and never let an icon storage failure block history sync.
+    let icons = store.conn().path().and_then(|p| Path::new(p).parent()).map(|dir| {
+        icon_extractor::harvest_windows_icons(store, source_id, dir, now_utc_ms())
+    });
     let result = cloud_sync::sync(
         store, source_id, &base_url, ingest_token, app_sync_token, keyring,
         &mut winhttp::send_https_request,
     )?;
+    if let Some(Err(e)) = icons {
+        return Err(format!("履歴は同期しましたが、アイコンを保存できませんでした（{e}）"));
+    }
 
     // Keep diagnostics off the resident worker and outside the sync transaction.
     let now_ms = now_utc_ms();

@@ -67,7 +67,7 @@ class CloudSyncWorker(
         fun syncNow(context: Context): Boolean = syncNowDetailed(context).ok
 
         @Synchronized
-        fun syncNowDetailed(context: Context): SyncSummary {
+        fun syncNowDetailed(context: Context, replayIcons: Boolean = false): SyncSummary {
             val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
             val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
                 ?: return SyncSummary(ok = false, skipped = true, message = "同期先 URL 未設定")
@@ -79,6 +79,9 @@ class CloudSyncWorker(
 
             val ingestToken = KeystoreVault.loadSecret(context, "ingest_token")?.takeIf { it.isNotBlank() }
             val appSyncToken = KeystoreVault.loadSecret(context, "app_sync_token")?.takeIf { it.isNotBlank() }
+            if (replayIcons && appSyncToken == null) {
+                return SyncSummary(ok = false, message = "画像の受信にはアプリ同期トークンが必要です")
+            }
             if (ingestToken == null && appSyncToken == null) {
                 return SyncSummary(ok = false, skipped = true, message = "トークン未設定")
             }
@@ -90,6 +93,7 @@ class CloudSyncWorker(
 
             val dbPath = PastrackerApplication.dbPath(context)
             val sourceId = PastrackerApplication.sourceId(context)
+            UsageCollectWorker.backfillIcons(context, dbPath, sourceId)
             val summary = runSyncPhases(
                 ingestToken, appSyncToken,
                 pushLogs = { token ->
@@ -195,7 +199,7 @@ class CloudSyncWorker(
                 },
                 pull = { token ->
                     for (page in 0 until 10) {
-                        val pullUrl = NativeBridge.nativeBuildPullUrl(dbPath, baseUrl, sourceId)
+                        val pullUrl = NativeBridge.nativeBuildPullUrl(dbPath, baseUrl, sourceId, replayIcons && page == 0)
                         check(pullUrl.isNotEmpty()) { "受信の準備に失敗しました" }
                         val pullReq = Request.Builder()
                             .url(pullUrl)
@@ -226,6 +230,7 @@ class CloudSyncWorker(
                 },
             )
 
+            AppIconUpdates.invalidate()
             runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
             return summary
         }

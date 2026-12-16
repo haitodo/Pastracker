@@ -46,6 +46,7 @@ test("app keys appear only inside closed technical details", async (t) => {
     assert.doesNotMatch(technical, /<details\b[^>]*\bopen\b/);
     assert.doesNotMatch(list + panel.replace(technical, ""), /windows:(?:exe|aumid):|アイコンを再取得/);
     assert.doesNotMatch(renderPanel("android:example"), /アイコンを再取得/);
+    assert.match(renderPanel("android:example"), /アイコンを再同期/);
     assert.doesNotMatch(renderPanel("example.org", "website"), /アイコンを再取得/);
     assert.ok(panel.includes(display_name));
   }
@@ -109,15 +110,59 @@ test("native icons batch Windows and synced Android apps, retry misses and never
   assert.ok(render(packaged).includes(url + "BA=="));
   assert.equal(notifications, 3);
 
-  // Cloud sync completion immediately refreshes subscribed Android icons without waiting for the 60s timer
+  // Cloud sync completion refreshes both Windows backfills and Android icons.
   refreshSyncedAppIcons();
   const syncFlush = timers.findLast((entry) => !entry.cleared && entry.delay === 12);
   syncFlush.cleared = true;
   await syncFlush.fn();
-  assert.deepEqual(batches[2], [android]);
+  assert.deepEqual(batches[2], [packaged, desktop, android]);
+  assert.ok(render(desktop).includes(url));
+  assert.ok(render(packaged).includes(url + "BA=="));
   assert.ok(render(android).includes(androidUrl));
   assert.equal(notifications, 4);
   for (const cleanup of cleanups) cleanup();
+});
+
+test("a completed sync replaces visible icons even if a previous history read is still in flight", async (t) => {
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { refreshSyncedAppIcons, subscribeNativeAppIcon } = await vite.ssrLoadModule("/src/iconCache.ts");
+  const { EntityIcon } = await vite.ssrLoadModule("/src/components/EntityIcon.tsx");
+  const key = "android:example.editor";
+  const image = (id) => ({ [key]: "data:image/png;base64," + id });
+  const old = Promise.withResolvers();
+  const calls = [image("AAAA"), old.promise, image("CCCC")];
+  const timers = new Set();
+  globalThis.window = {
+    setTimeout: (fn, ms) => { if (ms === 12) timers.add(fn); return fn; },
+    clearTimeout: (fn) => timers.delete(fn),
+    __TAURI_INTERNALS__: { invoke: async () => calls.shift() },
+  };
+  t.after(() => { delete globalThis.window; });
+  const flush = () => {
+    const [fn] = timers;
+    timers.delete(fn);
+    return fn();
+  };
+  const render = () => renderToStaticMarkup(createElement(EntityIcon, { entityKey: key, displayName: "Editor" }));
+  const unsubscribe = subscribeNativeAppIcon(key, () => {});
+  await flush();
+  assert.match(render(), /base64,AAAA/);
+  refreshSyncedAppIcons();
+  const pending = flush();
+  refreshSyncedAppIcons();
+  await flush();
+  old.resolve(image("BBBB"));
+  await pending;
+  assert.match(render(), /base64,CCCC/);
+  unsubscribe();
+  subscribeNativeAppIcon("android:already.unmounted", () => {})();
+  refreshSyncedAppIcons();
+  await flush();
+  assert.equal(calls.length, 0);
 });
 
 test("manual refresh updates only the selected app, shares requests and keeps the last good icon", async (t) => {

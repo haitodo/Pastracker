@@ -42,6 +42,11 @@ pub(super) fn sync(
         if let Err(e) = session.push_records(&format!("Bearer {token}")) {
             errors.push(format!("ログ送信エラー（{e}）"));
         }
+        if app_sync_token.is_none_or(|t| t.trim().is_empty())
+            && let Err(e) = session.push_icons(&format!("Bearer {token}"))
+        {
+            errors.push(format!("アイコン送信エラー（{e}）"));
+        }
     }
 
     // Separate credentials and queues. A failed upload must never prevent
@@ -209,16 +214,49 @@ impl Session<'_> {
         Ok(())
     }
 
+    // Write-only devices have no push-meta credential.
+    fn push_icons(&mut self, auth: &str) -> Result<(), String> {
+        for _ in 0..20 {
+            let Some(req) = SansIoSync::prepare_icon_ingest_batch(
+                self.store,
+                self.keyring,
+                self.source_id,
+                "windows",
+            )?
+            else {
+                break;
+            };
+            let resp = self.post("/v1/ingest", auth, &req.body_json)?;
+            let marked = SansIoSync::apply_icon_ingest_ack(
+                self.store,
+                &req.batch_id,
+                &req.synced_icons,
+                &checked_body(resp)?,
+            )?;
+            if marked == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn push_meta(&mut self, auth: &str) -> Result<(), String> {
-        if let Some(req) = SansIoSync::prepare_meta_push(self.store, self.keyring)? {
+        for _ in 0..20 {
+            let Some(req) = SansIoSync::prepare_meta_push(self.store, self.keyring)? else {
+                break;
+            };
             let resp = self.post("/v1/sync/push-meta", auth, &req.body_json)?;
-            SansIoSync::apply_meta_push_ack_with_icons(
+            let (_, marked) = SansIoSync::apply_meta_push_ack_with_icons(
                 self.store,
                 &req.mutation_keys,
                 &req.synced_icons,
                 &checked_body(resp)?,
             )?;
             self.result.pushed_meta += req.mutation_keys.len();
+            // No icons left, or an older server did not acknowledge this page.
+            if marked == 0 {
+                break;
+            }
         }
         Ok(())
     }
@@ -275,6 +313,60 @@ mod tests {
             end_at: now,
             quality: 0,
             is_continued: 0,
+        }
+    }
+
+    #[test]
+    fn sends_all_icon_pages_and_stops_without_acknowledgement() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("icon-test").unwrap();
+        let images = (0..27)
+            .map(|i| {
+                (
+                    format!("windows:exe:<pf>/editor-{i}.exe"),
+                    include_bytes!("../../../apps/browser-extension/src/icons/icon32.png").to_vec(),
+                )
+            })
+            .collect();
+        store
+            .remember_app_icons("windows", &images, now_utc_ms())
+            .unwrap();
+        for acknowledge in [false, true] {
+            let mut sizes = Vec::new();
+            sync(
+                &store,
+                "desktop",
+                "https://test",
+                None,
+                Some("app"),
+                &keys,
+                &mut |method, url, _, body| {
+                    if method == "GET" {
+                        assert!(url.contains("/v1/sync/pull?"));
+                        return response(200, json!({"latest_batch_seq":1}));
+                    }
+                    assert!(url.ends_with("/v1/sync/push-meta"));
+                    let raw = body.unwrap();
+                    assert!(!raw.contains("editor-"));
+                    let request: Value = serde_json::from_str(raw).unwrap();
+                    let count = request["apps_meta"].as_array().unwrap().len();
+                    sizes.push(count);
+                    if acknowledge {
+                        response(200, json!({"ok":true, "icons_applied_count":count}))
+                    } else {
+                        response(200, json!({"ok":true}))
+                    }
+                },
+            )
+            .unwrap();
+            let remaining = store.list_unsynced_app_icons(None, 64).unwrap().len();
+            if acknowledge {
+                assert_eq!(sizes, [12, 12, 3]);
+                assert_eq!(remaining, 0);
+            } else {
+                assert_eq!(sizes, [12]);
+                assert_eq!(remaining, 27);
+            }
         }
     }
 

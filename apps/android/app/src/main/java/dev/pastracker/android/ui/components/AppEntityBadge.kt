@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.pastracker.android.PastrackerApplication
+import dev.pastracker.android.collector.AppIconUpdates
 import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.theme.SansFont
@@ -39,59 +41,49 @@ import kotlinx.coroutines.withContext
 private object AppIconBitmapCache {
     private val cache = LruCache<String, ImageBitmap>(96)
     private val misses = HashSet<String>()
+    private var revision = -1L
 
     @Synchronized
-    fun get(key: String): ImageBitmap? = cache.get(key)
+    fun get(key: String, version: Long): ImageBitmap? {
+        if (revision < version) {
+            revision = version
+            cache.evictAll()
+            misses.clear()
+        }
+        return cache.get(key)
+    }
 
     @Synchronized
     fun isKnownMiss(key: String): Boolean = misses.contains(key)
 
     @Synchronized
-    fun put(key: String, bitmap: ImageBitmap) {
-        misses.remove(key)
-        cache.put(key, bitmap)
-    }
-
-    @Synchronized
-    fun markMiss(key: String) {
-        if (misses.size < 384) {
+    private fun publish(key: String, version: Long, bitmap: ImageBitmap?) {
+        // A read started before sync may finish after a fresh read.
+        if (version != revision) return
+        if (bitmap != null) {
+            misses.remove(key)
+            cache.put(key, bitmap)
+        } else if (misses.size < 384 && cache.get(key) == null) {
             misses.add(key)
         }
     }
 
-    @Synchronized
-    fun clearMisses() {
-        misses.clear()
-    }
-
-    fun loadOrExtract(context: Context, entityKey: String): ImageBitmap? {
-        get(entityKey)?.let { return it }
+    fun loadOrExtract(context: Context, entityKey: String, version: Long): ImageBitmap? {
+        get(entityKey, version)?.let { return it }
         if (isKnownMiss(entityKey)) return null
         val dbPath = PastrackerApplication.dbPath(context)
         var png = runCatching { NativeBridge.nativeGetAppIconPng(dbPath, entityKey) }.getOrNull()
-        if (png == null && entityKey.startsWith("android:")) {
-            val pkg = entityKey.removePrefix("android:")
-            png = UsageCollectWorker.extractAppIconPng(context.packageManager, pkg)
-            if (png != null) {
-                runCatching {
-                    NativeBridge.nativeRememberAppIcon(dbPath, entityKey, png, System.currentTimeMillis())
-                }
-            }
+        if (png == null && entityKey.startsWith("android:") &&
+            NativeBridge.nativeCanExtractMissingIcon(dbPath, entityKey, System.currentTimeMillis())
+        ) {
+            png = UsageCollectWorker.captureAppIcon(context.packageManager, dbPath, entityKey)
         }
         val decoded = png?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
         }
-        if (decoded != null) {
-            put(entityKey, decoded)
-        } else {
-            markMiss(entityKey)
-        }
+        publish(entityKey, version, decoded)
         return decoded
     }
-}
-
-internal fun refreshCachedAppIcons() {
-    AppIconBitmapCache.clearMisses()
 }
 
 @Composable
@@ -104,13 +96,15 @@ internal fun AppEntityBadge(
 ) {
     val context = LocalContext.current
     val key = entityKey?.takeIf { it.startsWith("android:") || it.startsWith("windows:") }
-    var icon by remember(key) { mutableStateOf(key?.let(AppIconBitmapCache::get)) }
+    val revision by AppIconUpdates.revision.collectAsState()
+    var icon by remember(key) { mutableStateOf(key?.let { AppIconBitmapCache.get(it, revision) }) }
 
-    LaunchedEffect(key) {
-        if (key != null && icon == null && !AppIconBitmapCache.isKnownMiss(key)) {
-            icon = withContext(Dispatchers.IO) {
-                AppIconBitmapCache.loadOrExtract(context.applicationContext, key)
+    LaunchedEffect(key, revision) {
+        if (key != null) {
+            val image = AppIconBitmapCache.get(key, revision) ?: withContext(Dispatchers.IO) {
+                AppIconBitmapCache.loadOrExtract(context.applicationContext, key, revision)
             }
+            if (image != null) icon = image
         }
     }
 

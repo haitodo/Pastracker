@@ -1579,11 +1579,17 @@ impl SansIoSync {
             .map_err(|e| e.to_string())?
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        let since_meta = store
-            .get_kv("last_pull_meta_seq")
-            .map_err(|e| e.to_string())?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
+        // A manual icon repair only replays encrypted metadata. Leave both
+        // committed cursors untouched until the entire pull succeeds.
+        let since_meta = if store.get_kv("replay_icon_meta").map_err(|e| e.to_string())?.is_some() {
+            0
+        } else {
+            store
+                .get_kv("last_pull_meta_seq")
+                .map_err(|e| e.to_string())?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+        };
 
         let mut url = format!(
             "{}/v1/sync/pull?since_batch_seq={since_batch}&since_meta_seq={since_meta}",

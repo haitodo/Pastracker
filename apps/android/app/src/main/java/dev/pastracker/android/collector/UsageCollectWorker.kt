@@ -5,7 +5,7 @@ import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.content.SharedPreferences
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -103,7 +103,7 @@ class UsageCollectWorker(
             val sourceId = PastrackerApplication.sourceId(context)
             if (windowStart >= nowMs) {
                 NativeBridge.nativeInitDb(dbPath, false, nowMs)
-                harvestAppIconsIfDue(context, dbPath, sourceId, prefs, nowMs)
+                harvestAppIconsIfDue(context, dbPath, sourceId, nowMs)
                 return 0
             }
 
@@ -179,7 +179,7 @@ class UsageCollectWorker(
                 if (labels.length() > 0) NativeBridge.nativeRememberAppNames(dbPath, labels.toString(), nowMs)
                 prefs.edit().putLong("name_check_ms", nowMs).apply()
             }
-            harvestAppIconsIfDue(context, dbPath, sourceId, prefs, nowMs)
+            harvestAppIconsIfDue(context, dbPath, sourceId, nowMs)
             return totalEmitted
         }
 
@@ -191,45 +191,68 @@ class UsageCollectWorker(
             context: Context,
             dbPath: String,
             sourceId: String,
-            prefs: SharedPreferences,
             nowMs: Long,
+            limit: Int = MAX_ICONS_PER_HARVEST,
         ) {
-            val lastIcons = prefs.getLong("icon_check_ms", 0L)
-            if (lastIcons != 0L && nowMs - lastIcons < 3_600_000L) return
-
+            // SQLite schedules each app independently (including failures). A
+            // newly observed app need not wait for a global hourly timer.
             val keys = runCatching {
                 JSONArray(NativeBridge.nativeAppIconsDue(dbPath, sourceId, nowMs))
             }.getOrNull() ?: return
             val pm = context.packageManager
-            val limit = minOf(keys.length(), MAX_ICONS_PER_HARVEST)
-            for (i in 0 until limit) {
+            for (i in 0 until minOf(keys.length(), limit)) {
                 val key = keys.optString(i)
-                if (!key.startsWith("android:")) continue
-                val pkg = key.removePrefix("android:")
-                val png = extractAppIconPng(pm, pkg) ?: continue
-                NativeBridge.nativeRememberAppIcon(dbPath, key, png, nowMs)
+                captureAppIcon(pm, dbPath, key, nowMs)
             }
-            // Only advance the hourly throttle once every due app has been inspected.
-            if (keys.length() <= MAX_ICONS_PER_HARVEST) {
-                prefs.edit().putLong("icon_check_ms", nowMs).apply()
+            if (keys.length() > 0) AppIconUpdates.invalidate()
+        }
+
+        @Synchronized
+        internal fun backfillIcons(context: Context, dbPath: String, sourceId: String) {
+            if (hasUsageStatsPermission(context)) {
+                harvestAppIconsIfDue(context, dbPath, sourceId, System.currentTimeMillis(), limit = 120)
             }
         }
 
-        internal fun extractAppIconPng(pm: PackageManager, packageName: String): ByteArray? {
+        internal fun captureAppIcon(
+            pm: PackageManager,
+            dbPath: String,
+            key: String,
+            nowMs: Long = System.currentTimeMillis(),
+        ): ByteArray? {
+            if (!key.startsWith("android:")) return null
+            val packageName = key.removePrefix("android:")
             if (packageName.isBlank()) return null
-            val drawable = runCatching {
-                val launchComponent = pm.getLaunchIntentForPackage(packageName)?.component
-                if (launchComponent != null) {
-                    pm.getActivityIcon(launchComponent)
-                } else {
-                    val info = pm.getApplicationInfo(
-                        packageName,
-                        PackageManager.ApplicationInfoFlags.of(0L),
-                    )
-                    if (info.icon != 0) pm.getApplicationIcon(info) else null
-                }
-            }.getOrNull() ?: return null
-            return renderDrawableToPng(drawable)
+            // Activity aliases can have their own icon. Isolate lookup AND
+            // rendering failures so the application resource still gets a turn.
+            val result = firstUsableIcon<Drawable>(
+                load = listOf(
+                    {
+                        pm.getLaunchIntentForPackage(packageName)?.component?.let { component ->
+                            val info = pm.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0L))
+                            if (info.iconResource != 0) pm.getActivityIcon(component) else null
+                        }
+                    },
+                    {
+                        val info = pm.getApplicationInfo(
+                            packageName,
+                            PackageManager.ApplicationInfoFlags.of(0L),
+                        )
+                        if (info.icon != 0) pm.getApplicationIcon(info) else null
+                    },
+                    {
+                        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setPackage(packageName)
+                        pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+                            .firstOrNull { it.iconResource != 0 }?.loadIcon(pm)
+                    },
+                ),
+                render = ::renderDrawableToPng,
+            )
+            val png = result.bytes
+            if (png != null && NativeBridge.nativeRememberAppIcon(dbPath, key, png, nowMs)) return png
+            NativeBridge.nativeRecordIconFailure(dbPath, key, result.failure ?: "storage", nowMs)
+            return null
         }
 
         private fun renderDrawableToPng(drawable: Drawable): ByteArray? {

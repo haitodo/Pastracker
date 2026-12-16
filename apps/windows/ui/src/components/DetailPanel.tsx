@@ -9,7 +9,7 @@ import {
   type EntityDetailViewModel,
   type HistorySearchItemView,
 } from "../types";
-import { DetailInspector } from "./DetailInspector";
+import { AppTechnicalDetails, DetailInspector } from "./DetailInspector";
 import { ExternalLinkIcon } from "./NavIcons";
 
 export interface DetailSelection {
@@ -213,6 +213,9 @@ export function DetailPanelContent({
           </div>
           {!hasTopDetail && action}
         </div>
+      )}
+      {detail === null && historyItem?.item_kind === "app" && (
+        <AppTechnicalDetails appKey={selection.key} showKey={false} />
       )}
     </>
   );
