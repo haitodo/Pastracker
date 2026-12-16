@@ -2024,24 +2024,35 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(resumedRow.archived_at).toBeNull();
   });
 
-  it("supports Mode A invite pairing (single-use, E2EE opaque bundle wipe, per-device tokens) and expiry", async () => {
+  it("supports Mode A two-step invite pairing (zero secrets before approval, approve/reject, single-use wipe, expiry)", async () => {
     const { env, raw, appToken, keyring } = await setupEnv();
     const authHeaders = { authorization: `Bearer ${appToken}`, "content-type": "application/json" };
 
-    // 1. Health endpoint advertises pairing capability
+    // 1. Health endpoint advertises two-step pairing capability
     const healthResp = await worker.fetch(new Request("https://app.example.com/health"), env);
     expect(healthResp.status).toBe(200);
-    const healthJson = (await healthResp.json()) as { version: string; pairing: boolean };
-    expect(healthJson.version).toBe("3.2");
+    const healthJson = (await healthResp.json()) as {
+      version: string;
+      pairing: boolean;
+      pairing_two_step: boolean;
+    };
+    expect(healthJson.version).toBe("3.3");
     expect(healthJson.pairing).toBe(true);
+    expect(healthJson.pairing_two_step).toBe(true);
 
-    // 2. Registered Windows PC creates an invite carrying an opaque encrypted bundle
-    const fakeEncBundle = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5"; // 36 bytes
+    // Legacy 1-step claim endpoint returns 410 PAIRING_UPGRADE_REQUIRED
+    const legacyClaim = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/claim", { method: "POST" }),
+      env,
+    );
+    expect(legacyClaim.status).toBe(410);
+
+    // 2. Registered Windows PC creates an invite slot (ZERO enc_bundle, ZERO tokens!)
     const inviteRes = await worker.fetch(
       new Request("https://app.example.com/v1/admin/pairing/invites", {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ enc_bundle: fakeEncBundle, ttl_sec: 300 }),
+        body: JSON.stringify({ ttl_sec: 300 }),
       }),
       env,
     );
@@ -2054,21 +2065,21 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(invite.session_id.length).toBeGreaterThanOrEqual(16);
     expect(invite.claim_secret.length).toBeGreaterThanOrEqual(32);
 
-    // 3. Status check shows pending without leaking enc_bundle
-    const statusPending = await worker.fetch(
+    // 3. Status check shows waiting_scan with zero secrets stored in D1
+    const statusWaiting = await worker.fetch(
       new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}`, {
         headers: authHeaders,
       }),
       env,
     );
-    expect(statusPending.status).toBe(200);
-    const pendingJson = (await statusPending.json()) as Record<string, unknown>;
-    expect(pendingJson.status).toBe("pending");
-    expect(pendingJson.enc_bundle).toBeUndefined();
+    expect(statusWaiting.status).toBe(200);
+    const waitingJson = (await statusWaiting.json()) as { status: string; pending_request: unknown };
+    expect(waitingJson.status).toBe("waiting_scan");
+    expect(waitingJson.pending_request).toBeNull();
 
-    // 4. Malformed / scanner claim payload is rejected 401 before touching D1
+    // 4. Malformed / scanner request payload is rejected 401 before touching D1
     const badSyntax = await worker.fetch(
-      new Request("https://app.example.com/v1/pairing/claim", {
+      new Request("https://app.example.com/v1/pairing/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ session_id: "x", claim_secret: "y" }),
@@ -2077,14 +2088,25 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     );
     expect(badSyntax.status).toBe(401);
 
+    const phonePollSecret = "AndroidPollSecret0123456789abcde";
+    const phonePollDigest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(phonePollSecret)),
+    );
+    const phonePollHash = Buffer.from(phonePollDigest.subarray(0, 16))
+      .toString("base64url")
+      .replace(/=+$/, "");
+    const phonePkB64 = Buffer.alloc(32, 0x33).toString("base64url");
+
     // 5. Wrong claim_secret is rejected 401
     const wrongSecret = await worker.fetch(
-      new Request("https://app.example.com/v1/pairing/claim", {
+      new Request("https://app.example.com/v1/pairing/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           session_id: invite.session_id,
           claim_secret: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          poll_hash: phonePollHash,
+          peer_public_key: phonePkB64,
           device_id: "android-src-phone-01",
           device_name: "Pixel 10",
           os: "android",
@@ -2097,14 +2119,16 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     );
     expect(wrongSecret.status).toBe(401);
 
-    // 6. New Android phone claims the invite with its own existing source_id
-    const claimRes = await worker.fetch(
-      new Request("https://app.example.com/v1/pairing/claim", {
+    // 6. New Android phone scans QR and submits join request -> enters awaiting_approval
+    const reqRes = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           session_id: invite.session_id,
           claim_secret: invite.claim_secret,
+          poll_hash: phonePollHash,
+          peer_public_key: phonePkB64,
           device_id: "android-src-phone-01",
           device_name: "Pixel 10",
           os: "android",
@@ -2116,42 +2140,74 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       }),
       env,
     );
-    expect(claimRes.status).toBe(200);
-    const claimed = (await claimRes.json()) as {
-      device_id: string;
-      source_id: string;
-      source_no: number;
-      ingest_token: string;
-      app_sync_token: string;
-      enc_bundle: string;
-    };
-    expect(claimed.source_id).toBe("src-phone-01");
-    expect(claimed.ingest_token.startsWith("pst_ing_")).toBe(true);
-    expect(claimed.app_sync_token.startsWith("pst_app_")).toBe(true);
-    expect(claimed.enc_bundle).toBe(fakeEncBundle);
+    expect(reqRes.status).toBe(200);
+    expect(((await reqRes.json()) as { status: string }).status).toBe("awaiting_approval");
 
-    // 7. enc_bundle was wiped from D1 and replay claim is rejected 409
-    const sessionRow = raw
-      .prepare("SELECT enc_bundle, claimed_at, claimed_device_name FROM pairing_sessions WHERE session_id = ?")
-      .get(invite.session_id) as {
-      enc_bundle: Uint8Array | null;
-      claimed_at: number | null;
-      claimed_device_name: string | null;
-    };
-    expect(sessionRow.enc_bundle).toBeNull();
-    expect(sessionRow.claimed_at).not.toBeNull();
-    expect(sessionRow.claimed_device_name).toBe("Pixel 10");
-
-    const replayRes = await worker.fetch(
-      new Request("https://app.example.com/v1/pairing/claim", {
+    // Replay of claim_secret is immediately rejected 409!
+    const replayReq = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           session_id: invite.session_id,
           claim_secret: invite.claim_secret,
+          poll_hash: phonePollHash,
+          peer_public_key: phonePkB64,
+          device_id: "android-attacker",
+          device_name: "Attacker",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-attacker-1",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    expect(replayReq.status).toBe(409);
+
+    // While awaiting approval, Android poll returns awaiting_approval (ZERO tokens yet!)
+    const preApprovePoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: invite.session_id, poll_secret: phonePollSecret }),
+      }),
+      env,
+    );
+    expect(preApprovePoll.status).toBe(200);
+    expect(((await preApprovePoll.json()) as { status: string }).status).toBe("awaiting_approval");
+
+    // 7. Registered Windows PC polls session status and sees pending_request + pk_new
+    const statusAwaiting = await worker.fetch(
+      new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}`, {
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(statusAwaiting.status).toBe(200);
+    const awaitingJson = (await statusAwaiting.json()) as {
+      status: string;
+      pending_request: {
+        source_id: string;
+        device_name: string;
+        peer_public_key: string;
+      };
+    };
+    expect(awaitingJson.status).toBe("awaiting_approval");
+    expect(awaitingJson.pending_request.source_id).toBe("src-phone-01");
+    expect(awaitingJson.pending_request.device_name).toBe("Pixel 10");
+    expect(awaitingJson.pending_request.peer_public_key).toBe(phonePkB64);
+
+    // 8. Owner confirms SAS on Windows PC -> provisions Android tokens & approves session with ECDH ciphertext
+    const provRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/devices/provision", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
           device_id: "android-src-phone-01",
           device_name: "Pixel 10",
           os: "android",
+          os_version: "17",
           device_type: "mobile",
           source_id: "src-phone-01",
           source_type: "android_usage",
@@ -2159,30 +2215,80 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       }),
       env,
     );
-    expect(replayRes.status).toBe(409);
+    expect(provRes.status).toBe(201);
+    const provisioned = (await provRes.json()) as {
+      source_no: number;
+      ingest_token: string;
+      app_sync_token: string;
+    };
 
-    // 8. Registered device status poll sees claimed + device name
-    const statusClaimed = await worker.fetch(
-      new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}`, {
+    const pcPkB64 = Buffer.alloc(32, 0x55).toString("base64url");
+    const fakeEncBundle = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5";
+    const approveRes = await worker.fetch(
+      new Request(`https://app.example.com/v1/admin/pairing/sessions/${invite.session_id}/approve`, {
+        method: "POST",
         headers: authHeaders,
+        body: JSON.stringify({
+          peer_public_key: pcPkB64,
+          enc_bundle: fakeEncBundle,
+          device_name: "Pixel 10",
+          source_no: provisioned.source_no,
+        }),
       }),
       env,
     );
-    expect(statusClaimed.status).toBe(200);
-    const claimedStatus = (await statusClaimed.json()) as {
-      status: string;
-      claimed_device_name: string;
-    };
-    expect(claimedStatus.status).toBe("claimed");
-    expect(claimedStatus.claimed_device_name).toBe("Pixel 10");
+    expect(approveRes.status).toBe(200);
 
-    // 9. Newly minted ingest_token and app_sync_token work immediately
+    // 9. Android polls with poll_secret -> receives pk_reg + enc_bundle (single-use wipe!)
+    const approvedPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: invite.session_id, poll_secret: phonePollSecret }),
+      }),
+      env,
+    );
+    expect(approvedPoll.status).toBe(200);
+    const pollJson = (await approvedPoll.json()) as {
+      status: string;
+      peer_public_key: string;
+      enc_bundle: string;
+    };
+    expect(pollJson.status).toBe("approved");
+    expect(pollJson.peer_public_key).toBe(pcPkB64);
+    expect(pollJson.enc_bundle).toBe(fakeEncBundle);
+
+    // Ciphertext wiped in D1 & replay poll fails 409
+    const sessionRow = raw
+      .prepare("SELECT state, enc_bundle, claimed_at, claimed_device_name FROM pairing_sessions WHERE session_id = ?")
+      .get(invite.session_id) as {
+      state: string;
+      enc_bundle: Uint8Array | null;
+      claimed_at: number | null;
+      claimed_device_name: string | null;
+    };
+    expect(sessionRow.state).toBe("claimed");
+    expect(sessionRow.enc_bundle).toBeNull();
+    expect(sessionRow.claimed_at).not.toBeNull();
+    expect(sessionRow.claimed_device_name).toBe("Pixel 10");
+
+    const replayPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: invite.session_id, poll_secret: phonePollSecret }),
+      }),
+      env,
+    );
+    expect(replayPoll.status).toBe(409);
+
+    // 10. Newly minted ingest_token and app_sync_token work immediately
     const now = Date.now();
     const ingestRes = await worker.fetch(
       new Request("https://ingest.example.com/v1/ingest", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${claimed.ingest_token}`,
+          authorization: `Bearer ${provisioned.ingest_token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({
@@ -2212,18 +2318,66 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
 
     const pullRes = await worker.fetch(
       new Request("https://app.example.com/v1/sync/pull?since_batch_seq=0", {
-        headers: { authorization: `Bearer ${claimed.app_sync_token}` },
+        headers: { authorization: `Bearer ${provisioned.app_sync_token}` },
       }),
       env,
     );
     expect(pullRes.status).toBe(200);
 
-    // 10. Expired invite returns 410 PAIRING_EXPIRED
+    // 11. Reject flow: unauthorized scan is rejected by owner -> zero credentials issued, poll returns rejected
+    const rejInvRes = await worker.fetch(
+      new Request("https://app.example.com/v1/admin/pairing/invites", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ ttl_sec: 120 }),
+      }),
+      env,
+    );
+    const rejInv = (await rejInvRes.json()) as { session_id: string; claim_secret: string };
+    await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: rejInv.session_id,
+          claim_secret: rejInv.claim_secret,
+          poll_hash: phonePollHash,
+          peer_public_key: phonePkB64,
+          device_id: "android-unknown",
+          device_name: "Unknown Phone",
+          os: "android",
+          device_type: "mobile",
+          source_id: "src-unknown-01",
+          source_type: "android_usage",
+        }),
+      }),
+      env,
+    );
+    const rejectAction = await worker.fetch(
+      new Request(`https://app.example.com/v1/admin/pairing/sessions/${rejInv.session_id}/reject`, {
+        method: "POST",
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(rejectAction.status).toBe(200);
+    const rejectedPoll = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: rejInv.session_id, poll_secret: phonePollSecret }),
+      }),
+      env,
+    );
+    expect(rejectedPoll.status).toBe(200);
+    expect(((await rejectedPoll.json()) as { status: string }).status).toBe("rejected");
+
+    // 12. Expired invite returns 410 PAIRING_EXPIRED
     const expInviteRes = await worker.fetch(
       new Request("https://app.example.com/v1/admin/pairing/invites", {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ enc_bundle: fakeEncBundle, ttl_sec: 60 }),
+        body: JSON.stringify({ ttl_sec: 60 }),
       }),
       env,
     );
@@ -2231,13 +2385,15 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     raw
       .prepare("UPDATE pairing_sessions SET expires_at = ? WHERE session_id = ?")
       .run(Date.now() - 1000, expInvite.session_id);
-    const expiredClaim = await worker.fetch(
-      new Request("https://app.example.com/v1/pairing/claim", {
+    const expiredReq = await worker.fetch(
+      new Request("https://app.example.com/v1/pairing/request", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           session_id: expInvite.session_id,
           claim_secret: expInvite.claim_secret,
+          poll_hash: phonePollHash,
+          peer_public_key: phonePkB64,
           device_id: "android-src-phone-02",
           device_name: "Expired Phone",
           os: "android",
@@ -2248,7 +2404,7 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       }),
       env,
     );
-    expect(expiredClaim.status).toBe(410);
+    expect(expiredReq.status).toBe(410);
   });
 
   it("supports Mode B reverse-QR approval pairing and per-device revocation with lockout guards", async () => {

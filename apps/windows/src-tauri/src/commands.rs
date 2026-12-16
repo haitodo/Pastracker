@@ -18,7 +18,6 @@ use pastracker_core::id::new_uuid_v4;
 use pastracker_core::models::*;
 use pastracker_core::pairing::{
     create_approval_request, decode_qr_from_luma_b64, parse_pairing_uri, ParsedPairingUri,
-    PendingApprovalSession,
 };
 use pastracker_core::privacy::SanitizedWebResult;
 use pastracker_core::timeline_blocks::{compute_timeline_day_view, compute_week_timeline_view};
@@ -32,8 +31,9 @@ use pastracker_win_collector::native_messaging::{
     NativeMessagingStatus,
 };
 use pastracker_win_collector::pairing::{
-    default_windows_device_name, ApprovalPollResult, ApprovalWaitView, PairingApplyResult,
-    PairingInviteView, PairingSessionStatus, RemoteDevicesResponse, RevokeDeviceResponse,
+    default_windows_device_name, ActivePollSession, ApprovalPollResult, ApprovalWaitView,
+    InviteJoinWaitView, PairingInviteView, PairingSessionStatus, PendingInvitePeerRequest,
+    RemoteDevicesResponse, RevokeDeviceResponse,
 };
 use pastracker_win_collector::startup::{
     StartupStatus, get_startup_status, register_logon_task_and_sync, set_startup_enabled,
@@ -51,7 +51,7 @@ pub struct AppState {
     pub collector: Arc<ResidentClient>,
     pub cloud: Arc<WindowsCloud>,
     pub icons: Arc<IconCache>,
-    pub pending_approval: Mutex<Option<(String, PendingApprovalSession)>>,
+    pub pending_approval: Mutex<Option<ActivePollSession>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1031,15 +1031,11 @@ pub fn cmd_decode_qr_luma(
 #[tauri::command]
 pub async fn cmd_create_pairing_invite(
     state: State<'_, AppState>,
-    include_cutoff_hour: bool,
-    include_cf_monitor: bool,
 ) -> Result<PairingInviteView, String> {
     let cloud = state.cloud.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        cloud.create_pairing_invite(include_cutoff_hour, include_cf_monitor)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || cloud.create_pairing_invite())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1054,20 +1050,55 @@ pub async fn cmd_get_pairing_session_status(
 }
 
 #[tauri::command]
-pub async fn cmd_claim_pairing_invite(
+pub async fn cmd_approve_invite_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    peer_request: PendingInvitePeerRequest,
+    include_cutoff_hour: bool,
+    include_cf_monitor: bool,
+) -> Result<String, String> {
+    let cloud = state.cloud.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        cloud.approve_invite_session(
+            &session_id,
+            &peer_request,
+            include_cutoff_hour,
+            include_cf_monitor,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn cmd_reject_invite_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let cloud = state.cloud.clone();
+    tauri::async_runtime::spawn_blocking(move || cloud.reject_invite_session(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn cmd_submit_invite_join(
     state: State<'_, AppState>,
     raw_uri: String,
     device_name: Option<String>,
-) -> Result<PairingApplyResult, String> {
+) -> Result<InviteJoinWaitView, String> {
     let cloud = state.cloud.clone();
-    let collector = state.collector.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        cloud.claim_pairing_invite(&raw_uri, device_name.as_deref())
+    let (active, view) = tauri::async_runtime::spawn_blocking(move || {
+        cloud.submit_invite_join_request(&raw_uri, device_name.as_deref())
     })
     .await
     .map_err(|e| e.to_string())??;
-    collector.settings_changed();
-    Ok(res)
+    let mut guard = state
+        .pending_approval
+        .lock()
+        .map_err(|_| "approval state lock poisoned".to_string())?;
+    *guard = Some(active);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -1089,11 +1120,18 @@ pub fn cmd_start_approval_wait(
         device_name: resolved_name.clone(),
         source_id: state.source_id.clone(),
     };
+    let active = ActivePollSession {
+        session_id: session.session_id,
+        poll_secret: session.poll_secret,
+        secret_key_b64: session.secret_key_b64,
+        device_name: resolved_name,
+        base_url: None,
+    };
     let mut guard = state
         .pending_approval
         .lock()
         .map_err(|_| "approval state lock poisoned".to_string())?;
-    *guard = Some((resolved_name, session));
+    *guard = Some(active);
     Ok(view)
 }
 
@@ -1110,7 +1148,7 @@ pub fn cmd_cancel_approval_wait(state: State<'_, AppState>) -> Result<(), String
 #[tauri::command]
 pub async fn cmd_poll_approval_wait(
     state: State<'_, AppState>,
-    endpoint: String,
+    endpoint: Option<String>,
 ) -> Result<ApprovalPollResult, String> {
     let snapshot = {
         let guard = state
@@ -1119,18 +1157,18 @@ pub async fn cmd_poll_approval_wait(
             .map_err(|_| "approval state lock poisoned".to_string())?;
         guard.clone()
     };
-    let Some((device_name, session)) = snapshot else {
+    let Some(session) = snapshot else {
         return Err("待機中のペアリングセッションがありません。".to_string());
     };
     let cloud = state.cloud.clone();
     let collector = state.collector.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        cloud.poll_approval_session(&endpoint, &session, &device_name)
+        cloud.poll_active_session(endpoint.as_deref(), &session)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    if result.status != "pending" {
+    if !matches!(result.status.as_str(), "pending" | "awaiting_approval") {
         if let Ok(mut guard) = state.pending_approval.lock() {
             *guard = None;
         }

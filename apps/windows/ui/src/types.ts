@@ -356,18 +356,36 @@ export interface PairingInviteView {
   pairing_uri: string;
   qr_svg: string;
   expires_at: number;
-  includes_cutoff_hour: boolean;
-  includes_cf_monitor: boolean;
+}
+
+export interface PendingInvitePeerRequest {
+  device_id: string;
+  device_name: string;
+  os: "windows" | "android";
+  os_version: string | null;
+  device_type: "desktop" | "mobile";
+  source_id: string;
+  source_type: string;
+  source_name: string | null;
+  peer_public_key: string;
+  confirmation_code: string;
 }
 
 export interface PairingSessionStatus {
   session_id: string;
   mode: string;
-  status: "pending" | "claimed" | "expired";
+  status:
+    | "waiting_scan"
+    | "awaiting_approval"
+    | "approved"
+    | "claimed"
+    | "rejected"
+    | "expired";
   expires_at: number;
   claimed_at: number | null;
   claimed_device_name: string | null;
   claimed_source_no: number | null;
+  pending_request: PendingInvitePeerRequest | null;
 }
 
 export interface PairingApplyResult {
@@ -388,8 +406,16 @@ export interface ApprovalWaitView {
   source_id: string;
 }
 
+export interface InviteJoinWaitView {
+  session_id: string;
+  confirmation_code: string;
+  device_name: string;
+  base_url: string;
+  expires_at: number;
+}
+
 export interface ApprovalPollResult {
-  status: "pending" | "approved" | "expired" | "already_claimed";
+  status: "pending" | "awaiting_approval" | "approved" | "rejected" | "expired" | "already_claimed";
   applied: PairingApplyResult | null;
 }
 
@@ -398,7 +424,6 @@ export interface ParsedInviteUri {
   base_url: string;
   session_id: string;
   claim_secret: string;
-  pair_key: string;
 }
 
 export interface ParsedApprovalUri {

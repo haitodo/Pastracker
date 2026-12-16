@@ -15,12 +15,15 @@ import { authenticateBearer } from "./auth";
 import { runHealthCheckCron } from "./cron";
 import { handleIngest } from "./ingest";
 import {
-  handleClaimPairingInvite,
+  handleApproveInviteSession,
   handleCreatePairingApproval,
   handleCreatePairingInvite,
   handleGetPairingSessionStatus,
+  handleLegacyClaimRetired,
   handlePollPairingApproval,
   handleProvisionDevice,
+  handleRejectInviteSession,
+  handleSubmitPairingRequest,
 } from "./pairing";
 import { handleSearchHistory, handleSyncPull, handleSyncPushMeta } from "./sync";
 import { type Env, jsonResponse } from "./types";
@@ -42,17 +45,21 @@ export default {
       return jsonResponse({
         ok: true,
         service: "pastracker-api",
-        version: "3.2",
+        version: "3.3",
         e2ee: true,
         pairing: true,
+        pairing_two_step: true,
         archive_format: "psta_v1",
         r2_enabled: Boolean(env.ARCHIVE_BUCKET),
       });
     }
 
-    // ---- One-Time Zero-Knowledge Device Pairing Claim / Poll Plane (Pre-D1 Syntax Guard) ----
+    // ---- One-Time Zero-Knowledge Device Pairing Request / Poll Plane (Pre-D1 Syntax Guard) ----
+    if (method === "POST" && path === "/v1/pairing/request") {
+      return handleSubmitPairingRequest(req, env);
+    }
     if (method === "POST" && path === "/v1/pairing/claim") {
-      return handleClaimPairingInvite(req, env);
+      return handleLegacyClaimRetired();
     }
     if (method === "POST" && path === "/v1/pairing/poll") {
       return handlePollPairingApproval(req, env);
@@ -96,6 +103,28 @@ export default {
     }
     if (method === "POST" && path === "/v1/admin/pairing/approvals") {
       return handleCreatePairingApproval(req, env, appAuth);
+    }
+    if (
+      method === "POST" &&
+      path.startsWith("/v1/admin/pairing/sessions/") &&
+      path.endsWith("/approve")
+    ) {
+      const sessionId = decodeURIComponent(
+        path.slice("/v1/admin/pairing/sessions/".length, path.length - "/approve".length),
+      );
+      if (!sessionId) return jsonResponse({ error: "MISSING_SESSION_ID" }, 400);
+      return handleApproveInviteSession(sessionId, req, env);
+    }
+    if (
+      method === "POST" &&
+      path.startsWith("/v1/admin/pairing/sessions/") &&
+      path.endsWith("/reject")
+    ) {
+      const sessionId = decodeURIComponent(
+        path.slice("/v1/admin/pairing/sessions/".length, path.length - "/reject".length),
+      );
+      if (!sessionId) return jsonResponse({ error: "MISSING_SESSION_ID" }, 400);
+      return handleRejectInviteSession(sessionId, env);
     }
     if (method === "GET" && path.startsWith("/v1/admin/pairing/sessions/")) {
       const sessionId = decodeURIComponent(path.slice("/v1/admin/pairing/sessions/".length));

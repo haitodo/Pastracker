@@ -14,13 +14,14 @@ import type {
   EntityDetailViewModel,
   ExportPayloadResponse,
   HistorySearchKind,
+  InviteJoinWaitView,
   LocalSystemStatus,
   NativeMessagingStatus,
-  PairingApplyResult,
   PairingInviteView,
   PairingSessionStatus,
   ParsedPairingUri,
   PauseState,
+  PendingInvitePeerRequest,
   RemoteDevicesResponse,
   RevokeDeviceResponse,
   SanitizedWebResult,
@@ -375,25 +376,37 @@ export async function decodeQrLuma(
   return invoke<string | null>("cmd_decode_qr_luma", { width, height, lumaB64 });
 }
 
-export async function createPairingInvite(
-  includeCutoffHour: boolean,
-  includeCfMonitor: boolean,
-): Promise<PairingInviteView> {
-  return invoke<PairingInviteView>("cmd_create_pairing_invite", {
-    includeCutoffHour,
-    includeCfMonitor,
-  });
+export async function createPairingInvite(): Promise<PairingInviteView> {
+  return invoke<PairingInviteView>("cmd_create_pairing_invite");
 }
 
 export async function getPairingSessionStatus(sessionId: string): Promise<PairingSessionStatus> {
   return invoke<PairingSessionStatus>("cmd_get_pairing_session_status", { sessionId });
 }
 
-export async function claimPairingInvite(
+export async function approveInviteSession(params: {
+  sessionId: string;
+  peerRequest: PendingInvitePeerRequest;
+  includeCutoffHour: boolean;
+  includeCfMonitor: boolean;
+}): Promise<string> {
+  return invoke<string>("cmd_approve_invite_session", {
+    sessionId: params.sessionId,
+    peerRequest: params.peerRequest,
+    includeCutoffHour: params.includeCutoffHour,
+    includeCfMonitor: params.includeCfMonitor,
+  });
+}
+
+export async function rejectInviteSession(sessionId: string): Promise<void> {
+  return invoke<void>("cmd_reject_invite_session", { sessionId });
+}
+
+export async function submitInviteJoin(
   rawUri: string,
   deviceName?: string | null,
-): Promise<PairingApplyResult> {
-  return invoke<PairingApplyResult>("cmd_claim_pairing_invite", {
+): Promise<InviteJoinWaitView> {
+  return invoke<InviteJoinWaitView>("cmd_submit_invite_join", {
     rawUri,
     deviceName: deviceName ?? null,
   });
@@ -409,8 +422,10 @@ export async function cancelApprovalWait(): Promise<void> {
   return invoke<void>("cmd_cancel_approval_wait");
 }
 
-export async function pollApprovalWait(endpoint: string): Promise<ApprovalPollResult> {
-  return invoke<ApprovalPollResult>("cmd_poll_approval_wait", { endpoint });
+export async function pollApprovalWait(endpoint?: string | null): Promise<ApprovalPollResult> {
+  return invoke<ApprovalPollResult>("cmd_poll_approval_wait", {
+    endpoint: endpoint ?? null,
+  });
 }
 
 export async function approvePairingRequest(

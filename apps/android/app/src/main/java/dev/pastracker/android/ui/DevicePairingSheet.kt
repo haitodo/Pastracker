@@ -45,12 +45,14 @@ import androidx.compose.ui.unit.sp
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.pastracker.android.collector.ActiveInviteJoinWaitModel
 import dev.pastracker.android.collector.ApprovalSubmitOutcome
 import dev.pastracker.android.collector.DevicePairingClient
 import dev.pastracker.android.collector.PairingApplyOutcome
 import dev.pastracker.android.collector.PairingInviteModel
 import dev.pastracker.android.collector.ParsedApprovalModel
 import dev.pastracker.android.collector.PendingApprovalSessionModel
+import dev.pastracker.android.collector.PendingInvitePeerModel
 import dev.pastracker.android.collector.RemoteDeviceModel
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
@@ -147,6 +149,7 @@ private enum class PairingSheetMode {
     Invite,
     ApprovePeer,
     JoinByCode,
+    AwaitingOwnerApproval,
     ReverseQrWait,
 }
 
@@ -171,11 +174,17 @@ internal fun DevicePairingSection(
     var includeCutoff by remember { mutableStateOf(true) }
     var includeCfMonitor by remember(hasCfMonitorConfig) { mutableStateOf(hasCfMonitorConfig) }
 
-    // Mode A invite state
+    // Mode A invite issuer state (two-step approval!)
     var invite by remember { mutableStateOf<PairingInviteModel?>(null) }
     var inviteBusy by remember { mutableStateOf(false) }
+    var inviteState by remember { mutableStateOf("waiting_scan") }
+    var pendingInvitePeer by remember { mutableStateOf<PendingInvitePeerModel?>(null) }
+    var inviteDecisionBusy by remember { mutableStateOf(false) }
     var inviteClaimedBy by remember { mutableStateOf<String?>(null) }
     var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    // Mode A joining state (after scanning PC's QR -> shows 6-digit SAS while waiting for PC approval)
+    var inviteJoinWait by remember { mutableStateOf<ActiveInviteJoinWaitModel?>(null) }
 
     // Mode B approval state (Android registered -> camera-less Windows PC)
     var pendingApprovalToConfirm by remember { mutableStateOf<ParsedApprovalModel?>(null) }
@@ -216,27 +225,102 @@ internal fun DevicePairingSection(
         if (isConfigured) refreshDevices()
     }
 
-    // Countdown + completion polling while Invite sheet is open
-    LaunchedEffect(sheetMode, invite?.sessionId, inviteClaimedBy) {
+    // Countdown + two-step request polling while Invite sheet is open on registered Android
+    LaunchedEffect(sheetMode, invite?.sessionId, inviteState) {
         val current = invite ?: return@LaunchedEffect
-        if (sheetMode != PairingSheetMode.Invite || inviteClaimedBy != null) return@LaunchedEffect
+        if (
+            sheetMode != PairingSheetMode.Invite ||
+            inviteState == "claimed" ||
+            inviteState == "rejected" ||
+            inviteState == "expired"
+        ) {
+            return@LaunchedEffect
+        }
         var tickCount = 0
-        while (sheetMode == PairingSheetMode.Invite && inviteClaimedBy == null) {
+        while (
+            sheetMode == PairingSheetMode.Invite &&
+            inviteState != "claimed" &&
+            inviteState != "rejected" &&
+            inviteState != "expired"
+        ) {
             nowTick = System.currentTimeMillis()
-            if (nowTick >= current.expiresAt) break
-            if (tickCount % 3 == 2) {
+            if (tickCount % 2 == 1) {
                 val st = withContext(Dispatchers.IO) {
                     runCatching { DevicePairingClient.getPairingSessionStatus(context, current.sessionId) }.getOrNull()
                 }
-                if (st?.status == "claimed") {
-                    inviteClaimedBy = st.claimedDeviceName ?: "新しい端末"
-                    pairingFeedback = "「${inviteClaimedBy}」の追加が完了しました！"
-                    refreshDevices()
-                    break
+                if (st != null) {
+                    inviteState = st.status
+                    if (st.status == "awaiting_approval" && st.pendingRequest != null) {
+                        pendingInvitePeer = st.pendingRequest
+                    } else if (st.status == "claimed") {
+                        val name = st.claimedDeviceName ?: pendingInvitePeer?.deviceName ?: "新しい端末"
+                        pendingInvitePeer = null
+                        inviteClaimedBy = name
+                        pairingFeedback = "「$name」の追加と同期設定が完了しました！"
+                        refreshDevices()
+                        break
+                    } else if (st.status == "expired") {
+                        pendingInvitePeer = null
+                        break
+                    }
                 }
             }
             tickCount++
             delay(1000)
+        }
+    }
+
+    // Mode A joining poll: Android scanned PC's QR and waits for PC owner to tap Approve
+    LaunchedEffect(sheetMode, inviteJoinWait?.sessionId) {
+        val wait = inviteJoinWait ?: return@LaunchedEffect
+        if (sheetMode != PairingSheetMode.AwaitingOwnerApproval) return@LaunchedEffect
+        while (sheetMode == PairingSheetMode.AwaitingOwnerApproval && inviteJoinWait?.sessionId == wait.sessionId) {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    DevicePairingClient.pollForApproval(
+                        context = context,
+                        rawEndpoint = wait.baseUrl,
+                        sessionId = wait.sessionId,
+                        pollSecret = wait.pollSecret,
+                        secretKeyB64 = wait.secretKeyB64,
+                        deviceName = wait.deviceName,
+                    )
+                }.getOrNull()
+            }
+            if (outcome != null) {
+                when (outcome.status) {
+                    "approved" -> {
+                        val applied = outcome.applied
+                        if (applied != null) {
+                            applied.appliedCutoffHour?.let(onCutoffAdopted)
+                            val extras = buildList {
+                                applied.appliedCutoffHour?.let { add("区切り時刻 0$it:00") }
+                                if (applied.appliedCfMonitor) add("CF無料枠モニター")
+                            }
+                            val extraText = if (extras.isNotEmpty()) "（${extras.joinToString("・")}も反映）" else ""
+                            pairingFeedback = "承認されました$extraText。${applied.syncMessage}"
+                            inviteJoinWait = null
+                            sheetMode = PairingSheetMode.None
+                            onPairingCompleted(applied)
+                            refreshDevices()
+                        }
+                        break
+                    }
+                    "rejected" -> {
+                        pairingFeedback = "登録済み端末側で連携リクエストが拒否されました。"
+                        inviteJoinWait = null
+                        sheetMode = PairingSheetMode.None
+                        break
+                    }
+                    "expired", "already_claimed" -> {
+                        pairingFeedback = "承認セッションの有効期限が切れました。登録済み端末で新しい QR を発行してください。"
+                        inviteJoinWait = null
+                        sheetMode = PairingSheetMode.None
+                        break
+                    }
+                }
+            }
+            delay(2000)
         }
     }
 
@@ -249,7 +333,16 @@ internal fun DevicePairingSection(
         }
         while (sheetMode == PairingSheetMode.ReverseQrWait) {
             val outcome = withContext(Dispatchers.IO) {
-                runCatching { DevicePairingClient.pollApprovalWaitSession(context, ep, sess) }.getOrNull()
+                runCatching {
+                    DevicePairingClient.pollForApproval(
+                        context = context,
+                        rawEndpoint = ep,
+                        sessionId = sess.sessionId,
+                        pollSecret = sess.pollSecret,
+                        secretKeyB64 = sess.secretKeyB64,
+                        deviceName = sess.deviceName,
+                    )
+                }.getOrNull()
             }
             if (outcome != null) {
                 when (outcome.status) {
@@ -262,6 +355,12 @@ internal fun DevicePairingSection(
                             sheetMode = PairingSheetMode.None
                             onPairingCompleted(applied)
                         }
+                        break
+                    }
+                    "rejected" -> {
+                        pairingFeedback = "登録済み端末側で連携リクエストが拒否されました。"
+                        reverseWait = null
+                        sheetMode = PairingSheetMode.None
                         break
                     }
                     "expired", "already_claimed" -> {
@@ -278,16 +377,12 @@ internal fun DevicePairingSection(
     fun issueInvite() {
         inviteBusy = true
         inviteClaimedBy = null
+        pendingInvitePeer = null
+        inviteState = "waiting_scan"
         pairingFeedback = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    DevicePairingClient.createPairingInvite(
-                        context = context,
-                        includeCutoffHour = includeCutoff,
-                        includeCfMonitor = includeCfMonitor && hasCfMonitorConfig,
-                    )
-                }
+                runCatching { DevicePairingClient.createPairingInvite(context) }
             }
             inviteBusy = false
             res.onSuccess {
@@ -318,27 +413,21 @@ internal fun DevicePairingSection(
             when (parsed.optString("kind")) {
                 "invite" -> {
                     joinBusy = true
-                    pairingFeedback = "クラウドとペアリングして初回同期を実行しています…"
-                    val claimRes = withContext(Dispatchers.IO) {
+                    pairingFeedback = "登録済み端末へ承認リクエストを送信しています…"
+                    val reqRes = withContext(Dispatchers.IO) {
                         runCatching {
-                            DevicePairingClient.claimPairingInvite(context, trimmed, deviceName)
+                            DevicePairingClient.submitInviteJoinRequest(context, trimmed, deviceName)
                         }
                     }
                     joinBusy = false
-                    claimRes.onSuccess { outcome ->
-                        outcome.appliedCutoffHour?.let(onCutoffAdopted)
+                    reqRes.onSuccess { waitModel ->
                         joinCodeInput = ""
-                        sheetMode = PairingSheetMode.None
-                        val extras = buildList {
-                            outcome.appliedCutoffHour?.let { add("区切り時刻 0$it:00") }
-                            if (outcome.appliedCfMonitor) add("CF無料枠モニター")
-                        }
-                        val extraText = if (extras.isNotEmpty()) "（${extras.joinToString("・")}も反映）" else ""
-                        pairingFeedback = "連携が完了しました$extraText。${outcome.syncMessage}"
-                        onPairingCompleted(outcome)
-                        refreshDevices()
+                        inviteJoinWait = waitModel
+                        pairingFeedback =
+                            "登録済み端末側で確認番号（${waitModel.confirmationCode}）を承認してください。"
+                        sheetMode = PairingSheetMode.AwaitingOwnerApproval
                     }.onFailure {
-                        pairingFeedback = it.message ?: "ペアリングに失敗しました。"
+                        pairingFeedback = it.message ?: "ペアリングリクエストの送信に失敗しました。"
                     }
                 }
                 "approval" -> {
@@ -370,9 +459,9 @@ internal fun DevicePairingSection(
     ) {
         Text(
             if (isConfigured) {
-                "QR コードまたは 1 行ペアリングコードで Windows PC や別の Android を追加できます。カメラのない PC の画面に表示された QR をこのスマホでスキャンして承認することも可能です。"
+                "QR コードまたは 1 行ペアリングコードで Windows PC や別の Android を追加できます。読み取り後、この端末で 6 桁確認番号を照合して承認するまで鍵は一切送信されません。"
             } else {
-                "登録済みの Windows PC や別スマホに表示された QR コードをスキャンするだけで、API URL・2種のトークン・E2EE マスターキーを一括設定して同期を開始できます。"
+                "登録済みの Windows PC や別スマホに表示された QR コードをスキャンし、表示元端末で 6 桁確認番号を承認するだけで一括設定・初回同期が完了します。"
             },
             fontFamily = SansFont,
             fontSize = 11.5.sp,
@@ -398,7 +487,7 @@ internal fun DevicePairingSection(
                 }
             } else {
                 CompactAction(
-                    label = if (joinBusy) "連携中…" else "QRコードをスキャンして連携",
+                    label = if (joinBusy) "送信中…" else "QRコードをスキャンして連携",
                     highlighted = true,
                     enabled = !joinBusy,
                 ) {
@@ -583,7 +672,12 @@ internal fun DevicePairingSection(
     // ==================== ModalBottomSheets ====================
     if (sheetMode != PairingSheetMode.None) {
         ModalBottomSheet(
-            onDismissRequest = { sheetMode = PairingSheetMode.None },
+            onDismissRequest = {
+                if (sheetMode == PairingSheetMode.AwaitingOwnerApproval) {
+                    inviteJoinWait = null
+                }
+                sheetMode = PairingSheetMode.None
+            },
             containerColor = colors.card,
         ) {
             Column(
@@ -595,81 +689,220 @@ internal fun DevicePairingSection(
             ) {
                 when (sheetMode) {
                     PairingSheetMode.Invite -> {
-                        Text(
-                            "新しい端末を追加（QR / 1行コード）",
-                            fontFamily = SansFont,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                        Text(
-                            "Webカメラ付き PC や別スマホで QR をスキャンするか、カメラのない PC には「共有…」または「コピー」で 1 行コードを送ってください。",
-                            fontFamily = SansFont,
-                            fontSize = 12.sp,
-                            color = colors.textSecondary,
-                        )
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = includeCutoff, onCheckedChange = { includeCutoff = it })
+                        val incoming = pendingInvitePeer
+                        if (inviteState == "awaiting_approval" && incoming != null && invite != null) {
                             Text(
-                                "1日の区切り時刻（0$cutoffHour:00）を引き継ぐ",
+                                "新しい端末から連携リクエストが届きました",
                                 fontFamily = SansFont,
-                                fontSize = 12.sp,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 color = colors.textPrimary,
                             )
-                        }
-                        if (hasCfMonitorConfig) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(checked = includeCfMonitor, onCheckedChange = { includeCfMonitor = it })
+                            Text(
+                                "端末名: ${incoming.deviceName}（${if (incoming.os == "android") "Android" else "Windows"}）",
+                                fontFamily = SansFont,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textPrimary,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.well, ControlShape)
+                                    .border(1.dp, colors.borderStrong, ControlShape)
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("確認番号（相手画面と一致を確認）", fontFamily = SansFont, fontSize = 12.sp, color = colors.textSecondary)
                                 Text(
-                                    "Cloudflare 無料枠モニター設定も引き継ぐ",
+                                    incoming.confirmationCode,
+                                    fontFamily = MonoFont,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.stampText,
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = includeCutoff, onCheckedChange = { includeCutoff = it })
+                                Text(
+                                    "1日の区切り時刻（0$cutoffHour:00）を引き継ぐ",
                                     fontFamily = SansFont,
                                     fontSize = 12.sp,
                                     color = colors.textPrimary,
                                 )
                             }
-                        }
-
-                        invite?.let { inv ->
-                            val remSec = ((inv.expiresAt - nowTick) / 1000L).coerceAtLeast(0L)
-                            val remText = if (inviteClaimedBy != null) {
-                                "✅ ${inviteClaimedBy} の追加が完了しました！"
-                            } else if (remSec <= 0L) {
-                                "有効期限切れ（再発行してください）"
-                            } else {
-                                "有効期限 残り %02d:%02d · 1回限り".format(remSec / 60, remSec % 60)
-                            }
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                QrMatrixCard(inv.qrWidth, inv.qrModules)
-                                Text(
-                                    remText,
-                                    fontFamily = MonoFont,
-                                    fontSize = 11.5.sp,
-                                    color = if (inviteClaimedBy != null) colors.stampText else colors.textSecondary,
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                CompactAction("コードをコピー", highlighted = true, enabled = remSec > 0 && inviteClaimedBy == null) {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Pastracker Pairing Code", inv.pairingUri))
-                                    pairingFeedback = "1行ペアリングコードをコピーしました。新端末に貼り付けてください。"
-                                }
-                                CompactAction("共有… (Quick Share等)", outlined = true, enabled = remSec > 0 && inviteClaimedBy == null) {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, "Pastracker 端末ペアリングコード")
-                                        putExtra(Intent.EXTRA_TEXT, inv.pairingUri)
-                                    }
-                                    context.startActivity(
-                                        Intent.createChooser(shareIntent, "ペアリングコードを共有")
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            if (hasCfMonitorConfig) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = includeCfMonitor, onCheckedChange = { includeCfMonitor = it })
+                                    Text(
+                                        "Cloudflare 無料枠モニター設定も引き継ぐ",
+                                        fontFamily = SansFont,
+                                        fontSize = 12.sp,
+                                        color = colors.textPrimary,
                                     )
                                 }
-                                CompactAction("再発行", outlined = true, enabled = !inviteBusy) { issueInvite() }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CompactAction(
+                                    label = if (inviteDecisionBusy) "承認・暗号化送信中…" else "承認して同期を開始",
+                                    highlighted = true,
+                                    enabled = !inviteDecisionBusy,
+                                ) {
+                                    val sid = invite!!.sessionId
+                                    inviteDecisionBusy = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                DevicePairingClient.approveInviteSession(
+                                                    context = context,
+                                                    sessionId = sid,
+                                                    peer = incoming,
+                                                    includeCutoffHour = includeCutoff,
+                                                    includeCfMonitor = includeCfMonitor && hasCfMonitorConfig,
+                                                )
+                                            }
+                                        }
+                                        inviteDecisionBusy = false
+                                        res.onSuccess { msg ->
+                                            inviteState = "approved"
+                                            pairingFeedback = msg
+                                        }.onFailure {
+                                            pairingFeedback = it.message ?: "承認処理に失敗しました。"
+                                        }
+                                    }
+                                }
+                                CompactAction(
+                                    label = "拒否",
+                                    danger = true,
+                                    enabled = !inviteDecisionBusy,
+                                ) {
+                                    val sid = invite!!.sessionId
+                                    inviteDecisionBusy = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching { DevicePairingClient.rejectInviteSession(context, sid) }
+                                        }
+                                        inviteDecisionBusy = false
+                                        res.onSuccess {
+                                            inviteState = "rejected"
+                                            pendingInvitePeer = null
+                                            pairingFeedback = "連携リクエストを拒否しました（鍵・トークンは未発行）。"
+                                        }.onFailure {
+                                            pairingFeedback = it.message ?: "拒否処理に失敗しました。"
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                "新しい端末を追加（QR / 1行コード）",
+                                fontFamily = SansFont,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                "新端末で QR をスキャン（または 1 行コードを共有・貼付）すると、この画面に確認番号が表示され、承認後に初めて暗号化鍵が送信されます。",
+                                fontFamily = SansFont,
+                                fontSize = 12.sp,
+                                color = colors.textSecondary,
+                            )
+
+                            invite?.let { inv ->
+                                val remSec = ((inv.expiresAt - nowTick) / 1000L).coerceAtLeast(0L)
+                                val remText = when {
+                                    inviteState == "claimed" && inviteClaimedBy != null ->
+                                        "✅ ${inviteClaimedBy} の追加が完了しました！"
+                                    inviteState == "approved" ->
+                                        "承認済み · 相手端末の受信待ち…"
+                                    inviteState == "rejected" ->
+                                        "リクエストを拒否しました"
+                                    inviteState == "expired" || remSec <= 0L ->
+                                        "有効期限切れ（再発行してください）"
+                                    else ->
+                                        "有効期限 残り %02d:%02d · 承認必須".format(remSec / 60, remSec % 60)
+                                }
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    QrMatrixCard(inv.qrWidth, inv.qrModules)
+                                    Text(
+                                        remText,
+                                        fontFamily = MonoFont,
+                                        fontSize = 11.5.sp,
+                                        color = if (inviteState == "claimed") colors.stampText else colors.textSecondary,
+                                    )
+                                }
+                                val canShare = inviteState == "waiting_scan" && remSec > 0L
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CompactAction("コードをコピー", highlighted = true, enabled = canShare) {
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Pastracker Pairing Code", inv.pairingUri))
+                                        pairingFeedback = "1行ペアリングコードをコピーしました。新端末に貼り付けてください。"
+                                    }
+                                    CompactAction("共有… (Quick Share等)", outlined = true, enabled = canShare) {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "Pastracker 端末ペアリングコード")
+                                            putExtra(Intent.EXTRA_TEXT, inv.pairingUri)
+                                        }
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "ペアリングコードを共有")
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }
+                                    CompactAction("再発行", outlined = true, enabled = !inviteBusy) { issueInvite() }
+                                }
+                            }
+                        }
+                    }
+
+                    PairingSheetMode.AwaitingOwnerApproval -> {
+                        val wait = inviteJoinWait
+                        Text(
+                            "登録済み端末側で承認してください",
+                            fontFamily = SansFont,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                        if (wait != null) {
+                            Text(
+                                "QR コードを表示している PC（または登録済み端末）に「${wait.deviceName}」からのリクエストが表示されます。下の 6 桁確認番号が一致していることを確認し、登録済み端末側で「承認」を押してください。",
+                                fontFamily = SansFont,
+                                fontSize = 12.sp,
+                                color = colors.textSecondary,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.well, ControlShape)
+                                    .border(1.dp, colors.borderStrong, ControlShape)
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("確認番号", fontFamily = SansFont, fontSize = 13.sp, color = colors.textSecondary)
+                                Text(
+                                    wait.confirmationCode,
+                                    fontFamily = MonoFont,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.stampText,
+                                )
+                            }
+                            Text(
+                                "承認されると自動的に設定を取り込み、初回同期を実行します…",
+                                fontFamily = SansFont,
+                                fontSize = 11.5.sp,
+                                color = colors.textMuted,
+                            )
+                            CompactAction("キャンセル", outlined = true) {
+                                inviteJoinWait = null
+                                sheetMode = PairingSheetMode.None
                             }
                         }
                     }
@@ -823,7 +1056,7 @@ internal fun DevicePairingSection(
                                 if (!txt.isNullOrEmpty()) joinCodeInput = txt
                             }
                             CompactAction(
-                                label = if (joinBusy) "連携中…" else "連携して初回同期",
+                                label = if (joinBusy) "送信中…" else "連携リクエストを送信",
                                 highlighted = true,
                                 enabled = !joinBusy && joinCodeInput.isNotBlank(),
                             ) {

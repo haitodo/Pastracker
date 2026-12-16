@@ -333,19 +333,15 @@ object NativeBridge {
 
     external fun nativeGenerateQrMatrixJson(content: String): String
 
-    external fun nativePrepareInviteBundleJson(bundleJson: String): String
+    external fun nativeComputeConfirmationCode(sessionId: String, peerPkB64: String): String
 
     external fun nativeBuildInviteUriJson(
         baseUrl: String,
         sessionId: String,
         claimSecret: String,
-        pairKey: String,
     ): String
 
-    external fun nativeDecryptInviteBundleJson(
-        pairKey: String,
-        encBundle: String,
-    ): String
+    external fun nativeCreateInviteJoinSessionJson(sessionId: String): String
 
     external fun nativeCreateApprovalSessionJson(
         sourceId: String,

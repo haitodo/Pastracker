@@ -19,6 +19,7 @@ const MAX_ENC_BUNDLE_BYTES = 4096;
 const MIN_ENC_BUNDLE_BYTES = 17;
 const DEFAULT_INVITE_TTL_SEC = 600;
 const DEFAULT_APPROVAL_TTL_SEC = 300;
+const MIN_POST_SCAN_WINDOW_MS = 180_000;
 const MIN_TTL_SEC = 60;
 const MAX_TTL_SEC = 900;
 
@@ -189,31 +190,17 @@ export async function provisionDeviceAndMintTokens(
 }
 
 /**
- * Mode A (Invite) Step 1: Registered device creates a short-lived single-use invite session
- * storing ONLY an end-to-end encrypted bundle (`enc_bundle`, encrypted under a client-only 256-bit `k_pair`).
+ * Mode A (Two-Step Invite) Step 1: Registered device opens a short-lived single-use invite slot.
+ * ZERO E2EE keys, ZERO encrypted bundles, and ZERO tokens are uploaded or minted here!
+ * Secrets are only provisioned & X25519-encrypted AFTER the owner explicitly confirms the joining
+ * device name + 6-digit SAS code on the registered device.
  */
 export async function handleCreatePairingInvite(
   req: Request,
   env: Env,
   auth: AuthContext,
 ): Promise<Response> {
-  let body: { enc_bundle?: unknown; ttl_sec?: unknown };
-  try {
-    body = (await req.json()) as { enc_bundle?: unknown; ttl_sec?: unknown };
-  } catch {
-    return jsonResponse({ error: "INVALID_JSON" }, 400);
-  }
-
-  const encBytes =
-    typeof body.enc_bundle === "string" ? base64UrlToBytes(body.enc_bundle) : null;
-  if (
-    !encBytes ||
-    encBytes.byteLength < MIN_ENC_BUNDLE_BYTES ||
-    encBytes.byteLength > MAX_ENC_BUNDLE_BYTES
-  ) {
-    return jsonResponse({ error: "INVALID_ENCRYPTED_BUNDLE" }, 400);
-  }
-
+  const body = (await req.json().catch(() => ({}))) as { ttl_sec?: unknown };
   const rawTtl =
     typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec)
       ? Math.round(body.ttl_sec)
@@ -230,9 +217,10 @@ export async function handleCreatePairingInvite(
     env.DB.prepare(`DELETE FROM pairing_sessions WHERE expires_at <= ?1`).bind(nowMs),
     env.DB.prepare(
       `INSERT INTO pairing_sessions
-         (session_id, mode, secret_hash, enc_bundle, peer_public_key, created_by_token_id, created_at, expires_at)
-       VALUES (?1, 'invite', ?2, ?3, NULL, ?4, ?5, ?6)`,
-    ).bind(sessionId, secretHash, encBytes, auth.tokenId, nowMs, expiresAt),
+         (session_id, mode, state, secret_hash, enc_bundle, peer_public_key, pending_peer_json,
+          created_by_token_id, created_at, expires_at)
+       VALUES (?1, 'invite', 'waiting_scan', ?2, NULL, NULL, NULL, ?3, ?4, ?5)`,
+    ).bind(sessionId, secretHash, auth.tokenId, nowMs, expiresAt),
   ]);
 
   return jsonResponse(
@@ -246,56 +234,12 @@ export async function handleCreatePairingInvite(
 }
 
 /**
- * Poll pairing session completion status from the registered device (`GET /v1/admin/pairing/sessions/:id`).
- */
-export async function handleGetPairingSessionStatus(
-  sessionId: string,
-  env: Env,
-): Promise<Response> {
-  if (!SESSION_ID_RE.test(sessionId)) {
-    return jsonResponse({ error: "INVALID_SESSION_ID" }, 400);
-  }
-  const row = await env.DB.prepare(
-    `SELECT session_id, mode, expires_at, claimed_at, claimed_device_name, claimed_source_no
-     FROM pairing_sessions WHERE session_id = ?1`,
-  )
-    .bind(sessionId)
-    .first<{
-      session_id: string;
-      mode: "invite" | "approval";
-      expires_at: number;
-      claimed_at: number | null;
-      claimed_device_name: string | null;
-      claimed_source_no: number | null;
-    }>();
-
-  if (!row) {
-    return jsonResponse({ error: "SESSION_NOT_FOUND" }, 404);
-  }
-  const nowMs = Date.now();
-  const status =
-    row.claimed_at !== null
-      ? "claimed"
-      : row.expires_at <= nowMs
-        ? "expired"
-        : "pending";
-  return jsonResponse({
-    session_id: row.session_id,
-    mode: row.mode,
-    status,
-    expires_at: row.expires_at,
-    claimed_at: row.claimed_at,
-    claimed_device_name: row.claimed_device_name,
-    claimed_source_no: row.claimed_source_no,
-  });
-}
-
-/**
- * Mode A (Invite) Step 2: New device claims the invite with its own existing `source_id`,
- * receives freshly minted per-device `pst_ing_*` + `pst_app_*` and the opaque `enc_bundle`.
+ * Mode A (Two-Step Invite) Step 2: Joining device scans the QR / pastes the 1-line code and submits
+ * its device metadata, ephemeral X25519 public key `pk_new`, and `poll_hash = SHA256(poll_secret)[0..16]`.
+ * Atomically consumes `claim_secret` and transitions session to `awaiting_approval`.
  * Pre-validates all fields BEFORE touching D1 (0 D1 reads on random scanner traffic).
  */
-export async function handleClaimPairingInvite(req: Request, env: Env): Promise<Response> {
+export async function handleSubmitPairingRequest(req: Request, env: Env): Promise<Response> {
   let body: Record<string, unknown>;
   try {
     body = (await req.json()) as Record<string, unknown>;
@@ -305,7 +249,17 @@ export async function handleClaimPairingInvite(req: Request, env: Env): Promise<
 
   const sessionId = typeof body.session_id === "string" ? body.session_id.trim() : "";
   const claimSecret = typeof body.claim_secret === "string" ? body.claim_secret.trim() : "";
-  if (!SESSION_ID_RE.test(sessionId) || !PAIRING_SECRET_RE.test(claimSecret)) {
+  const pollHash = typeof body.poll_hash === "string" ? body.poll_hash.trim() : "";
+  const peerPub =
+    typeof body.peer_public_key === "string" ? base64UrlToBytes(body.peer_public_key) : null;
+
+  if (
+    !SESSION_ID_RE.test(sessionId) ||
+    !PAIRING_SECRET_RE.test(claimSecret) ||
+    !POLL_HASH_RE.test(pollHash) ||
+    !peerPub ||
+    peerPub.byteLength !== 32
+  ) {
     return jsonResponse({ error: "INVALID_PAIRING_CREDENTIALS" }, 401);
   }
 
@@ -316,14 +270,14 @@ export async function handleClaimPairingInvite(req: Request, env: Env): Promise<
 
   const nowMs = Date.now();
   const row = await env.DB.prepare(
-    `SELECT session_id, secret_hash, enc_bundle, expires_at, claimed_at
+    `SELECT session_id, state, secret_hash, expires_at, claimed_at
      FROM pairing_sessions WHERE session_id = ?1 AND mode = 'invite'`,
   )
     .bind(sessionId)
     .first<{
       session_id: string;
+      state: string;
       secret_hash: string;
-      enc_bundle: unknown;
       expires_at: number;
       claimed_at: number | null;
     }>();
@@ -331,63 +285,286 @@ export async function handleClaimPairingInvite(req: Request, env: Env): Promise<
   if (!row) {
     return jsonResponse({ error: "INVALID_PAIRING_SESSION" }, 401);
   }
-
-  const computedHash = await hmacSha256Hex(env.TOKEN_PEPPER, claimSecret);
-  if (!timingSafeEqualHex(computedHash, row.secret_hash)) {
-    return jsonResponse({ error: "INVALID_PAIRING_SECRET" }, 401);
+  if (row.state === "rejected") {
+    return jsonResponse({ error: "PAIRING_REJECTED" }, 403);
   }
-  if (row.claimed_at !== null) {
+  if (row.state !== "waiting_scan" || row.claimed_at !== null) {
     return jsonResponse({ error: "PAIRING_ALREADY_CLAIMED" }, 409);
   }
   if (row.expires_at <= nowMs) {
     return jsonResponse({ error: "PAIRING_EXPIRED" }, 410);
   }
 
-  const encBundleBytes = blobToBytes(row.enc_bundle);
-  if (!encBundleBytes || encBundleBytes.byteLength < MIN_ENC_BUNDLE_BYTES) {
-    return jsonResponse({ error: "PAIRING_ALREADY_CLAIMED" }, 409);
+  const computedHash = await hmacSha256Hex(env.TOKEN_PEPPER, claimSecret);
+  if (!timingSafeEqualHex(computedHash, row.secret_hash)) {
+    return jsonResponse({ error: "INVALID_PAIRING_SECRET" }, 401);
   }
 
-  // Atomic single-use claim & immediate wipe of `enc_bundle` from D1
-  const claimRes = await env.DB.prepare(
+  // Replace `secret_hash` with `HMAC(TOKEN_PEPPER, poll_hash)` so `claim_secret` can never be reused
+  // and ONLY the joining device holding `poll_secret` can poll for the owner's approval decision.
+  const nextPollSecretHash = await hmacSha256Hex(env.TOKEN_PEPPER, pollHash);
+  const nextExpiresAt = Math.max(row.expires_at, nowMs + MIN_POST_SCAN_WINDOW_MS);
+  const pendingPeerJson = JSON.stringify({
+    device_id: validated.device_id,
+    device_name: validated.device_name,
+    os: validated.os,
+    os_version: validated.os_version ?? null,
+    device_type: validated.device_type,
+    source_id: validated.source_id,
+    source_type: validated.source_type,
+    source_name: validated.source_name ?? validated.device_name,
+  });
+
+  const upd = await env.DB.prepare(
     `UPDATE pairing_sessions
-     SET claimed_at = ?2, enc_bundle = NULL, claimed_device_name = ?3
-     WHERE session_id = ?1 AND mode = 'invite' AND claimed_at IS NULL AND expires_at > ?2`,
+     SET state = 'awaiting_approval',
+         secret_hash = ?2,
+         peer_public_key = ?3,
+         pending_peer_json = ?4,
+         claimed_device_name = ?5,
+         expires_at = ?6
+     WHERE session_id = ?1
+       AND mode = 'invite'
+       AND state = 'waiting_scan'
+       AND claimed_at IS NULL
+       AND expires_at > ?7`,
   )
-    .bind(sessionId, nowMs, validated.device_name)
+    .bind(
+      sessionId,
+      nextPollSecretHash,
+      peerPub,
+      pendingPeerJson,
+      validated.device_name,
+      nextExpiresAt,
+      nowMs,
+    )
     .run();
 
-  const changed = Number((claimRes.meta as { changes?: number } | undefined)?.changes ?? 0);
+  const changed = Number((upd.meta as { changes?: number } | undefined)?.changes ?? 0);
   if (changed !== 1) {
     return jsonResponse({ error: "PAIRING_ALREADY_CLAIMED" }, 409);
   }
 
-  const provisioned = await provisionDeviceAndMintTokens(
-    env,
-    { ...validated, issue_app_sync_token: true },
-    nowMs,
-  );
-
-  await env.DB.prepare(
-    `UPDATE pairing_sessions SET claimed_source_no = ?2 WHERE session_id = ?1`,
-  )
-    .bind(sessionId, provisioned.source_no)
-    .run();
-
   return jsonResponse({
-    device_id: provisioned.device_id,
-    source_id: provisioned.source_id,
-    source_no: provisioned.source_no,
-    ingest_token: provisioned.ingest_token,
-    app_sync_token: provisioned.app_sync_token,
-    enc_bundle: bytesToBase64Url(encBundleBytes),
+    status: "awaiting_approval",
+    session_id: sessionId,
+    expires_at: nextExpiresAt,
   });
 }
 
 /**
+ * Poll pairing session status from the registered device (`GET /v1/admin/pairing/sessions/:id`).
+ * When a joining device scans the invite QR, returns `status: "awaiting_approval"` along with
+ * `pending_request` (device metadata + `pk_new`) so the owner can verify the 6-digit SAS code and approve/reject.
+ */
+export async function handleGetPairingSessionStatus(
+  sessionId: string,
+  env: Env,
+): Promise<Response> {
+  if (!SESSION_ID_RE.test(sessionId)) {
+    return jsonResponse({ error: "INVALID_SESSION_ID" }, 400);
+  }
+  const row = await env.DB.prepare(
+    `SELECT session_id, mode, state, peer_public_key, pending_peer_json,
+            expires_at, claimed_at, claimed_device_name, claimed_source_no
+     FROM pairing_sessions WHERE session_id = ?1`,
+  )
+    .bind(sessionId)
+    .first<{
+      session_id: string;
+      mode: "invite" | "approval";
+      state: string;
+      peer_public_key: unknown;
+      pending_peer_json: string | null;
+      expires_at: number;
+      claimed_at: number | null;
+      claimed_device_name: string | null;
+      claimed_source_no: number | null;
+    }>();
+
+  if (!row) {
+    return jsonResponse({ error: "SESSION_NOT_FOUND" }, 404);
+  }
+
+  const nowMs = Date.now();
+  let status: string;
+  if (row.claimed_at !== null || row.state === "claimed") {
+    status = "claimed";
+  } else if (row.state === "rejected") {
+    status = "rejected";
+  } else if (row.expires_at <= nowMs) {
+    status = "expired";
+  } else if (row.state === "awaiting_approval") {
+    status = "awaiting_approval";
+  } else if (row.state === "approved") {
+    status = "approved";
+  } else {
+    status = "waiting_scan";
+  }
+
+  let pendingRequest: Record<string, unknown> | null = null;
+  if (status === "awaiting_approval" && row.pending_peer_json) {
+    const peerPub = blobToBytes(row.peer_public_key);
+    if (peerPub && peerPub.byteLength === 32) {
+      try {
+        const meta = JSON.parse(row.pending_peer_json) as Record<string, unknown>;
+        pendingRequest = {
+          ...meta,
+          peer_public_key: bytesToBase64Url(peerPub),
+        };
+      } catch {
+        pendingRequest = null;
+      }
+    }
+  }
+
+  return jsonResponse({
+    session_id: row.session_id,
+    mode: row.mode,
+    status,
+    expires_at: row.expires_at,
+    claimed_at: row.claimed_at,
+    claimed_device_name: row.claimed_device_name,
+    claimed_source_no: row.claimed_source_no,
+    pending_request: pendingRequest,
+  });
+}
+
+/**
+ * Mode A (Two-Step Invite) Step 3a: Registered device explicitly approves the pending join request,
+ * uploading ONLY the X25519-encrypted bundle + ephemeral `pk_reg` for single-use retrieval.
+ */
+export async function handleApproveInviteSession(
+  sessionId: string,
+  req: Request,
+  env: Env,
+): Promise<Response> {
+  if (!SESSION_ID_RE.test(sessionId)) {
+    return jsonResponse({ error: "INVALID_SESSION_ID" }, 400);
+  }
+  let body: {
+    peer_public_key?: unknown;
+    enc_bundle?: unknown;
+    device_name?: unknown;
+    source_no?: unknown;
+  };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return jsonResponse({ error: "INVALID_JSON" }, 400);
+  }
+
+  const peerPub =
+    typeof body.peer_public_key === "string" ? base64UrlToBytes(body.peer_public_key) : null;
+  const encBytes =
+    typeof body.enc_bundle === "string" ? base64UrlToBytes(body.enc_bundle) : null;
+  if (!peerPub || peerPub.byteLength !== 32) {
+    return jsonResponse({ error: "INVALID_PEER_PUBLIC_KEY" }, 400);
+  }
+  if (
+    !encBytes ||
+    encBytes.byteLength < MIN_ENC_BUNDLE_BYTES ||
+    encBytes.byteLength > MAX_ENC_BUNDLE_BYTES
+  ) {
+    return jsonResponse({ error: "INVALID_ENCRYPTED_BUNDLE" }, 400);
+  }
+
+  const nowMs = Date.now();
+  const nextExpiresAt = nowMs + MIN_POST_SCAN_WINDOW_MS;
+  const deviceName =
+    typeof body.device_name === "string" && body.device_name.trim() && !hasControlChars(body.device_name)
+      ? body.device_name.trim().slice(0, 120)
+      : null;
+  const sourceNo =
+    typeof body.source_no === "number" && Number.isSafeInteger(body.source_no) && body.source_no > 0
+      ? body.source_no
+      : null;
+
+  const upd = await env.DB.prepare(
+    `UPDATE pairing_sessions
+     SET state = 'approved',
+         peer_public_key = ?2,
+         enc_bundle = ?3,
+         pending_peer_json = NULL,
+         claimed_source_no = COALESCE(?4, claimed_source_no),
+         claimed_device_name = COALESCE(?5, claimed_device_name),
+         expires_at = MAX(expires_at, ?6)
+     WHERE session_id = ?1
+       AND mode = 'invite'
+       AND state = 'awaiting_approval'
+       AND claimed_at IS NULL
+       AND expires_at > ?7`,
+  )
+    .bind(sessionId, peerPub, encBytes, sourceNo, deviceName, nextExpiresAt, nowMs)
+    .run();
+
+  const changed = Number((upd.meta as { changes?: number } | undefined)?.changes ?? 0);
+  if (changed !== 1) {
+    const existing = await env.DB.prepare(
+      `SELECT state, expires_at, claimed_at FROM pairing_sessions WHERE session_id = ?1 AND mode = 'invite'`,
+    )
+      .bind(sessionId)
+      .first<{ state: string; expires_at: number; claimed_at: number | null }>();
+    if (!existing) return jsonResponse({ error: "SESSION_NOT_FOUND" }, 404);
+    if (existing.expires_at <= nowMs) return jsonResponse({ error: "PAIRING_EXPIRED" }, 410);
+    return jsonResponse({ error: "INVALID_SESSION_STATE" }, 409);
+  }
+
+  return jsonResponse({ ok: true, session_id: sessionId, status: "approved" });
+}
+
+/**
+ * Mode A (Two-Step Invite) Step 3b: Registered device rejects an unexpected/unauthorized join request.
+ * Zero tokens are minted and zero keys leave the registered device.
+ */
+export async function handleRejectInviteSession(
+  sessionId: string,
+  env: Env,
+): Promise<Response> {
+  if (!SESSION_ID_RE.test(sessionId)) {
+    return jsonResponse({ error: "INVALID_SESSION_ID" }, 400);
+  }
+  const upd = await env.DB.prepare(
+    `UPDATE pairing_sessions
+     SET state = 'rejected',
+         enc_bundle = NULL,
+         peer_public_key = NULL,
+         pending_peer_json = NULL
+     WHERE session_id = ?1
+       AND mode = 'invite'
+       AND state IN ('waiting_scan', 'awaiting_approval')
+       AND claimed_at IS NULL`,
+  )
+    .bind(sessionId)
+    .run();
+
+  const changed = Number((upd.meta as { changes?: number } | undefined)?.changes ?? 0);
+  if (changed !== 1) {
+    const existing = await env.DB.prepare(
+      `SELECT state FROM pairing_sessions WHERE session_id = ?1 AND mode = 'invite'`,
+    )
+      .bind(sessionId)
+      .first<{ state: string }>();
+    if (!existing) return jsonResponse({ error: "SESSION_NOT_FOUND" }, 404);
+    if (existing.state === "rejected") {
+      return jsonResponse({ ok: true, session_id: sessionId, status: "rejected" });
+    }
+    return jsonResponse({ error: "INVALID_SESSION_STATE" }, 409);
+  }
+
+  return jsonResponse({ ok: true, session_id: sessionId, status: "rejected" });
+}
+
+/**
+ * Legacy 1-step invite claim endpoint (`POST /v1/pairing/claim`) retired in favor of 2-step approval.
+ */
+export function handleLegacyClaimRetired(): Response {
+  return jsonResponse({ error: "PAIRING_UPGRADE_REQUIRED" }, 410);
+}
+
+/**
  * Provision a device/source and mint per-device credentials (`POST /v1/admin/devices/provision`).
- * Used both by Mode B (registered smartphone provisioning a camera-less PC) and
- * 1st-device self-registration (`issue_app_sync_token: false` to auto-issue `pst_ing_*`).
+ * Used by Mode A approval, Mode B approval, and 1st-device self-registration (`issue_app_sync_token: false`).
  */
 export async function handleProvisionDevice(req: Request, env: Env): Promise<Response> {
   let body: Record<string, unknown>;
@@ -408,8 +585,8 @@ export async function handleProvisionDevice(req: Request, env: Env): Promise<Res
 
 /**
  * Mode B (Reverse QR Approval) Step 1: Registered device (e.g. Android phone) scans a new device's
- * offline QR code, provisions its tokens, encrypts `{ ingest_token, app_sync_token, e2ee_master_key, ... }`
- * under X25519(sk_reg, pk_new), and stores ONLY the ciphertext + `pk_reg` for one-time polling.
+ * offline QR code, confirms the 6-digit SAS code, provisions its tokens, encrypts everything under
+ * X25519(sk_reg, pk_new), and stores ONLY the ciphertext + `pk_reg` for one-time polling.
  */
 export async function handleCreatePairingApproval(
   req: Request,
@@ -474,9 +651,9 @@ export async function handleCreatePairingApproval(
     env.DB.prepare(`DELETE FROM pairing_sessions WHERE expires_at <= ?1`).bind(nowMs),
     env.DB.prepare(
       `INSERT INTO pairing_sessions
-         (session_id, mode, secret_hash, enc_bundle, peer_public_key, created_by_token_id,
-          claimed_source_no, claimed_device_name, created_at, expires_at)
-       VALUES (?1, 'approval', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         (session_id, mode, state, secret_hash, enc_bundle, peer_public_key, pending_peer_json,
+          created_by_token_id, claimed_source_no, claimed_device_name, created_at, expires_at)
+       VALUES (?1, 'approval', 'approved', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9)
        ON CONFLICT(session_id) DO NOTHING`,
     ).bind(
       sessionId,
@@ -500,8 +677,7 @@ export async function handleCreatePairingApproval(
 }
 
 /**
- * Mode B (Reverse QR Approval) Step 2: New device polls with `{ session_id, poll_secret }`.
- * `poll_secret` was NEVER embedded in the QR code (only its truncated SHA-256 `poll_hash` was).
+ * Unified single-use polling endpoint for BOTH Mode A (after scanning invite QR) and Mode B (reverse QR).
  * Pre-validates syntax BEFORE touching D1 (0 D1 reads on random scanner traffic).
  */
 export async function handlePollPairingApproval(req: Request, env: Env): Promise<Response> {
@@ -519,12 +695,14 @@ export async function handlePollPairingApproval(req: Request, env: Env): Promise
   }
 
   const row = await env.DB.prepare(
-    `SELECT session_id, secret_hash, enc_bundle, peer_public_key, expires_at, claimed_at
-     FROM pairing_sessions WHERE session_id = ?1 AND mode = 'approval'`,
+    `SELECT session_id, mode, state, secret_hash, enc_bundle, peer_public_key, expires_at, claimed_at
+     FROM pairing_sessions WHERE session_id = ?1`,
   )
     .bind(sessionId)
     .first<{
       session_id: string;
+      mode: "invite" | "approval";
+      state: string;
       secret_hash: string;
       enc_bundle: unknown;
       peer_public_key: unknown;
@@ -543,12 +721,19 @@ export async function handlePollPairingApproval(req: Request, env: Env): Promise
     return jsonResponse({ error: "INVALID_PAIRING_SECRET" }, 401);
   }
 
-  const nowMs = Date.now();
-  if (row.claimed_at !== null) {
+  if (row.state === "rejected") {
+    return jsonResponse({ status: "rejected" });
+  }
+  if (row.claimed_at !== null || row.state === "claimed") {
     return jsonResponse({ error: "PAIRING_ALREADY_CLAIMED" }, 409);
   }
+
+  const nowMs = Date.now();
   if (row.expires_at <= nowMs) {
     return jsonResponse({ error: "PAIRING_EXPIRED" }, 410);
+  }
+  if (row.state === "awaiting_approval" || row.state === "waiting_scan") {
+    return jsonResponse({ status: "awaiting_approval" });
   }
 
   const encBundleBytes = blobToBytes(row.enc_bundle);
@@ -560,8 +745,8 @@ export async function handlePollPairingApproval(req: Request, env: Env): Promise
   // Atomic single-use claim & immediate wipe of ciphertext from D1
   const claimRes = await env.DB.prepare(
     `UPDATE pairing_sessions
-     SET claimed_at = ?2, enc_bundle = NULL, peer_public_key = NULL
-     WHERE session_id = ?1 AND mode = 'approval' AND claimed_at IS NULL AND expires_at > ?2`,
+     SET state = 'claimed', claimed_at = ?2, enc_bundle = NULL, peer_public_key = NULL
+     WHERE session_id = ?1 AND state = 'approved' AND claimed_at IS NULL AND expires_at > ?2`,
   )
     .bind(sessionId, nowMs)
     .run();

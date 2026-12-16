@@ -22,9 +22,9 @@ use pastracker_core::models::{
     UnifiedHistorySearchResponse,
 };
 use pastracker_core::pairing::{
-    build_invite_uri, create_approval_request, decrypt_approval_bundle, decrypt_invite_bundle,
-    encrypt_approval_bundle, encrypt_invite_bundle, generate_invite_key, generate_qr_matrix,
-    parse_pairing_uri, PairingSecretBundle,
+    build_invite_uri, compute_confirmation_code, create_approval_request,
+    create_invite_join_session, decrypt_approval_bundle, encrypt_approval_bundle,
+    generate_qr_matrix, parse_pairing_uri, PairingSecretBundle,
 };
 use pastracker_core::psta::verify_psta_sha256;
 use pastracker_core::sync::{normalize_cloud_base_url, SansIoSync};
@@ -1680,30 +1680,15 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeGener
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepareInviteBundleJson(
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeComputeConfirmationCode(
     mut env: JNIEnv,
     _class: JClass,
-    bundle_json: JString,
+    session_id: JString,
+    peer_pk_b64: JString,
 ) -> jstring {
-    let raw = read_jstr(&mut env, &bundle_json);
-    let out = match serde_json::from_str::<PairingSecretBundle>(&raw) {
-        Ok(bundle) => {
-            let pair_key = generate_invite_key();
-            match encrypt_invite_bundle(&pair_key, &bundle) {
-                Ok(enc_bundle) => serde_json::json!({
-                    "ok": true,
-                    "pair_key": pair_key,
-                    "enc_bundle": enc_bundle,
-                })
-                .to_string(),
-                Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
-            }
-        }
-        Err(err) => {
-            serde_json::json!({ "ok": false, "error": format!("バンドル解析失敗: {err}") }).to_string()
-        }
-    };
-    to_jstring(&mut env, &out)
+    let sid = read_jstr(&mut env, &session_id);
+    let pk = read_jstr(&mut env, &peer_pk_b64);
+    to_jstring(&mut env, &compute_confirmation_code(&sid, &pk))
 }
 
 #[unsafe(no_mangle)]
@@ -1713,13 +1698,11 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     base_url: JString,
     session_id: JString,
     claim_secret: JString,
-    pair_key: JString,
 ) -> jstring {
     let bu = read_jstr(&mut env, &base_url);
     let sid = read_jstr(&mut env, &session_id);
     let cs = read_jstr(&mut env, &claim_secret);
-    let pk = read_jstr(&mut env, &pair_key);
-    let out = match build_invite_uri(&bu, &sid, &cs, &pk)
+    let out = match build_invite_uri(&bu, &sid, &cs)
         .and_then(|uri| generate_qr_matrix(&uri).map(|mat| (uri, mat)))
     {
         Ok((uri, mat)) => serde_json::json!({
@@ -1735,16 +1718,23 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeDecryptInviteBundleJson(
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeCreateInviteJoinSessionJson(
     mut env: JNIEnv,
     _class: JClass,
-    pair_key: JString,
-    enc_bundle: JString,
+    session_id: JString,
 ) -> jstring {
-    let pk = read_jstr(&mut env, &pair_key);
-    let enc = read_jstr(&mut env, &enc_bundle);
-    let out = match decrypt_invite_bundle(&pk, &enc) {
-        Ok(bundle) => serde_json::json!({ "ok": true, "bundle": bundle }).to_string(),
+    let sid = read_jstr(&mut env, &session_id);
+    let out = match create_invite_join_session(&sid) {
+        Ok(sess) => serde_json::json!({
+            "ok": true,
+            "session_id": sess.session_id,
+            "poll_secret": sess.poll_secret,
+            "poll_hash": sess.poll_hash,
+            "secret_key_b64": sess.secret_key_b64,
+            "public_key_b64": sess.public_key_b64,
+            "confirmation_code": sess.confirmation_code,
+        })
+        .to_string(),
         Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
     };
     to_jstring(&mut env, &out)

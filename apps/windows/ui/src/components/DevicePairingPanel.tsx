@@ -8,26 +8,30 @@ import {
   type DragEvent as ReactDragEvent,
 } from "react";
 import {
+  approveInviteSession,
   approvePairingRequest,
   cancelApprovalWait,
-  claimPairingInvite,
   createPairingInvite,
   decodeQrLuma,
   getPairingSessionStatus,
   listRemoteDevices,
   parsePairingUri,
   pollApprovalWait,
+  rejectInviteSession,
   revokeRemoteDevice,
   startApprovalWait,
+  submitInviteJoin,
 } from "../api";
 import {
   copyTextToClipboard,
   formatTimestampJa,
   type ApprovalWaitView,
+  type InviteJoinWaitView,
   type LocalSystemStatus,
   type PairingApplyResult,
   type PairingInviteView,
   type ParsedApprovalUri,
+  type PendingInvitePeerRequest,
   type RemoteDeviceInfo,
   type RemoteDevicesResponse,
 } from "../types";
@@ -129,16 +133,22 @@ export function DevicePairingPanel({
   const [includeCutoff, setIncludeCutoff] = useState(true);
   const [includeCfMonitor, setIncludeCfMonitor] = useState(() => hasCfConfig);
 
-  // Mode A: Invite issuer state (registered PC -> Android / PC2)
+  // Mode A: Two-step Invite issuer state (registered PC -> Android / PC2)
   const [invite, setInvite] = useState<PairingInviteView | null>(null);
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
+  const [inviteState, setInviteState] = useState<
+    "waiting_scan" | "awaiting_approval" | "approved" | "claimed" | "rejected" | "expired"
+  >("waiting_scan");
+  const [pendingPeerReq, setPendingPeerReq] = useState<PendingInvitePeerRequest | null>(null);
+  const [inviteDecisionBusy, setInviteDecisionBusy] = useState(false);
   const [inviteClaimedBy, setInviteClaimedBy] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  // Mode A: Join by code or QR scan/image
+  // Mode A: Join by code or QR scan/image -> enters awaiting_approval state with 6-digit SAS
   const [codeInput, setCodeInput] = useState("");
   const [joinBusy, setJoinBusy] = useState(false);
+  const [inviteJoinWait, setInviteJoinWait] = useState<InviteJoinWaitView | null>(null);
 
   // Mode B: Reverse QR wait state (camera-less PC -> registered phone scans PC screen)
   const [approvalWait, setApprovalWait] = useState<ApprovalWaitView | null>(null);
@@ -218,43 +228,59 @@ export function DevicePairingPanel({
 
   // Countdown tick while invite is active
   useEffect(() => {
-    if (!invite || inviteClaimedBy) return;
+    if (!invite || inviteState === "claimed" || inviteState === "rejected") return;
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [invite, inviteClaimedBy]);
+  }, [invite, inviteState]);
 
-  // Poll invite completion while Mode A invite card is open
+  // Poll Mode A invite status so this PC immediately displays incoming join request + 6-digit SAS
   useEffect(() => {
-    if (panel !== "invite" || !invite || inviteClaimedBy) return;
+    if (
+      panel !== "invite" ||
+      !invite ||
+      inviteState === "claimed" ||
+      inviteState === "rejected" ||
+      inviteState === "expired"
+    ) {
+      return;
+    }
     let active = true;
-    const timer = window.setInterval(async () => {
+    const check = async () => {
       if (!active) return;
-      if (Date.now() >= invite.expires_at) return;
       try {
         const st = await getPairingSessionStatus(invite.session_id);
         if (!active) return;
-        if (st.status === "claimed") {
-          setInviteClaimedBy(st.claimed_device_name || "新しい端末");
+        setInviteState(st.status);
+        if (st.status === "awaiting_approval" && st.pending_request) {
+          setPendingPeerReq(st.pending_request);
+        } else if (st.status === "claimed") {
+          const name = st.claimed_device_name || pendingPeerReq?.device_name || "新しい端末";
+          setPendingPeerReq(null);
+          setInviteClaimedBy(name);
           setFeedback({
             tone: "success",
-            text: `「${st.claimed_device_name || "新しい端末"}」の追加が完了しました！`,
+            text: `「${name}」の追加と暗号化鍵の受け渡しが完了しました！`,
           });
           void loadDevices();
+        } else if (st.status === "expired") {
+          setPendingPeerReq(null);
         }
       } catch {
         // transient poll error ignored
       }
-    }, 2500);
+    };
+    const timer = window.setInterval(() => void check(), 2000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [panel, invite, inviteClaimedBy, loadDevices]);
+  }, [panel, invite, inviteState, pendingPeerReq?.device_name, loadDevices]);
 
   const handleApplyComplete = useCallback(
     async (res: PairingApplyResult) => {
       stopCamera();
       setApprovalWait(null);
+      setInviteJoinWait(null);
       setApprovalPolling(false);
       setPanel("none");
       if (res.applied_day_cutoff_hour !== null) {
@@ -276,10 +302,49 @@ export function DevicePairingPanel({
     [stopCamera, onDayCutoffAdopted, onPairingCompleted, loadDevices],
   );
 
-  // Poll Mode B approval automatically whenever approvalWait is shown and a valid https:// URL is provided
+  // Poll Mode A join-wait (after pasting code / scanning invite QR on a new Windows PC)
+  useEffect(() => {
+    if (!inviteJoinWait) return;
+    let active = true;
+    const runPoll = async () => {
+      if (!active) return;
+      try {
+        const res = await pollApprovalWait(inviteJoinWait.base_url);
+        if (!active) return;
+        if (res.status === "approved" && res.applied) {
+          await handleApplyComplete(res.applied);
+        } else if (res.status === "rejected") {
+          setInviteJoinWait(null);
+          setFeedback({
+            tone: "error",
+            text: "登録済み端末側で連携リクエストが拒否されました。",
+          });
+        } else if (res.status === "expired" || res.status === "already_claimed") {
+          setInviteJoinWait(null);
+          setFeedback({
+            tone: "error",
+            text: "承認セッションの有効期限が切れたか、すでに使用済みです。新しいコードを発行してください。",
+          });
+        }
+      } catch {
+        // transient error
+      }
+    };
+    const timer = window.setInterval(() => void runPoll(), 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [inviteJoinWait, handleApplyComplete]);
+
+  // Poll Mode B reverse-QR approval automatically whenever a valid https:// URL is provided
   const normalizedPollEndpoint = useMemo(() => {
     const trimmed = endpointDraft.trim();
-    if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://127.0.0.1") && !trimmed.startsWith("http://localhost")) {
+    if (
+      !trimmed.startsWith("https://") &&
+      !trimmed.startsWith("http://127.0.0.1") &&
+      !trimmed.startsWith("http://localhost")
+    ) {
       return "";
     }
     try {
@@ -304,6 +369,9 @@ export function DevicePairingPanel({
         if (!active) return;
         if (res.status === "approved" && res.applied) {
           await handleApplyComplete(res.applied);
+        } else if (res.status === "rejected") {
+          setApprovalPolling(false);
+          setFeedback({ tone: "error", text: "登録済み端末側で連携リクエストが拒否されました。" });
         } else if (res.status === "expired") {
           setApprovalPolling(false);
           setFeedback({
@@ -333,9 +401,11 @@ export function DevicePairingPanel({
     setInviteBusy(true);
     setInviteClaimedBy(null);
     setInviteCopied(false);
+    setPendingPeerReq(null);
+    setInviteState("waiting_scan");
     setFeedback(null);
     try {
-      const res = await createPairingInvite(includeCutoff, includeCfMonitor && hasCfConfig);
+      const res = await createPairingInvite();
       setInvite(res);
       setNowTick(Date.now());
       setPanel("invite");
@@ -346,8 +416,48 @@ export function DevicePairingPanel({
     }
   };
 
+  const handleApproveIncomingInvite = async () => {
+    if (!invite || !pendingPeerReq) return;
+    setInviteDecisionBusy(true);
+    setFeedback(null);
+    try {
+      const msg = await approveInviteSession({
+        sessionId: invite.session_id,
+        peerRequest: pendingPeerReq,
+        includeCutoffHour: includeCutoff,
+        includeCfMonitor: includeCfMonitor && hasCfConfig,
+      });
+      setInviteState("approved");
+      setFeedback({ tone: "info", text: msg });
+    } catch (e) {
+      setFeedback({ tone: "error", text: String(e) });
+    } finally {
+      setInviteDecisionBusy(false);
+    }
+  };
+
+  const handleRejectIncomingInvite = async () => {
+    if (!invite) return;
+    setInviteDecisionBusy(true);
+    setFeedback(null);
+    try {
+      await rejectInviteSession(invite.session_id);
+      setInviteState("rejected");
+      setPendingPeerReq(null);
+      setFeedback({
+        tone: "info",
+        text: "連携リクエストを拒否しました（トークンおよび E2EE キーは発行・送信されていません）。",
+      });
+    } catch (e) {
+      setFeedback({ tone: "error", text: String(e) });
+    } finally {
+      setInviteDecisionBusy(false);
+    }
+  };
+
   const handleStartReverseQr = async () => {
     setApprovalStartBusy(true);
+    setInviteJoinWait(null);
     setFeedback(null);
     try {
       const view = await startApprovalWait(deviceName.trim() || null);
@@ -360,7 +470,6 @@ export function DevicePairingPanel({
     }
   };
 
-  // Auto-generate offline QR when opening join_reverse_qr if none is active
   useEffect(() => {
     if (panel === "join_reverse_qr" && !approvalWait && !approvalStartBusy) {
       void startApprovalWait(deviceName.trim() || null)
@@ -369,7 +478,7 @@ export function DevicePairingPanel({
     }
   }, [panel, approvalWait, approvalStartBusy, deviceName]);
 
-  const handleClaimUri = useCallback(
+  const handleSubmitInviteUri = useCallback(
     async (rawUri: string) => {
       const trimmed = rawUri.trim();
       if (!trimmed) {
@@ -379,16 +488,21 @@ export function DevicePairingPanel({
       setJoinBusy(true);
       setFeedback(null);
       try {
-        const res = await claimPairingInvite(trimmed, deviceName.trim() || null);
+        const waitView = await submitInviteJoin(trimmed, deviceName.trim() || null);
         setCodeInput("");
-        await handleApplyComplete(res);
+        setApprovalWait(null);
+        setInviteJoinWait(waitView);
+        setFeedback({
+          tone: "info",
+          text: `登録済み端末側で「${waitView.device_name}」と確認番号（${waitView.confirmation_code}）を承認すると自動で同期が始まります。`,
+        });
       } catch (e) {
         setFeedback({ tone: "error", text: String(e) });
       } finally {
         setJoinBusy(false);
       }
     },
-    [deviceName, handleApplyComplete],
+    [deviceName],
   );
 
   const handleInspectApprovalUri = useCallback(async (rawUri: string) => {
@@ -447,9 +561,9 @@ export function DevicePairingPanel({
       }
       stopCamera();
       setCodeInput(text);
-      await handleClaimUri(text);
+      await handleSubmitInviteUri(text);
     },
-    [panel, stopCamera, handleInspectApprovalUri, handleClaimUri],
+    [panel, stopCamera, handleInspectApprovalUri, handleSubmitInviteUri],
   );
 
   const handleStartCamera = async () => {
@@ -457,7 +571,9 @@ export function DevicePairingPanel({
     setCameraStatus("カメラを起動しています...");
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error("この環境では Web カメラを利用できません。QR画像読取またはコード貼付をお使いください。");
+        throw new Error(
+          "この環境では Web カメラを利用できません。QR画像読取またはコード貼付をお使いください。",
+        );
       }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment", width: { ideal: 960 }, height: { ideal: 720 } },
@@ -471,12 +587,11 @@ export function DevicePairingPanel({
       setCameraStatus(null);
       setFeedback({
         tone: "error",
-        text: `カメラを起動できませんでした（${String(e)}）。カメラのない PC は「このPCにQRコードを表示」または「ペアリングコードを貼り付け」をご利用ください。`,
+        text: `カメラを起動できませんでした（${String(e)}）。カメラのない PC は「PC に QR を表示」または「ペアリングコードを貼り付け」をご利用ください。`,
       });
     }
   };
 
-  // Attach stream & scan video frames periodically while cameraActive
   useEffect(() => {
     if (!cameraActive || !streamRef.current) return;
     const video = videoRef.current;
@@ -584,7 +699,7 @@ export function DevicePairingPanel({
     }
   };
 
-  const inviteExpired = invite !== null && nowTick >= invite.expires_at;
+  const inviteExpired = invite !== null && (inviteState === "expired" || nowTick >= invite.expires_at);
 
   return (
     <>
@@ -597,7 +712,7 @@ export function DevicePairingPanel({
             </h3>
             <p className="settings-description" style={{ margin: "4px 0 0" }}>
               {isConfigured
-                ? "QR コードまたは 1 行ペアリングコードで、Android スマホや別 PC をトークン・E2EE キー手入力なしで追加できます（ゼロ知識暗号化）。"
+                ? "QR コードまたは 1 行ペアリングコードで Android スマホや別 PC を追加できます。読み取り後、この画面で 6 桁確認番号を照合して承認するまでトークンや E2EE キーは一切送信されません。"
                 : "登録済みの Android スマホや別 PC から、トークンや E2EE マスターキーを手入力せずに一括セットアップできます。"}
             </p>
           </div>
@@ -624,7 +739,15 @@ export function DevicePairingPanel({
               disabled={inviteBusy}
               onClick={() => {
                 stopCamera();
-                if (panel === "invite" && invite && !inviteExpired && !inviteClaimedBy) return;
+                if (
+                  panel === "invite" &&
+                  invite &&
+                  !inviteExpired &&
+                  inviteState !== "claimed" &&
+                  inviteState !== "rejected"
+                ) {
+                  return;
+                }
                 void handleIssueInvite();
               }}
             >
@@ -646,6 +769,7 @@ export function DevicePairingPanel({
               className={`pill-btn ${panel === "join_code" ? "primary" : ""}`}
               onClick={() => {
                 stopCamera();
+                setInviteJoinWait(null);
                 setPanel("join_code");
                 setFeedback(null);
               }}
@@ -662,6 +786,7 @@ export function DevicePairingPanel({
               className={`seg-btn ${panel === "join_reverse_qr" ? "active" : ""}`}
               onClick={() => {
                 stopCamera();
+                setInviteJoinWait(null);
                 setPanel("join_reverse_qr");
                 setFeedback(null);
               }}
@@ -697,41 +822,77 @@ export function DevicePairingPanel({
           </div>
         )}
 
-        {/* ---------- 方式A 発行（登録済み Windows -> Android / 別 PC） ---------- */}
-        {panel === "invite" && (
+        {/* ---------- 方式A 発行（二段階承認：登録済み Windows -> Android / 別 PC） ---------- */}
+        {panel === "invite" && invite && (
           <div className="pairing-stage">
-            <div className="pairing-options-row">
-              <label className="pairing-checkbox">
-                <input
-                  type="checkbox"
-                  checked={includeCutoff}
-                  onChange={(e) => setIncludeCutoff(e.currentTarget.checked)}
-                />
-                <span>
-                  1日の区切り時刻（{String(dayCutoffHour).padStart(2, "0")}:00）も引き継ぐ
-                </span>
-              </label>
-              {hasCfConfig && (
-                <label className="pairing-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={includeCfMonitor}
-                    onChange={(e) => setIncludeCfMonitor(e.currentTarget.checked)}
-                  />
-                  <span>Cloudflare 無料枠モニター設定も引き継ぐ</span>
-                </label>
-              )}
-              <button
-                type="button"
-                className="pill-btn"
-                disabled={inviteBusy}
-                onClick={() => void handleIssueInvite()}
-              >
-                {inviteBusy ? "再発行中..." : "設定反映して再発行"}
-              </button>
-            </div>
+            {inviteState === "awaiting_approval" && pendingPeerReq ? (
+              <div className="pairing-confirm-box">
+                <div className="pairing-confirm-head">
+                  <div>
+                    <div className="kicker" style={{ marginBottom: 2 }}>
+                      新しい端末から連携リクエストが届きました
+                    </div>
+                    <strong style={{ fontSize: 14 }}>{pendingPeerReq.device_name}</strong>
+                    <span className="badge-tag mono" style={{ marginLeft: 8 }}>
+                      {pendingPeerReq.os === "android" ? "Android" : "Windows"}
+                    </span>
+                  </div>
+                  <div className="pairing-sas-inline">
+                    <span className="kicker">確認番号</span>
+                    <strong className="mono tabular pairing-sas-code">
+                      {pendingPeerReq.confirmation_code}
+                    </strong>
+                  </div>
+                </div>
+                <p className="settings-description" style={{ margin: "8px 0 10px" }}>
+                  追加したい端末の画面に表示されている 6 桁確認番号（
+                  <code className="mono">{pendingPeerReq.confirmation_code}</code>
+                  ）と一致していることを確認して承認してください。心当たりがない場合は「拒否」を押してください。
+                </p>
 
-            {invite && (
+                <div className="pairing-options-row">
+                  <label className="pairing-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={includeCutoff}
+                      onChange={(e) => setIncludeCutoff(e.currentTarget.checked)}
+                    />
+                    <span>
+                      1日の区切り時刻（{String(dayCutoffHour).padStart(2, "0")}:00）も引き継ぐ
+                    </span>
+                  </label>
+                  {hasCfConfig && (
+                    <label className="pairing-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={includeCfMonitor}
+                        onChange={(e) => setIncludeCfMonitor(e.currentTarget.checked)}
+                      />
+                      <span>Cloudflare 無料枠モニター設定も引き継ぐ</span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="pairing-action-row">
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    disabled={inviteDecisionBusy}
+                    onClick={() => void handleApproveIncomingInvite()}
+                  >
+                    {inviteDecisionBusy ? "承認・暗号化送信中..." : "承認して同期を開始"}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    disabled={inviteDecisionBusy}
+                    onClick={() => void handleRejectIncomingInvite()}
+                  >
+                    拒否
+                  </button>
+                </div>
+              </div>
+            ) : (
               <div className="pairing-qr-split">
                 <div className="pairing-qr-frame">
                   <img
@@ -740,16 +901,20 @@ export function DevicePairingPanel({
                     className="pairing-qr-img"
                   />
                   <div className="pairing-qr-caption mono tabular">
-                    {inviteClaimedBy
+                    {inviteState === "claimed" && inviteClaimedBy
                       ? `✅ ${inviteClaimedBy} が連携完了`
-                      : inviteExpired
-                        ? "有効期限切れ（再発行してください）"
-                        : `有効期限 残り ${formatCountdown(invite.expires_at, nowTick)} · 1回限り`}
+                      : inviteState === "approved"
+                        ? "承認済み · 相手端末の受信待ち..."
+                        : inviteState === "rejected"
+                          ? "リクエストを拒否しました"
+                          : inviteExpired
+                            ? "有効期限切れ（再発行してください）"
+                            : `有効期限 残り ${formatCountdown(invite.expires_at, nowTick)} · 承認必須`}
                   </div>
                 </div>
 
                 <div className="pairing-qr-instructions">
-                  <div className="pairing-step-title">手順</div>
+                  <div className="pairing-step-title">手順（二段階承認・ゼロ知識 E2EE）</div>
                   <ol className="pairing-step-list">
                     <li>
                       <strong>Android スマホを追加する場合</strong>：Android 版の「設定 → クラウド同期 → QRコードをスキャンして連携」でこの QR コードを読み取ります。
@@ -757,13 +922,16 @@ export function DevicePairingPanel({
                     <li>
                       <strong>別の Windows PC を追加する場合</strong>：下のボタンで 1 行ペアリングコードをコピーし、新 PC の「ペアリングコードを貼り付け」に入力します。
                     </li>
+                    <li>
+                      相手端末が読み取ると、<strong>この画面に端末名と 6 桁の確認番号が表示される</strong>ので、一致を確認して「承認」を押すと同期が開始されます。
+                    </li>
                   </ol>
 
                   <div className="pairing-action-row">
                     <button
                       type="button"
                       className="pill-btn primary"
-                      disabled={inviteExpired || Boolean(inviteClaimedBy)}
+                      disabled={inviteExpired || inviteState !== "waiting_scan"}
                       onClick={async () => {
                         const ok = await copyTextToClipboard(invite.pairing_uri);
                         if (ok) {
@@ -784,7 +952,7 @@ export function DevicePairingPanel({
                     </button>
                   </div>
                   <p className="pairing-security-note">
-                    E2EE マスターキーは端末間で直接暗号化され、Cloudflare サーバーは平文キーを一切閲覧できません。
+                    この QR コード自体にはトークンも E2EE キーも含まれません。承認後に初めて端末間 X25519 暗号化で鍵を送信するため、盗撮・誤送信されても安全です。
                   </p>
                 </div>
               </div>
@@ -843,7 +1011,7 @@ export function DevicePairingPanel({
                       上の欄に <strong>Cloudflare Workers API URL</strong> を入力します（トークンや E2EE キーの入力は不要です）。
                     </li>
                     <li>
-                      登録済みの <strong>Android スマホ</strong> で「設定 → クラウド同期 → QRコードをスキャンして連携 / 承認」を開き、左の QR コードを読み取ります。
+                      登録済みの <strong>Android スマホ</strong> で「設定 → クラウド同期 → PC画面のQRをスキャン承認」を開き、左の QR コードを読み取ります。
                     </li>
                     <li>
                       スマホ画面に表示される確認番号（<code className="mono">{approvalWait.confirmation_code}</code>）が一致することを確認して「承認して追加」をタップすると、この PC へ自動反映されます。
@@ -876,8 +1044,51 @@ export function DevicePairingPanel({
           </div>
         )}
 
+        {/* ---------- 方式A 参加（1行ペアリングコード貼付 / QR読取後の承認待ち共通表示） ---------- */}
+        {(panel === "join_code" || panel === "join_scan") && inviteJoinWait && (
+          <div className="pairing-stage">
+            <div className="pairing-confirm-box">
+              <div className="pairing-confirm-head">
+                <div>
+                  <div className="kicker" style={{ marginBottom: 2 }}>
+                    登録済み端末側の承認を待っています
+                  </div>
+                  <strong>{inviteJoinWait.device_name}</strong>
+                </div>
+                <div className="pairing-sas-inline">
+                  <span className="kicker">確認番号</span>
+                  <strong className="mono tabular pairing-sas-code">
+                    {inviteJoinWait.confirmation_code}
+                  </strong>
+                </div>
+              </div>
+              <p className="settings-description" style={{ margin: "8px 0 10px" }}>
+                QR コードまたはペアリングコードを発行した登録済み端末の画面に同じ確認番号（
+                <code className="mono">{inviteJoinWait.confirmation_code}</code>
+                ）が表示されます。「承認」を押すと自動的にこの PC の設定と初回同期が完了します。
+              </p>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div className="pairing-poll-pill">
+                  <span className="pairing-poll-dot active" aria-hidden="true" />
+                  <span>承認を自動待機しています...</span>
+                </div>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => {
+                    setInviteJoinWait(null);
+                    void cancelApprovalWait().catch(() => {});
+                  }}
+                >
+                  キャンセル
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ---------- 方式A 参加（1行ペアリングコードを貼り付け：文字入力0文字） ---------- */}
-        {panel === "join_code" && (
+        {panel === "join_code" && !inviteJoinWait && (
           <div className="pairing-stage">
             <div className="settings-form-stack">
               <div>
@@ -915,9 +1126,9 @@ export function DevicePairingPanel({
                   type="button"
                   className="pill-btn primary"
                   disabled={joinBusy || !codeInput.trim()}
-                  onClick={() => void handleClaimUri(codeInput)}
+                  onClick={() => void handleSubmitInviteUri(codeInput)}
                 >
-                  {joinBusy ? "連携・同期中..." : "このコードで連携して初回同期"}
+                  {joinBusy ? "承認リクエスト送信中..." : "連携リクエストを送信"}
                 </button>
               </div>
             </div>
@@ -925,7 +1136,7 @@ export function DevicePairingPanel({
         )}
 
         {/* ---------- 方式A 参加（QR画像 / Webカメラ読み取り：文字入力0文字） ---------- */}
-        {panel === "join_scan" && (
+        {panel === "join_scan" && !inviteJoinWait && (
           <div
             className="pairing-stage"
             onPaste={handleImagePaste}

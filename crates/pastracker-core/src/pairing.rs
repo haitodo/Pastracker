@@ -1,20 +1,21 @@
 //! Zero-Knowledge Multi-Pattern Device Pairing Crypto, URI Codec, and QR Generator/Decoder.
 //!
-//! Two complementary Zero-Knowledge pairing modes ensure the Cloudflare Worker / D1 NEVER sees
-//! plaintext `e2ee_master_key`, Cloudflare Analytics tokens, or Mode B provisioned device tokens:
+//! Both pairing modes enforce **explicit owner approval with a 6-digit visual confirmation code (SAS)**
+//! and **ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM-SIV** end-to-end encryption so the
+//! Cloudflare Worker / D1 NEVER sees plaintext `e2ee_master_key`, Cloudflare Analytics tokens, or
+//! provisioned device tokens — and ZERO secrets ever leave the registered device before approval:
 //!
-//! - **Mode A (Invite)**: Registered device generates a random 256-bit `k_pair` (never sent to the
-//!   server), encrypts `PairingSecretBundle` with `HKDF-SHA256 + AES-256-GCM-SIV`, uploads ONLY
-//!   the ciphertext to `/v1/admin/pairing/invites`, and presents `pastracker://pair?...&k=<k_pair>`
-//!   as a QR code + 1-line copyable pairing code.
+//! - **Mode A (Two-Step Invite)**: Registered device opens an empty short-lived slot (`v=2` QR /
+//!   1-line code: `pastracker://pair?v=2&u=...&s=...&c=...`). Joining device scans/pastes it,
+//!   generates ephemeral X25519 `(sk_new, pk_new)` + `poll_secret`, posts its device metadata and
+//!   `pk_new`, and shows the 6-digit SAS code. The registered device automatically displays the
+//!   joining device name + matching 6-digit SAS code; only after the owner clicks **Approve** are
+//!   per-device tokens minted and ECDH-encrypted directly to `pk_new`.
 //!
-//! - **Mode B (Reverse-QR Approval for camera-less desktop PCs)**: New device offline-generates an
-//!   ephemeral X25519 keypair `(sk_new, pk_new)`, `session_id`, and `poll_secret`, displays
-//!   `pastracker://approve?...&p=<pk_new>&h=<SHA256(poll_secret)[0..16]>` plus a 6-digit visual
-//!   confirmation code (SAS). Neither `sk_new` nor `poll_secret` leaves the new device's RAM.
-//!   Registered smartphone scans the PC monitor, confirms the 6-digit SAS, provisions per-device
-//!   tokens, encrypts the entire bundle under `X25519(sk_reg, pk_new)` + `AES-256-GCM-SIV`, and
-//!   posts ONLY the ciphertext + `pk_reg` to `/v1/admin/pairing/approvals`.
+//! - **Mode B (Reverse-QR Approval for camera-less desktop PCs)**: New device offline-generates
+//!   `(sk_new, pk_new)` + `poll_secret` and displays `pastracker://approve?v=1&...` + 6-digit SAS.
+//!   Registered smartphone scans the PC monitor, confirms the 6-digit SAS, mints tokens, and uploads
+//!   ONLY the X25519 ciphertext + `pk_reg` for one-time polling.
 
 use aes_gcm_siv::aead::{Aead, KeyInit, Payload};
 use aes_gcm_siv::{Aes256GcmSiv, Nonce};
@@ -33,9 +34,9 @@ use zeroize::Zeroize;
 use crate::crypto::{pad_utf8_bucket, unpad_utf8_bucket, E2eeKeyring};
 use crate::sync::normalize_cloud_base_url;
 
-pub const PAIRING_PROTOCOL_VERSION: u8 = 1;
-const INVITE_HKDF_SALT: &[u8] = b"pastracker-pair-invite-v1";
-const INVITE_AAD: &[u8] = b"v1:pair_invite:bundle";
+pub const PAIRING_BUNDLE_VERSION: u8 = 1;
+pub const INVITE_URI_VERSION: u8 = 2;
+pub const APPROVE_URI_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairingCfMonitorBundle {
@@ -77,7 +78,6 @@ pub struct ParsedInviteUri {
     pub base_url: String,
     pub session_id: String,
     pub claim_secret: String,
-    pub pair_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +98,18 @@ pub enum ParsedPairingUri {
     Approval(ParsedApprovalUri),
 }
 
+/// Ephemeral X25519 + polling secret generated on the joining device after scanning a Mode A invite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteJoinSession {
+    pub session_id: String,
+    pub poll_secret: String,
+    pub poll_hash: String,
+    pub secret_key_b64: String,
+    pub public_key_b64: String,
+    pub confirmation_code: String,
+}
+
+/// Ephemeral X25519 + polling secret + offline QR generated on the joining device in Mode B.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingApprovalSession {
     pub session_id: String,
@@ -175,116 +187,57 @@ pub fn compute_poll_hash(poll_secret: &str) -> String {
 }
 
 // =========================================================================
-// Mode A: Registered Device -> New Device (Invite QR / 1-line Pairing Code)
+// Mode A: Registered Device -> New Device (Two-Step Invite QR / 1-line Code)
 // =========================================================================
-
-pub fn generate_invite_key() -> String {
-    random_b64url(32)
-}
-
-pub fn encrypt_invite_bundle(
-    pair_key_b64: &str,
-    bundle: &PairingSecretBundle,
-) -> Result<String, String> {
-    let _ = E2eeKeyring::from_secret(&bundle.e2ee_master_key)?;
-    let mut raw_key = decode_exact_32(pair_key_b64, "ペアリング鍵")?;
-    let hk = Hkdf::<Sha256>::new(Some(INVITE_HKDF_SALT), &raw_key);
-    raw_key.zeroize();
-
-    let mut k_enc = [0u8; 32];
-    let mut nonce_bytes = [0u8; 12];
-    hk.expand(b"pastracker/pair/invite/v1/aead", &mut k_enc)
-        .map_err(|_| "hkdf expand aead failed".to_string())?;
-    hk.expand(b"pastracker/pair/invite/v1/nonce", &mut nonce_bytes)
-        .map_err(|_| "hkdf expand nonce failed".to_string())?;
-
-    let json = serde_json::to_string(bundle).map_err(|e| format!("バンドルシリアライズ失敗: {e}"))?;
-    let padded = pad_utf8_bucket(json.as_bytes());
-    let cipher = Aes256GcmSiv::new_from_slice(&k_enc)
-        .map_err(|_| "invalid invite AEAD key".to_string())?;
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &padded,
-                aad: INVITE_AAD,
-            },
-        )
-        .map_err(|_| "ペアリングバンドルの暗号化に失敗しました。".to_string())?;
-    k_enc.zeroize();
-    nonce_bytes.zeroize();
-
-    Ok(URL_SAFE_NO_PAD.encode(ct))
-}
-
-pub fn decrypt_invite_bundle(
-    pair_key_b64: &str,
-    enc_bundle_b64: &str,
-) -> Result<PairingSecretBundle, String> {
-    let mut raw_key = decode_exact_32(pair_key_b64, "ペアリング鍵")?;
-    let ct = URL_SAFE_NO_PAD
-        .decode(enc_bundle_b64.trim())
-        .map_err(|_| "暗号化バンドルの形式が不正です。".to_string())?;
-    if ct.len() < 17 {
-        raw_key.zeroize();
-        return Err("暗号化バンドルが破損しています。".to_string());
-    }
-
-    let hk = Hkdf::<Sha256>::new(Some(INVITE_HKDF_SALT), &raw_key);
-    raw_key.zeroize();
-
-    let mut k_enc = [0u8; 32];
-    let mut nonce_bytes = [0u8; 12];
-    hk.expand(b"pastracker/pair/invite/v1/aead", &mut k_enc)
-        .map_err(|_| "hkdf expand aead failed".to_string())?;
-    hk.expand(b"pastracker/pair/invite/v1/nonce", &mut nonce_bytes)
-        .map_err(|_| "hkdf expand nonce failed".to_string())?;
-
-    let cipher = Aes256GcmSiv::new_from_slice(&k_enc)
-        .map_err(|_| "invalid invite AEAD key".to_string())?;
-    let plain = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &ct,
-                aad: INVITE_AAD,
-            },
-        )
-        .map_err(|_| "ペアリングデータの復号に失敗しました（鍵が一致しないか改ざんされています）。".to_string())?;
-    k_enc.zeroize();
-    nonce_bytes.zeroize();
-
-    let raw = unpad_utf8_bucket(&plain)?;
-    let bundle: PairingSecretBundle =
-        serde_json::from_slice(raw).map_err(|e| format!("ペアリングデータの解析に失敗しました: {e}"))?;
-    let _ = E2eeKeyring::from_secret(&bundle.e2ee_master_key)?;
-    Ok(bundle)
-}
 
 pub fn build_invite_uri(
     base_url: &str,
     session_id: &str,
     claim_secret: &str,
-    pair_key_b64: &str,
 ) -> Result<String, String> {
     let norm = normalize_cloud_base_url(base_url)
         .ok_or_else(|| "有効なクラウド API URL（https://...）を設定してください。".to_string())?;
     let sid = session_id.trim();
     let sec = claim_secret.trim();
-    let key = pair_key_b64.trim();
     if !is_valid_token_chars(sid, 12, 48) || !is_valid_token_chars(sec, 24, 64) {
         return Err("ペアリングセッション情報が不正です。".to_string());
     }
-    let _ = decode_exact_32(key, "ペアリング鍵")?;
 
     let mut u = Url::parse("pastracker://pair").map_err(|e| e.to_string())?;
     u.query_pairs_mut()
-        .append_pair("v", &PAIRING_PROTOCOL_VERSION.to_string())
+        .append_pair("v", &INVITE_URI_VERSION.to_string())
         .append_pair("u", &norm)
         .append_pair("s", sid)
-        .append_pair("c", sec)
-        .append_pair("k", key);
+        .append_pair("c", sec);
     Ok(u.into())
+}
+
+/// Called on the joining device immediately after scanning/pasting a Mode A invite URI.
+pub fn create_invite_join_session(session_id: &str) -> Result<InviteJoinSession, String> {
+    let sid = session_id.trim();
+    if !is_valid_token_chars(sid, 12, 48) {
+        return Err("セッション ID が不正です。".to_string());
+    }
+    let poll_secret = random_b64url(24);
+    let poll_hash = compute_poll_hash(&poll_secret);
+
+    let mut sk_raw = random_bytes_32();
+    let secret = StaticSecret::from(sk_raw);
+    let public = PublicKey::from(&secret);
+    let secret_key_b64 = URL_SAFE_NO_PAD.encode(secret.to_bytes());
+    let public_key_b64 = URL_SAFE_NO_PAD.encode(public.as_bytes());
+    sk_raw.zeroize();
+
+    let confirmation_code = compute_confirmation_code(sid, &public_key_b64);
+
+    Ok(InviteJoinSession {
+        session_id: sid.to_string(),
+        poll_secret,
+        poll_hash,
+        secret_key_b64,
+        public_key_b64,
+        confirmation_code,
+    })
 }
 
 // =========================================================================
@@ -322,24 +275,14 @@ pub fn create_approval_request(
     };
 
     let session_id = random_b64url(12); // 16 chars
-    let poll_secret = random_b64url(24); // 32 chars
-    let poll_hash = compute_poll_hash(&poll_secret); // 22 chars
-
-    let mut sk_raw = random_bytes_32();
-    let secret = StaticSecret::from(sk_raw);
-    let public = PublicKey::from(&secret);
-    let secret_key_b64 = URL_SAFE_NO_PAD.encode(secret.to_bytes());
-    let public_key_b64 = URL_SAFE_NO_PAD.encode(public.as_bytes());
-    sk_raw.zeroize();
-
-    let confirmation_code = compute_confirmation_code(&session_id, &public_key_b64);
+    let join = create_invite_join_session(&session_id)?;
 
     let mut u = Url::parse("pastracker://approve").map_err(|e| e.to_string())?;
     u.query_pairs_mut()
-        .append_pair("v", &PAIRING_PROTOCOL_VERSION.to_string())
-        .append_pair("s", &session_id)
-        .append_pair("p", &public_key_b64)
-        .append_pair("h", &poll_hash)
+        .append_pair("v", &APPROVE_URI_VERSION.to_string())
+        .append_pair("s", &join.session_id)
+        .append_pair("p", &join.public_key_b64)
+        .append_pair("h", &join.poll_hash)
         .append_pair("sid", sid)
         .append_pair("os", norm_os)
         .append_pair("n", &clean_name);
@@ -348,17 +291,21 @@ pub fn create_approval_request(
     let qr_matrix = generate_qr_matrix(&qr_uri)?;
 
     Ok(PendingApprovalSession {
-        session_id,
-        poll_secret,
-        poll_hash,
-        secret_key_b64,
-        public_key_b64,
-        confirmation_code,
+        session_id: join.session_id,
+        poll_secret: join.poll_secret,
+        poll_hash: join.poll_hash,
+        secret_key_b64: join.secret_key_b64,
+        public_key_b64: join.public_key_b64,
+        confirmation_code: join.confirmation_code,
         qr_uri,
         qr_svg,
         qr_matrix,
     })
 }
+
+// =========================================================================
+// Shared X25519 ECDH + HKDF-SHA256 + AES-256-GCM-SIV Approval Envelope
+// =========================================================================
 
 fn derive_ecdh_aead_material(
     session_id: &str,
@@ -497,8 +444,8 @@ pub fn parse_pairing_uri(raw: &str) -> Result<ParsedPairingUri, String> {
     if trimmed.is_empty() {
         return Err("ペアリングコードが空です。".to_string());
     }
-    let parsed =
-        Url::parse(trimmed).map_err(|_| "Pastracker のペアリングコード形式（pastracker://...）ではありません。".to_string())?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| "Pastracker のペアリングコード形式（pastracker://...）ではありません。".to_string())?;
     if !parsed.scheme().eq_ignore_ascii_case("pastracker") {
         return Err("pastracker:// で始まるペアリングコードを指定してください。".to_string());
     }
@@ -509,36 +456,38 @@ pub fn parse_pairing_uri(raw: &str) -> Result<ParsedPairingUri, String> {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
     };
-
     let version = get_param("v").unwrap_or_default();
-    if version != PAIRING_PROTOCOL_VERSION.to_string() {
-        return Err("未対応のペアリングコードバージョンです。アプリを最新版に更新してください。".to_string());
-    }
 
     match host.as_str() {
         "pair" => {
+            if version != INVITE_URI_VERSION.to_string() {
+                return Err(
+                    "ペアリングコードのバージョンが一致しません。両端末を最新版に更新して再発行してください。"
+                        .to_string(),
+                );
+            }
             let raw_url = get_param("u").ok_or("接続先 API URL が欠落しています。")?;
             let base_url = normalize_cloud_base_url(&raw_url)
                 .ok_or("ペアリングコード内の API URL が不正です。")?;
             let session_id = get_param("s").ok_or("セッション ID が欠落しています。")?;
             let claim_secret = get_param("c").ok_or("認証シークレットが欠落しています。")?;
-            let pair_key = get_param("k").ok_or("復号鍵が欠落しています。")?;
 
             if !is_valid_token_chars(&session_id, 12, 48)
                 || !is_valid_token_chars(&claim_secret, 24, 64)
             {
                 return Err("ペアリングコードのトークン形式が不正です。".to_string());
             }
-            let _ = decode_exact_32(&pair_key, "ペアリング鍵")?;
 
             Ok(ParsedPairingUri::Invite(ParsedInviteUri {
                 base_url,
                 session_id,
                 claim_secret,
-                pair_key,
             }))
         }
         "approve" => {
+            if version != APPROVE_URI_VERSION.to_string() {
+                return Err("未対応の承認 QR コードバージョンです。アプリを最新版に更新してください。".to_string());
+            }
             let session_id = get_param("s").ok_or("セッション ID が欠落しています。")?;
             let peer_public_key = get_param("p").ok_or("公開鍵が欠落しています。")?;
             let poll_hash = get_param("h").ok_or("ポーリングハッシュが欠落しています。")?;
@@ -668,39 +617,15 @@ mod tests {
     use crate::sync::SansIoSync;
 
     #[test]
-    fn mode_a_invite_crypto_uri_and_qr_roundtrip() {
-        let mk = E2eeKeyring::generate_master_key();
-        let bundle = PairingSecretBundle {
-            v: PAIRING_PROTOCOL_VERSION,
-            e2ee_master_key: mk.clone(),
-            ingest_token: None,
-            app_sync_token: None,
-            day_cutoff_hour: Some(5),
-            cf_monitor: Some(PairingCfMonitorBundle {
-                account_id: "0123456789abcdef0123456789abcdef".into(),
-                api_token: Some("cf-secret-token-xyz".into()),
-                d1_database_id: Some("db-uuid".into()),
-                r2_bucket_name: Some("pastracker-archive".into()),
-                worker_script_name: Some("pastracker-api".into()),
-                billable_enabled: true,
-            }),
-        };
-
-        let pair_key = generate_invite_key();
-        let enc = encrypt_invite_bundle(&pair_key, &bundle).unwrap();
-        // Ciphertext never leaks plaintext secrets
-        assert!(!enc.contains(&mk));
-        assert!(!enc.contains("cf-secret-token-xyz"));
-
+    fn mode_a_two_step_invite_qr_sas_and_ecdh_roundtrip() {
         let uri = build_invite_uri(
             "https://pastracker.example.workers.dev/",
             "InviteSession001",
             "ClaimSecret0123456789abcdefghijk",
-            &pair_key,
         )
         .unwrap();
-        assert!(uri.starts_with("pastracker://pair?"));
-        assert!(uri.len() < 220, "QR payload should stay compact, got {}", uri.len());
+        assert!(uri.starts_with("pastracker://pair?v=2&"));
+        assert!(uri.len() < 150, "Two-step invite QR should be super compact, got {}", uri.len());
 
         // Render QR matrix -> upscale to grayscale image -> decode offline with rqrr
         let matrix = generate_qr_matrix(&uri).unwrap();
@@ -732,16 +657,45 @@ mod tests {
         };
         assert_eq!(parsed.base_url, "https://pastracker.example.workers.dev");
         assert_eq!(parsed.session_id, "InviteSession001");
-        assert_eq!(parsed.pair_key, pair_key);
 
-        let decrypted = decrypt_invite_bundle(&parsed.pair_key, &enc).unwrap();
+        // Joining device generates ephemeral X25519 + poll_secret + 6-digit SAS
+        let join = create_invite_join_session(&parsed.session_id).unwrap();
+        assert_eq!(
+            compute_confirmation_code(&parsed.session_id, &join.public_key_b64),
+            join.confirmation_code
+        );
+
+        // Registered device approves & ECDH-encrypts tokens + E2EE key + optional settings
+        let mk = E2eeKeyring::generate_master_key();
+        let bundle = PairingSecretBundle {
+            v: PAIRING_BUNDLE_VERSION,
+            e2ee_master_key: mk.clone(),
+            ingest_token: Some("pst_ing_abc123.secret_ingest_value_0123456789".into()),
+            app_sync_token: Some("pst_app_def456.secret_appsync_value_0123456789".into()),
+            day_cutoff_hour: Some(5),
+            cf_monitor: Some(PairingCfMonitorBundle {
+                account_id: "0123456789abcdef0123456789abcdef".into(),
+                api_token: Some("cf-secret-token-xyz".into()),
+                d1_database_id: Some("db-uuid".into()),
+                r2_bucket_name: Some("pastracker-archive".into()),
+                worker_script_name: Some("pastracker-api".into()),
+                billable_enabled: true,
+            }),
+        };
+        let encrypted =
+            encrypt_approval_bundle(&parsed.session_id, &join.public_key_b64, &bundle).unwrap();
+        assert!(!encrypted.enc_bundle.contains(&mk));
+        assert!(!encrypted.enc_bundle.contains("cf-secret-token-xyz"));
+
+        let decrypted = decrypt_approval_bundle(
+            &join.session_id,
+            &join.secret_key_b64,
+            &encrypted.peer_public_key,
+            &encrypted.enc_bundle,
+        )
+        .unwrap();
         assert_eq!(decrypted, bundle);
 
-        // Wrong pair key must reject authentication
-        let wrong_key = generate_invite_key();
-        assert!(decrypt_invite_bundle(&wrong_key, &enc).is_err());
-
-        // SVG output contains valid root tag
         let svg = generate_qr_svg(&uri).unwrap();
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
     }
@@ -770,7 +724,7 @@ mod tests {
 
         let mk = E2eeKeyring::generate_master_key();
         let bundle = PairingSecretBundle {
-            v: PAIRING_PROTOCOL_VERSION,
+            v: PAIRING_BUNDLE_VERSION,
             e2ee_master_key: mk,
             ingest_token: Some("pst_ing_abc123.secret_ingest_value_0123456789".into()),
             app_sync_token: Some("pst_app_def456.secret_appsync_value_0123456789".into()),
@@ -837,7 +791,6 @@ mod tests {
                 },
             )
             .unwrap();
-        // Simulate a prior uncommitted batch assignment and old pull cursor
         let old_batch = SansIoSync::prepare_ingest_batch(
             &store,
             &old_ring,
@@ -862,7 +815,6 @@ mod tests {
         assert_eq!(store.get_kv("last_pull_batch_seq").unwrap().as_deref(), Some("0"));
         assert_eq!(store.get_kv("last_pull_meta_seq").unwrap().as_deref(), Some("0"));
 
-        // Re-preparing yields a brand-new batch ID encrypted under `shared_ring`
         let new_batch = SansIoSync::prepare_ingest_batch(
             &store,
             &shared_ring,

@@ -20,14 +20,36 @@ internal data class PairingInviteModel(
     val qrWidth: Int,
     val qrModules: String,
     val expiresAt: Long,
-    val includesCutoffHour: Boolean,
-    val includesCfMonitor: Boolean,
+)
+
+internal data class PendingInvitePeerModel(
+    val deviceId: String,
+    val deviceName: String,
+    val os: String,
+    val osVersion: String?,
+    val deviceType: String,
+    val sourceId: String,
+    val sourceType: String,
+    val sourceName: String?,
+    val peerPublicKey: String,
+    val confirmationCode: String,
 )
 
 internal data class PairingSessionStatusModel(
     val sessionId: String,
     val status: String,
     val claimedDeviceName: String?,
+    val pendingRequest: PendingInvitePeerModel?,
+)
+
+internal data class ActiveInviteJoinWaitModel(
+    val baseUrl: String,
+    val sessionId: String,
+    val pollSecret: String,
+    val secretKeyB64: String,
+    val confirmationCode: String,
+    val deviceName: String,
+    val expiresAt: Long,
 )
 
 internal data class ParsedApprovalModel(
@@ -125,8 +147,14 @@ internal object DevicePairingClient {
                 "このペアリングコードはすでに使用済みです。新しく発行してください。"
             "PAIRING_EXPIRED" ->
                 "ペアリングコードの有効期限が切れました。新しく発行してください。"
+            "PAIRING_REJECTED" ->
+                "登録済み端末側で連携リクエストが拒否されました。"
+            "PAIRING_UPGRADE_REQUIRED" ->
+                "同期 API が最新の二段階承認方式に更新されています。アプリも最新版に更新してください。"
             "SESSION_ALREADY_EXISTS" ->
                 "この承認リクエストはすでに処理済みです。"
+            "INVALID_SESSION_STATE" ->
+                "このセッションはすでに承認・拒否または完了しています。"
             "CANNOT_REVOKE_CURRENT_DEVICE" ->
                 "操作中の端末自身の連携は解除できません。別の登録済み端末から実行してください。"
             "LAST_APP_SYNC_TOKEN" ->
@@ -153,25 +181,22 @@ internal object DevicePairingClient {
         context: Context,
         includeCutoffHour: Boolean,
         includeCfMonitor: Boolean,
-        ingestToken: String? = null,
-        appSyncToken: String? = null,
-    ): Triple<String, Boolean, Boolean> {
+        ingestToken: String,
+        appSyncToken: String,
+    ): String {
         val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
         val dbPath = PastrackerApplication.dbPath(context)
         val masterKey = CloudSyncWorker.loadOrInitMasterKey(context)
         val obj = JSONObject()
             .put("v", 1)
             .put("e2ee_master_key", masterKey)
-        if (!ingestToken.isNullOrBlank()) obj.put("ingest_token", ingestToken.trim())
-        if (!appSyncToken.isNullOrBlank()) obj.put("app_sync_token", appSyncToken.trim())
+            .put("ingest_token", ingestToken.trim())
+            .put("app_sync_token", appSyncToken.trim())
 
-        var includedCutoff = false
         if (includeCutoffHour) {
             obj.put("day_cutoff_hour", prefs.getInt("day_cutoff_hour", 4).coerceIn(0, 12))
-            includedCutoff = true
         }
 
-        var includedCf = false
         if (includeCfMonitor) {
             val cfToken = KeystoreVault.loadSecret(context, CloudSyncWorker.SECRET_CF_ANALYTICS_TOKEN)
                 ?.trim()?.takeIf { it.isNotEmpty() }
@@ -191,10 +216,64 @@ internal object DevicePairingClient {
                 cfg?.optString("worker_script_name", "")?.takeIf { it.isNotBlank() }
                     ?.let { cfObj.put("worker_script_name", it) }
                 obj.put("cf_monitor", cfObj)
-                includedCf = true
             }
         }
-        return Triple(obj.toString(), includedCutoff, includedCf)
+        return obj.toString()
+    }
+
+    private fun provisionAndEncryptForPeer(
+        context: Context,
+        baseUrl: String,
+        appToken: String,
+        sessionId: String,
+        peerPublicKey: String,
+        deviceId: String,
+        deviceName: String,
+        os: String,
+        osVersion: String?,
+        deviceType: String,
+        sourceId: String,
+        sourceType: String,
+        includeCutoffHour: Boolean,
+        includeCfMonitor: Boolean,
+    ): Triple<Long, String, String> {
+        val provBody = JSONObject()
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .put("os", os)
+            .put("device_type", deviceType)
+            .put("source_id", sourceId)
+            .put("source_type", sourceType)
+            .put("source_name", deviceName)
+            .put("issue_app_sync_token", true)
+            .apply { if (!osVersion.isNullOrBlank()) put("os_version", osVersion) }
+            .toString()
+        val provReq = Request.Builder()
+            .url("$baseUrl/v1/admin/devices/provision")
+            .header("Authorization", "Bearer $appToken")
+            .post(provBody.toRequestBody(JSON_MEDIA))
+            .build()
+        val provObj = httpClient.newCall(provReq).execute().use { resp ->
+            val respText = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { formatApiError(resp.code, respText) }
+            JSONObject(respText)
+        }
+        val sourceNo = provObj.getLong("source_no")
+        val newIngest = provObj.getString("ingest_token")
+        val newAppSync = provObj.getString("app_sync_token")
+
+        val bundleJson = buildSecretBundleJson(
+            context = context,
+            includeCutoffHour = includeCutoffHour,
+            includeCfMonitor = includeCfMonitor,
+            ingestToken = newIngest,
+            appSyncToken = newAppSync,
+        )
+        val enc = JSONObject(
+            NativeBridge.nativeEncryptApprovalBundleJson(sessionId, peerPublicKey, bundleJson),
+        )
+        check(enc.optBoolean("ok", false)) { enc.optString("error", "承認バンドルの暗号化に失敗しました。") }
+        return Triple(sourceNo, enc.getString("peer_public_key"), enc.getString("enc_bundle"))
     }
 
     private fun applyPairedCredentials(
@@ -277,26 +356,10 @@ internal object DevicePairingClient {
         return obj.getJSONObject("parsed")
     }
 
-    fun createPairingInvite(
-        context: Context,
-        includeCutoffHour: Boolean,
-        includeCfMonitor: Boolean,
-    ): PairingInviteModel {
+    /** Mode A Step 1: Open an empty invite slot (ZERO secrets uploaded before owner confirms). */
+    fun createPairingInvite(context: Context): PairingInviteModel {
         val (_, baseUrl, appToken) = requireConfiguredAdmin(context)
-        val (bundleJson, hasCutoff, hasCf) = buildSecretBundleJson(
-            context,
-            includeCutoffHour = includeCutoffHour,
-            includeCfMonitor = includeCfMonitor,
-        )
-        val prep = JSONObject(NativeBridge.nativePrepareInviteBundleJson(bundleJson))
-        check(prep.optBoolean("ok", false)) { prep.optString("error", "招待暗号化に失敗しました。") }
-        val pairKey = prep.getString("pair_key")
-        val encBundle = prep.getString("enc_bundle")
-
-        val body = JSONObject()
-            .put("enc_bundle", encBundle)
-            .put("ttl_sec", 600)
-            .toString()
+        val body = JSONObject().put("ttl_sec", 600).toString()
         val req = Request.Builder()
             .url("$baseUrl/v1/admin/pairing/invites")
             .header("Authorization", "Bearer $appToken")
@@ -313,7 +376,7 @@ internal object DevicePairingClient {
         val expiresAt = respObj.getLong("expires_at")
 
         val built = JSONObject(
-            NativeBridge.nativeBuildInviteUriJson(baseUrl, sessionId, claimSecret, pairKey),
+            NativeBridge.nativeBuildInviteUriJson(baseUrl, sessionId, claimSecret),
         )
         check(built.optBoolean("ok", false)) { built.optString("error", "QR コード生成に失敗しました。") }
 
@@ -323,8 +386,6 @@ internal object DevicePairingClient {
             qrWidth = built.getInt("qr_width"),
             qrModules = built.getString("qr_modules"),
             expiresAt = expiresAt,
-            includesCutoffHour = hasCutoff,
-            includesCfMonitor = hasCf,
         )
     }
 
@@ -341,32 +402,122 @@ internal object DevicePairingClient {
             check(resp.isSuccessful) { formatApiError(resp.code, respText) }
             JSONObject(respText)
         }
+        val sid = respObj.getString("session_id")
+        val pendingObj = respObj.optJSONObject("pending_request")
+        val pendingReq = if (pendingObj != null) {
+            val peerPk = pendingObj.getString("peer_public_key")
+            val sas = NativeBridge.nativeComputeConfirmationCode(sid, peerPk)
+            PendingInvitePeerModel(
+                deviceId = pendingObj.getString("device_id"),
+                deviceName = pendingObj.optString("device_name", "新しい端末"),
+                os = pendingObj.optString("os", "windows"),
+                osVersion = pendingObj.optString("os_version", "").takeIf { it.isNotBlank() },
+                deviceType = pendingObj.optString("device_type", "desktop"),
+                sourceId = pendingObj.getString("source_id"),
+                sourceType = pendingObj.optString("source_type", "windows_os"),
+                sourceName = pendingObj.optString("source_name", "").takeIf { it.isNotBlank() },
+                peerPublicKey = peerPk,
+                confirmationCode = sas,
+            )
+        } else {
+            null
+        }
         return PairingSessionStatusModel(
-            sessionId = respObj.getString("session_id"),
+            sessionId = sid,
             status = respObj.getString("status"),
             claimedDeviceName = respObj.optString("claimed_device_name", "").takeIf { it.isNotBlank() },
+            pendingRequest = pendingReq,
         )
     }
 
-    fun claimPairingInvite(
+    /** Mode A Step 3a: Owner approves incoming join request after verifying 6-digit SAS code. */
+    fun approveInviteSession(
+        context: Context,
+        sessionId: String,
+        peer: PendingInvitePeerModel,
+        includeCutoffHour: Boolean,
+        includeCfMonitor: Boolean,
+    ): String {
+        val (_, baseUrl, appToken) = requireConfiguredAdmin(context)
+        val (sourceNo, peerPubB64, encBundleB64) = provisionAndEncryptForPeer(
+            context = context,
+            baseUrl = baseUrl,
+            appToken = appToken,
+            sessionId = sessionId,
+            peerPublicKey = peer.peerPublicKey,
+            deviceId = peer.deviceId,
+            deviceName = peer.deviceName,
+            os = peer.os,
+            osVersion = peer.osVersion,
+            deviceType = peer.deviceType,
+            sourceId = peer.sourceId,
+            sourceType = peer.sourceType,
+            includeCutoffHour = includeCutoffHour,
+            includeCfMonitor = includeCfMonitor,
+        )
+        val encSid = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val body = JSONObject()
+            .put("peer_public_key", peerPubB64)
+            .put("enc_bundle", encBundleB64)
+            .put("device_name", peer.deviceName)
+            .put("source_no", sourceNo)
+            .toString()
+        val req = Request.Builder()
+            .url("$baseUrl/v1/admin/pairing/sessions/$encSid/approve")
+            .header("Authorization", "Bearer $appToken")
+            .post(body.toRequestBody(JSON_MEDIA))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val respText = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { formatApiError(resp.code, respText) }
+        }
+        return "「${peer.deviceName}」の追加を承認しました。相手端末が暗号化データを受信して同期を開始します。"
+    }
+
+    /** Mode A Step 3b: Owner rejects an unexpected/unauthorized join request. */
+    fun rejectInviteSession(context: Context, sessionId: String) {
+        val (_, baseUrl, appToken) = requireConfiguredAdmin(context)
+        val encSid = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val req = Request.Builder()
+            .url("$baseUrl/v1/admin/pairing/sessions/$encSid/reject")
+            .header("Authorization", "Bearer $appToken")
+            .post("".toRequestBody(JSON_MEDIA))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val respText = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { formatApiError(resp.code, respText) }
+        }
+    }
+
+    /** Mode A Step 2 (Joining Android): Submit join request and wait for owner's approval on PC/phone. */
+    fun submitInviteJoinRequest(
         context: Context,
         rawUri: String,
         deviceNameOverride: String? = null,
-    ): PairingApplyOutcome {
+    ): ActiveInviteJoinWaitModel {
         val parsed = parsePairingUri(rawUri)
         check(parsed.optString("kind") == "invite") {
-            "これは承認待ち端末の QR コードです。登録済み端末の「QRをスキャン」から承認してください。"
+            "これは承認待ち端末の QR コードです。登録済み端末の「PC画面のQRをスキャン承認」から読み取ってください。"
         }
         val baseUrl = parsed.getString("base_url")
         val sessionId = parsed.getString("session_id")
         val claimSecret = parsed.getString("claim_secret")
-        val pairKey = parsed.getString("pair_key")
+
+        val join = JSONObject(NativeBridge.nativeCreateInviteJoinSessionJson(sessionId))
+        check(join.optBoolean("ok", false)) { join.optString("error", "暗号セッションの生成に失敗しました。") }
+        val pollSecret = join.getString("poll_secret")
+        val pollHash = join.getString("poll_hash")
+        val secretKeyB64 = join.getString("secret_key_b64")
+        val publicKeyB64 = join.getString("public_key_b64")
+        val confirmationCode = join.getString("confirmation_code")
 
         val sourceId = PastrackerApplication.sourceId(context)
         val deviceName = deviceNameOverride?.trim()?.takeIf { it.isNotEmpty() } ?: defaultAndroidDeviceName()
         val body = JSONObject()
             .put("session_id", sessionId)
             .put("claim_secret", claimSecret)
+            .put("poll_hash", pollHash)
+            .put("peer_public_key", publicKeyB64)
             .put("device_id", "android-$sourceId")
             .put("device_name", deviceName)
             .put("os", "android")
@@ -378,26 +529,23 @@ internal object DevicePairingClient {
             .toString()
 
         val req = Request.Builder()
-            .url("$baseUrl/v1/pairing/claim")
+            .url("$baseUrl/v1/pairing/request")
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
-        val claimed = httpClient.newCall(req).execute().use { resp ->
+        val respObj = httpClient.newCall(req).execute().use { resp ->
             val respText = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { formatApiError(resp.code, respText) }
             JSONObject(respText)
         }
-        val dec = JSONObject(
-            NativeBridge.nativeDecryptInviteBundleJson(pairKey, claimed.getString("enc_bundle")),
-        )
-        check(dec.optBoolean("ok", false)) { dec.optString("error", "バンドルの復号に失敗しました。") }
 
-        return applyPairedCredentials(
-            context = context,
+        return ActiveInviteJoinWaitModel(
             baseUrl = baseUrl,
+            sessionId = sessionId,
+            pollSecret = pollSecret,
+            secretKeyB64 = secretKeyB64,
+            confirmationCode = confirmationCode,
             deviceName = deviceName,
-            ingestToken = claimed.getString("ingest_token"),
-            appSyncToken = claimed.getString("app_sync_token"),
-            bundleObj = dec.getJSONObject("bundle"),
+            expiresAt = respObj.optLong("expires_at", System.currentTimeMillis() + 180_000L),
         )
     }
 
@@ -423,16 +571,20 @@ internal object DevicePairingClient {
         )
     }
 
-    fun pollApprovalWaitSession(
+    /** Unified polling for BOTH Mode A (after scanning invite QR) and Mode B (reverse QR). */
+    fun pollForApproval(
         context: Context,
         rawEndpoint: String,
-        session: PendingApprovalSessionModel,
+        sessionId: String,
+        pollSecret: String,
+        secretKeyB64: String,
+        deviceName: String,
     ): ApprovalPollOutcome {
         val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint.trim())
         require(baseUrl.isNotEmpty()) { "有効なクラウド API URL（https://...）を入力してください。" }
         val body = JSONObject()
-            .put("session_id", session.sessionId)
-            .put("poll_secret", session.pollSecret)
+            .put("session_id", sessionId)
+            .put("poll_secret", pollSecret)
             .toString()
         val req = Request.Builder()
             .url("$baseUrl/v1/pairing/poll")
@@ -446,13 +598,14 @@ internal object DevicePairingClient {
         check(code == 200) { formatApiError(code, text) }
 
         val obj = JSONObject(text)
-        if (obj.optString("status") != "approved") {
-            return ApprovalPollOutcome("pending", null)
+        val status = obj.optString("status", "pending")
+        if (status != "approved") {
+            return ApprovalPollOutcome(status, null)
         }
         val dec = JSONObject(
             NativeBridge.nativeDecryptApprovalBundleJson(
-                session.sessionId,
-                session.secretKeyB64,
+                sessionId,
+                secretKeyB64,
                 obj.getString("peer_public_key"),
                 obj.getString("enc_bundle"),
             ),
@@ -467,7 +620,7 @@ internal object DevicePairingClient {
         val applied = applyPairedCredentials(
             context = context,
             baseUrl = baseUrl,
-            deviceName = session.deviceName,
+            deviceName = deviceName,
             ingestToken = ingestToken,
             appSyncToken = appSyncToken,
             bundleObj = bundleObj,
@@ -475,6 +628,7 @@ internal object DevicePairingClient {
         return ApprovalPollOutcome("approved", applied)
     }
 
+    /** Mode B Approver: Registered Android scans a camera-less Windows PC's offline QR and approves. */
     fun approvePairingRequest(
         context: Context,
         approval: ParsedApprovalModel,
@@ -486,54 +640,28 @@ internal object DevicePairingClient {
         val sourceType = if (approval.os == "android") "android_usage" else "windows_os"
         val deviceId = "${approval.os}-${approval.sourceId}"
 
-        // 1. Provision dedicated tokens for the new device
-        val provBody = JSONObject()
-            .put("device_id", deviceId)
-            .put("device_name", approval.deviceName)
-            .put("os", approval.os)
-            .put("device_type", deviceType)
-            .put("source_id", approval.sourceId)
-            .put("source_type", sourceType)
-            .put("source_name", approval.deviceName)
-            .put("issue_app_sync_token", true)
-            .toString()
-        val provReq = Request.Builder()
-            .url("$baseUrl/v1/admin/devices/provision")
-            .header("Authorization", "Bearer $appToken")
-            .post(provBody.toRequestBody(JSON_MEDIA))
-            .build()
-        val provObj = httpClient.newCall(provReq).execute().use { resp ->
-            val respText = resp.body?.string().orEmpty()
-            check(resp.isSuccessful) { formatApiError(resp.code, respText) }
-            JSONObject(respText)
-        }
-        val sourceNo = provObj.getLong("source_no")
-        val newIngest = provObj.getString("ingest_token")
-        val newAppSync = provObj.getString("app_sync_token")
-
-        // 2. End-to-end encrypt tokens + E2EE key + optional settings under X25519(sk_reg, pk_new)
-        val (bundleJson, _, _) = buildSecretBundleJson(
+        val (sourceNo, peerPubB64, encBundleB64) = provisionAndEncryptForPeer(
             context = context,
+            baseUrl = baseUrl,
+            appToken = appToken,
+            sessionId = approval.sessionId,
+            peerPublicKey = approval.peerPublicKey,
+            deviceId = deviceId,
+            deviceName = approval.deviceName,
+            os = approval.os,
+            osVersion = null,
+            deviceType = deviceType,
+            sourceId = approval.sourceId,
+            sourceType = sourceType,
             includeCutoffHour = includeCutoffHour,
             includeCfMonitor = includeCfMonitor,
-            ingestToken = newIngest,
-            appSyncToken = newAppSync,
         )
-        val enc = JSONObject(
-            NativeBridge.nativeEncryptApprovalBundleJson(
-                approval.sessionId,
-                approval.peerPublicKey,
-                bundleJson,
-            ),
-        )
-        check(enc.optBoolean("ok", false)) { enc.optString("error", "承認バンドルの暗号化に失敗しました。") }
 
-        // 3. Upload opaque ciphertext + ephemeral pk_reg for single-use polling
         val apprBody = JSONObject()
             .put("session_id", approval.sessionId)
             .put("poll_hash", approval.pollHash)
-            .put("peer_public_key", enc.getString("peer_public_key"))
-            .put("enc_bundle", enc.getString("enc_bundle"))
+            .put("peer_public_key", peerPubB64)
+            .put("enc_bundle", encBundleB64)
             .put("device_name", approval.deviceName)
             .put("source_no", sourceNo)
             .put("ttl_sec", 300)
