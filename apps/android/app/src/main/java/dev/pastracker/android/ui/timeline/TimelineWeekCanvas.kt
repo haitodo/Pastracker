@@ -2,54 +2,65 @@ package dev.pastracker.android.ui.timeline
 
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.components.AppEntityBadge
@@ -61,6 +72,10 @@ import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.mixColor
 import dev.pastracker.android.ui.theme.parseHexColor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.IdentityHashMap
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -69,6 +84,36 @@ private val WEEK_GUTTER_DP = 44.dp
 private val WEEK_STAGE_TOP_PAD_DP = 10.dp
 private val WEEK_STAGE_BOTTOM_PAD_DP = 20.dp
 private val WEEK_MIN_COL_DP = 52.dp
+private val WEEK_PINCH_MIN_SPAN_DP = 24.dp
+
+private fun weekLayoutOptionsFor(dpPerHour: Float): LayoutOptions {
+    val t = ((dpPerHour - 30f) / 20f).coerceIn(0f, 1f)
+    return LayoutOptions(
+        minActivityHeightDp = 16f + t * 4f,
+        minBreakHeightDp = 9f + t * 2f,
+        verticalGapDp = 2f + t * 1f,
+        maxLanes = 2,
+        preferExactHeightBeforeSplit = true,
+    )
+}
+
+private data class WeekDayVisibleBlocks(
+    val dayIndex: Int,
+    val visibleStartMs: Long,
+    val visibleEndMs: Long,
+    val blocks: List<DisplayTimelineBlock>,
+)
+
+private data class WeekFlatBlockItem(
+    val dayIndex: Int,
+    val display: DisplayTimelineBlock,
+)
+
+private data class WeekBlockPlacement(
+    val placeable: Placeable,
+    val x: Int,
+    val y: Int,
+)
 
 @Composable
 internal fun TimelineWeekCanvas(
@@ -90,17 +135,18 @@ internal fun TimelineWeekCanvas(
 ) {
     val colors = LocalPastrackerColors.current
     val density = LocalDensity.current
-    val verticalScroll = rememberScrollState()
+    val layoutDirection = LocalLayoutDirection.current
+    val scope = rememberCoroutineScope()
     val horizontalScroll = rememberScrollState()
 
-    var viewportHeightPx by remember { mutableFloatStateOf(0f) }
-    var isPinching by remember { mutableStateOf(false) }
-    var pinchActiveDp by remember { mutableFloatStateOf(WEEK_DEFAULT_DP_PER_HOUR) }
-    var pinchActiveScrollPx by remember { mutableFloatStateOf(0f) }
+    val initialDp = if (isFitMode) WEEK_DEFAULT_DP_PER_HOUR else TimelineLayout.clampDpPerHour(customDpPerHour, TimelineMode.WEEK)
+    val viewport = rememberTimelineViewportState(initialDpPerHour = initialDp, mode = TimelineMode.WEEK)
+
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    var committedDpPerHour by remember { mutableFloatStateOf(initialDp) }
     var showZoomBadge by remember { mutableStateOf(false) }
-    var handledCommandId by remember { mutableStateOf(0) }
-    var pendingAnchorScroll by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var pendingScrollSeq by remember { mutableStateOf(0) }
+    var zoomBadgeTick by remember { mutableIntStateOf(0) }
+    var handledCommandId by remember { mutableIntStateOf(0) }
 
     val hourRange = remember(trimToActive, data.days, data.asOfMs, showIdle) {
         if (!trimToActive) {
@@ -121,6 +167,7 @@ internal fun TimelineWeekCanvas(
     val visibleStartRelMs = hourRange.startHourOffset * 3_600_000L
     val visibleEndRelMs = hourRange.endHourOffset * 3_600_000L
 
+    val viewportHeightPx = viewport.viewportHeightPx
     val viewportHeightDp = if (viewportHeightPx > 0f) viewportHeightPx / density.density else 480f
     val fitDpPerHour = remember(viewportHeightDp, visibleHours) {
         TimelineLayout.computeFitDpPerHour(
@@ -134,51 +181,80 @@ internal fun TimelineWeekCanvas(
     val effectiveDpPerHour = remember(isFitMode, fitDpPerHour, customDpPerHour) {
         if (isFitMode) fitDpPerHour else TimelineLayout.clampDpPerHour(customDpPerHour, TimelineMode.WEEK)
     }
-    val dpPerMin = effectiveDpPerHour / 60f
-    val baseStageHeightDp = visibleHours * effectiveDpPerHour
 
-    LaunchedEffect(effectiveDpPerHour) {
-        onEffectiveScaleChange(effectiveDpPerHour)
+    val topPadPx = with(density) { WEEK_STAGE_TOP_PAD_DP.toPx() }
+    val bottomPadPx = with(density) { WEEK_STAGE_BOTTOM_PAD_DP.toPx() }
+    val minPinchSpanPx = with(density) { WEEK_PINCH_MIN_SPAN_DP.toPx() }
+
+    LaunchedEffect(effectiveDpPerHour, visibleHours) {
+        if (!viewport.isPinching) {
+            if (abs(viewport.dpPerHour - effectiveDpPerHour) > 0.01f) {
+                viewport.syncExternalScale(
+                    newDpPerHour = effectiveDpPerHour,
+                    visibleHours = visibleHours,
+                    topPadPx = topPadPx,
+                    bottomPadPx = bottomPadPx,
+                    density = density.density,
+                )
+            }
+            committedDpPerHour = effectiveDpPerHour
+            onEffectiveScaleChange(effectiveDpPerHour)
+        }
     }
 
     val dayHeaderApps = remember(data.days) {
         data.days.map { day -> TimelineLayout.computeDayTopApps(day.blocks, limit = 3) }
     }
 
-    val dayColumns = remember(data.days, data.asOfMs, visibleStartRelMs, visibleEndRelMs, showIdle, effectiveDpPerHour, mutedCategories) {
-        val minActH = if (effectiveDpPerHour < 38f) 16f else 20f
-        val minBrkH = if (effectiveDpPerHour < 38f) 9f else 11f
-        data.days.map { day ->
+    // Freeze block consolidation & card density while pinching so all 7 day columns scale at
+    // 60/120fps with zero card recomposition, then refine once fingers lift.
+    val weekDayBlocks = remember(data.days, visibleStartRelMs, visibleEndRelMs, showIdle, committedDpPerHour, mutedCategories) {
+        data.days.mapIndexed { idx, day ->
             val visStart = day.startAt + visibleStartRelMs
             val visEnd = day.startAt + visibleEndRelMs
             val rawBlocks = day.blocks.filter { showIdle || it.kind == "activity" }
-            val displayBlocks = TimelineLayout.consolidateTimelineBlocks(
+            val consolidated = TimelineLayout.consolidateTimelineBlocks(
                 blocks = rawBlocks,
-                dpPerHour = effectiveDpPerHour,
+                dpPerHour = committedDpPerHour,
                 mode = TimelineMode.WEEK,
                 mutedCategories = mutedCategories,
             )
-            val positioned = TimelineLayout.layoutTimelineBlocks(
-                blocks = displayBlocks,
+            val visible = consolidated
+                .filter { it.endAt > visStart && it.startAt < visEnd }
+                .sortedWith(
+                    compareBy<DisplayTimelineBlock> { it.startAt }
+                        .thenByDescending { it.endAt - it.startAt },
+                )
+            WeekDayVisibleBlocks(
+                dayIndex = idx,
                 visibleStartMs = visStart,
                 visibleEndMs = visEnd,
-                dpPerHour = effectiveDpPerHour,
-                options = LayoutOptions(
-                    minActivityHeightDp = minActH,
-                    minBreakHeightDp = minBrkH,
-                    verticalGapDp = if (effectiveDpPerHour < 38f) 2f else 3f,
-                    maxLanes = 2,
-                    preferExactHeightBeforeSplit = true,
-                ),
+                blocks = visible,
             )
-            val nowTop = if (day.isToday && data.asOfMs in visStart..visEnd) {
-                ((data.asOfMs - visStart) / 60_000.0).toFloat() * dpPerMin
-            } else null
-            Triple(day, displayBlocks, positioned to nowTop)
         }
     }
 
-    val allDisplayBlocks = remember(dayColumns) { dayColumns.flatMap { it.second } }
+    val allDisplayBlocks = remember(weekDayBlocks) {
+        weekDayBlocks.flatMap { it.blocks }
+    }
+
+    val committedPositionedMap = remember(weekDayBlocks, committedDpPerHour) {
+        val opts = weekLayoutOptionsFor(committedDpPerHour)
+        val map = IdentityHashMap<DisplayTimelineBlock, PositionedTimelineBlock>(allDisplayBlocks.size)
+        for (dayEntry in weekDayBlocks) {
+            val positioned = TimelineLayout.layoutTimelineBlocks(
+                blocks = dayEntry.blocks,
+                visibleStartMs = dayEntry.visibleStartMs,
+                visibleEndMs = dayEntry.visibleEndMs,
+                dpPerHour = committedDpPerHour,
+                options = opts,
+            )
+            for (pos in positioned) {
+                map[pos.display] = pos
+            }
+        }
+        map
+    }
 
     LaunchedEffect(allDisplayBlocks, selectedBlockKey, selectedSourceKeys) {
         if (selectedBlockKey != null) {
@@ -188,373 +264,667 @@ internal fun TimelineWeekCanvas(
         }
     }
 
-    val stageHeightDp = remember(baseStageHeightDp, dayColumns) {
-        var maxH = baseStageHeightDp
-        for (col in dayColumns) {
-            for (p in col.third.first) {
-                if (p.topDp + p.heightDp + 14f > maxH) maxH = p.topDp + p.heightDp + 14f
-            }
-        }
-        maxH
-    }
-
-    val gridMarks = remember(data.dayCutoffHour, hourRange, effectiveDpPerHour) {
-        TimelineLayout.computeTimeGridMarks(
-            dayCutoffHour = data.dayCutoffHour,
-            startHourOffset = hourRange.startHourOffset,
-            endHourOffset = hourRange.endHourOffset,
-            dpPerHour = effectiveDpPerHour,
-        )
-    }
-
-    val topPadPx = with(density) { WEEK_STAGE_TOP_PAD_DP.toPx() }
-    val bottomPadPx = with(density) { WEEK_STAGE_BOTTOM_PAD_DP.toPx() }
-
-    LaunchedEffect(pendingAnchorScroll, stageHeightDp) {
-        val target = pendingAnchorScroll?.second ?: return@LaunchedEffect
-        pendingAnchorScroll = null
-        if (target > verticalScroll.maxValue) {
-            withFrameNanos { }
-        }
-        verticalScroll.scrollTo(target.coerceIn(0, verticalScroll.maxValue))
-    }
-
     LaunchedEffect(zoomCommand?.id) {
         val cmd = zoomCommand ?: return@LaunchedEffect
         if (cmd.id == handledCommandId) return@LaunchedEffect
         handledCommandId = cmd.id
+        viewport.cancelActiveScroll()
+        val currentDp = viewport.dpPerHour
         val factor = when (cmd.kind) {
             ZoomCommandKind.IN -> 1.28f
             ZoomCommandKind.OUT -> 1f / 1.28f
-            ZoomCommandKind.RESET -> WEEK_DEFAULT_DP_PER_HOUR / effectiveDpPerHour
+            ZoomCommandKind.RESET -> WEEK_DEFAULT_DP_PER_HOUR / currentDp
         }
         val res = TimelineLayout.computeAnchoredPinchZoom(
-            currentDpPerHour = effectiveDpPerHour,
+            currentDpPerHour = currentDp,
             zoomFactor = factor,
-            currentScrollPx = verticalScroll.value.toFloat(),
-            centroidYInViewportPx = viewportHeightPx / 2f,
+            currentScrollPx = viewport.scrollYPx,
+            centroidYInViewportPx = viewport.viewportHeightPx / 2f,
             stageTopPadPx = topPadPx,
             density = density.density,
             visibleHours = visibleHours,
-            viewportHeightPx = viewportHeightPx,
+            viewportHeightPx = viewport.viewportHeightPx,
             stageBottomPadPx = bottomPadPx,
             mode = TimelineMode.WEEK,
         )
-        pendingScrollSeq += 1
-        pendingAnchorScroll = pendingScrollSeq to res.newScrollPx.roundToInt()
+        viewport.setScaleAndScroll(
+            newDpPerHour = res.newDpPerHour,
+            newScrollYPx = res.newScrollPx,
+            visibleHours = visibleHours,
+            topPadPx = topPadPx,
+            bottomPadPx = bottomPadPx,
+            density = density.density,
+        )
+        committedDpPerHour = res.newDpPerHour
         onZoomChange(false, res.newDpPerHour)
+        onEffectiveScaleChange(res.newDpPerHour)
         showZoomBadge = true
+        zoomBadgeTick++
     }
 
-    LaunchedEffect(isPinching, showZoomBadge, effectiveDpPerHour) {
-        if (!isPinching && showZoomBadge) {
+    LaunchedEffect(viewport.isPinching, showZoomBadge, zoomBadgeTick) {
+        if (!viewport.isPinching && showZoomBadge) {
             delay(950)
             showZoomBadge = false
         }
     }
 
-    LaunchedEffect(data.weekStartDate, trimToActive, isFitMode) {
-        verticalScroll.scrollTo(0)
+    LaunchedEffect(data.weekStartDate, trimToActive) {
+        viewport.cancelActiveScroll()
+        viewport.snapScrollTo(0f, visibleHours, topPadPx, bottomPadPx, density.density)
     }
 
-    val latestEffectiveDp by rememberUpdatedState(effectiveDpPerHour)
+    LaunchedEffect(isFitMode) {
+        if (isFitMode) {
+            viewport.cancelActiveScroll()
+            viewport.snapScrollTo(0f, visibleHours, topPadPx, bottomPadPx, density.density)
+        }
+    }
+
     val latestVisibleHours by rememberUpdatedState(visibleHours)
-    val latestViewportH by rememberUpdatedState(viewportHeightPx)
     val latestOnZoomChange by rememberUpdatedState(onZoomChange)
+    val latestOnEffectiveScaleChange by rememberUpdatedState(onEffectiveScaleChange)
 
-    val zoomPct = ((effectiveDpPerHour / WEEK_DEFAULT_DP_PER_HOUR) * 100f).roundToInt()
+    val dayCount = max(1, data.days.size)
+    val maxWidthDp = if (containerWidthPx > 0) with(density) { containerWidthPx.toDp() } else 360.dp
+    val availableColsWidth = (maxWidthDp - WEEK_GUTTER_DP).coerceAtLeast(WEEK_MIN_COL_DP * dayCount)
+    val colWidthDp = maxOf(WEEK_MIN_COL_DP, availableColsWidth / dayCount)
+    val colsTotalWidthDp = colWidthDp * dayCount
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize().background(colors.canvas)) {
-        val dayCount = max(1, data.days.size)
-        val availableColsWidth = (maxWidth - WEEK_GUTTER_DP).coerceAtLeast(WEEK_MIN_COL_DP * dayCount)
-        val colWidthDp = maxOf(WEEK_MIN_COL_DP, availableColsWidth / dayCount)
-        val colsTotalWidthDp = colWidthDp * dayCount
+    val todayIndex = remember(data.days) { data.days.indexOfFirst { it.isToday } }
+    val todayDay = data.days.getOrNull(todayIndex)
 
-        Column(Modifier.fillMaxSize()) {
-            // Fixed weekday header row synced horizontally with the 7-day grid
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .onSizeChanged { containerWidthPx = it.width },
+    ) {
+        // Fixed weekday header row synced horizontally with the 7-day grid
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.navigation),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.width(WEEK_GUTTER_DP))
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.navigation),
-                verticalAlignment = Alignment.CenterVertically,
+                    .weight(1f)
+                    .horizontalScroll(horizontalScroll, enabled = !viewport.isPinching),
             ) {
-                Box(Modifier.width(WEEK_GUTTER_DP))
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(horizontalScroll),
-                ) {
-                    data.days.forEachIndexed { idx, day ->
-                        val topApps = dayHeaderApps.getOrNull(idx).orEmpty()
-                        Column(
-                            modifier = Modifier
-                                .width(colWidthDp)
-                                .background(if (day.isToday) colors.stampSoft.copy(alpha = 0.35f) else Color.Transparent)
-                                .clickable(role = Role.Button) { onJumpToDay(day.logicalDate) }
-                                .padding(vertical = 5.dp, horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                data.days.forEachIndexed { idx, day ->
+                    val topApps = dayHeaderApps.getOrNull(idx).orEmpty()
+                    Column(
+                        modifier = Modifier
+                            .width(colWidthDp)
+                            .background(if (day.isToday) colors.stampSoft.copy(alpha = 0.35f) else Color.Transparent)
+                            .clickable(role = Role.Button) { onJumpToDay(day.logicalDate) }
+                            .padding(vertical = 5.dp, horizontal = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            Text(
+                                text = day.dayShort,
+                                fontFamily = SansFont,
+                                fontSize = 10.sp,
+                                color = if (day.isToday) colors.stampText else colors.textSecondary,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .background(if (day.isToday) colors.stamp else Color.Transparent, CircleShape),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = day.dayShort,
-                                    fontFamily = SansFont,
-                                    fontSize = 10.sp,
-                                    color = if (day.isToday) colors.stampText else colors.textSecondary,
+                                    text = "${day.dayNumber}",
+                                    fontFamily = MonoFont,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (day.isToday) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (day.isToday) Color.White else colors.textPrimary,
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .background(if (day.isToday) colors.stamp else Color.Transparent, CircleShape),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "${day.dayNumber}",
-                                        fontFamily = MonoFont,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = if (day.isToday) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (day.isToday) Color.White else colors.textPrimary,
-                                    )
-                                }
                             }
-                            Text(
-                                text = if (day.activeSec > 0) formatDurationCompact(day.activeSec) else "—",
-                                fontFamily = MonoFont,
-                                fontSize = 9.sp,
-                                color = if (day.activeSec > 0) colors.textSecondary else colors.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.height(13.dp),
-                            ) {
-                                if (topApps.isEmpty()) {
-                                    Text("·", fontSize = 9.sp, color = colors.textMuted)
-                                } else {
-                                    topApps.take(3).forEach { app ->
-                                        AppEntityBadge(
-                                            entityKey = app.entityKey,
-                                            brandColor = parseHexColor(app.brandColor, colors.stamp),
-                                            displayName = app.displayName,
-                                            size = 12.dp,
-                                        )
-                                    }
+                        }
+                        Text(
+                            text = if (day.activeSec > 0) formatDurationCompact(day.activeSec) else "—",
+                            fontFamily = MonoFont,
+                            fontSize = 9.sp,
+                            color = if (day.activeSec > 0) colors.textSecondary else colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.height(13.dp),
+                        ) {
+                            if (topApps.isEmpty()) {
+                                Text("·", fontSize = 9.sp, color = colors.textMuted)
+                            } else {
+                                topApps.take(3).forEach { app ->
+                                    AppEntityBadge(
+                                        entityKey = app.entityKey,
+                                        brandColor = parseHexColor(app.brandColor, colors.stamp),
+                                        displayName = app.displayName,
+                                        size = 12.dp,
+                                    )
                                 }
                             }
                         }
                     }
                 }
             }
-            HorizontalDivider(color = colors.borderSubtle)
+        }
+        HorizontalDivider(color = colors.borderSubtle)
 
-            // Pinch-zoomable & vertically scrollable 7-column grid
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .onSizeChanged { viewportHeightPx = it.height.toFloat() }
-                    .pinchZoomVertical(
-                        onPinchStart = {
-                            isPinching = true
-                            pinchActiveDp = latestEffectiveDp
-                            pinchActiveScrollPx = verticalScroll.value.toFloat()
-                            showZoomBadge = true
-                        },
-                        onPinchDelta = { zoomFactor, centroidY, panY ->
-                            val res = TimelineLayout.computeAnchoredPinchZoom(
-                                currentDpPerHour = pinchActiveDp,
-                                zoomFactor = zoomFactor,
-                                currentScrollPx = pinchActiveScrollPx,
-                                centroidYInViewportPx = centroidY,
-                                stageTopPadPx = topPadPx,
-                                density = density.density,
-                                visibleHours = latestVisibleHours,
-                                viewportHeightPx = latestViewportH,
-                                stageBottomPadPx = bottomPadPx,
-                                mode = TimelineMode.WEEK,
-                            )
-                            val maxNewScroll = (topPadPx + latestVisibleHours * res.newDpPerHour * density.density + bottomPadPx - latestViewportH).coerceAtLeast(0f)
-                            val pannedScroll = (res.newScrollPx - panY).coerceIn(0f, maxNewScroll)
-                            pinchActiveDp = res.newDpPerHour
-                            pinchActiveScrollPx = pannedScroll
-                            pendingScrollSeq += 1
-                            pendingAnchorScroll = pendingScrollSeq to pannedScroll.roundToInt()
-                            latestOnZoomChange(false, res.newDpPerHour)
-                        },
-                        onPinchEnd = { isPinching = false },
+        // Pinch-zoomable & vertically scrollable 7-column grid
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onSizeChanged { viewport.updateViewportHeight(it.height.toFloat()) }
+                .pinchZoomVertical(
+                    onPinchStart = { spanPx, centroidY ->
+                        scope.launch { viewport.cancelActiveScroll() }
+                        viewport.beginPinch(
+                            spanPx = spanPx,
+                            centroidYPx = centroidY,
+                            minSpanPx = minPinchSpanPx,
+                            topPadPx = topPadPx,
+                            density = density.density,
+                        )
+                        showZoomBadge = true
+                    },
+                    onPinchReanchor = { spanPx, centroidY ->
+                        viewport.reanchorPinch(
+                            spanPx = spanPx,
+                            centroidYPx = centroidY,
+                            minSpanPx = minPinchSpanPx,
+                            topPadPx = topPadPx,
+                            density = density.density,
+                        )
+                    },
+                    onPinchMove = { spanPx, centroidY ->
+                        viewport.movePinch(
+                            spanPx = spanPx,
+                            centroidYPx = centroidY,
+                            minSpanPx = minPinchSpanPx,
+                            topPadPx = topPadPx,
+                            bottomPadPx = bottomPadPx,
+                            visibleHours = latestVisibleHours,
+                            density = density.density,
+                        )
+                    },
+                    onPinchEnd = {
+                        val finalDp = viewport.endPinch()
+                        committedDpPerHour = finalDp
+                        latestOnZoomChange(false, finalDp)
+                        latestOnEffectiveScaleChange(finalDp)
+                        zoomBadgeTick++
+                    },
+                )
+                .scrollable(
+                    state = viewport.scrollableState,
+                    orientation = Orientation.Vertical,
+                    enabled = !viewport.isPinching,
+                    reverseDirection = ScrollableDefaults.reverseDirection(
+                        layoutDirection,
+                        Orientation.Vertical,
+                        reverseScrolling = false,
                     ),
-            ) {
-                val totalHeightDp = stageHeightDp.dp + WEEK_STAGE_TOP_PAD_DP + WEEK_STAGE_BOTTOM_PAD_DP
-
-                Row(
+                    flingBehavior = ScrollableDefaults.flingBehavior(),
+                )
+                .clipToBounds(),
+        ) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Sticky left time gutter (drawn directly in Canvas with zero recomposition!)
+                WeekGutterCanvas(
+                    dayCutoffHour = data.dayCutoffHour,
+                    hourRange = hourRange,
+                    viewport = viewport,
                     modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(verticalScroll),
-                ) {
-                    // Sticky left time gutter
-                    Box(
-                        modifier = Modifier
-                            .width(WEEK_GUTTER_DP)
-                            .height(totalHeightDp)
-                            .background(colors.canvas),
-                    ) {
-                        for (mark in gridMarks) {
-                            val label = mark.label ?: continue
-                            val topY = WEEK_STAGE_TOP_PAD_DP + mark.offsetDp.dp - 6.dp
-                            Text(
-                                text = if (mark.level == TimeGridLevel.HOUR && mark.isNextDay) "翌$label" else label,
-                                fontFamily = MonoFont,
-                                fontSize = if (mark.level == TimeGridLevel.HOUR) 9.5.sp else 8.5.sp,
-                                color = colors.textMuted,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .offset(x = 0.dp, y = topY)
-                                    .width(WEEK_GUTTER_DP - 4.dp)
-                                    .padding(end = 2.dp),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            )
-                        }
-                    }
+                        .width(WEEK_GUTTER_DP)
+                        .fillMaxHeight()
+                        .background(colors.canvas),
+                )
 
-                    // 7-day columns area (horizontally synced with header)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(horizontalScroll),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(colsTotalWidthDp)
-                                .height(totalHeightDp),
-                        ) {
-                            // Gridlines + column vertical separators
-                            Canvas(Modifier.fillMaxSize()) {
-                                val topPad = WEEK_STAGE_TOP_PAD_DP.toPx()
-                                val colW = colWidthDp.toPx()
-                                val halfDash = PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f)
-
-                                for (c in 0..dayCount) {
-                                    val x = c * colW
-                                    drawLine(
-                                        color = colors.borderSubtle,
-                                        start = Offset(x, 0f),
-                                        end = Offset(x, size.height),
-                                        strokeWidth = 0.8.dp.toPx(),
-                                    )
-                                }
-
-                                // Today subtle column tint
-                                data.days.forEachIndexed { idx, day ->
-                                    if (day.isToday) {
-                                        drawRect(
-                                            color = colors.stamp.copy(alpha = if (colors.isDark) 0.04f else 0.05f),
-                                            topLeft = Offset(idx * colW, 0f),
-                                            size = Size(colW, size.height),
-                                        )
-                                    }
-                                }
-
-                                for (mark in gridMarks) {
-                                    val y = topPad + mark.offsetDp.dp.toPx()
-                                    when (mark.level) {
-                                        TimeGridLevel.HOUR -> drawLine(
-                                            color = colors.borderHairline,
-                                            start = Offset(0f, y),
-                                            end = Offset(size.width, y),
-                                            strokeWidth = 0.8.dp.toPx(),
-                                        )
-                                        TimeGridLevel.HALF -> drawLine(
-                                            color = if (colors.isDark) Color(0x12FFFFFF) else Color(0x140F172A),
-                                            start = Offset(0f, y),
-                                            end = Offset(size.width, y),
-                                            strokeWidth = 1f,
-                                            pathEffect = halfDash,
-                                        )
-                                        else -> drawLine(
-                                            color = if (colors.isDark) Color(0x0AFFFFFF) else Color(0x0C0F172A),
-                                            start = Offset(0f, y),
-                                            end = Offset(size.width, y),
-                                            strokeWidth = 0.8f,
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Blocks per day column
-                            dayColumns.forEachIndexed { dayIdx, (_, _, posAndNow) ->
-                                val (positioned, nowTop) = posAndNow
-                                val colLeftDp = colWidthDp * dayIdx
-
-                                for (pos in positioned) {
-                                    val display = pos.display
-                                    val blk = display.block
-                                    val isActivity = blk.kind == "activity"
-                                    val isSelected = selectedBlockKey == display.blockKey
-                                    val isMuted = isActivity && mutedCategories.contains(blk.categoryId)
-
-                                    val laneFrac = pos.lane.toFloat() / pos.totalCols.toFloat()
-                                    val widthFrac = pos.colSpan.toFloat() / pos.totalCols.toFloat()
-                                    val innerLeft = colLeftDp + colWidthDp * laneFrac + 2.dp
-                                    val innerWidth = (colWidthDp * widthFrac - 4.dp).coerceAtLeast(16.dp)
-                                    val topY = WEEK_STAGE_TOP_PAD_DP + pos.topDp.dp
-                                    val hDp = pos.heightDp.dp
-
-                                    WeekBlockCell(
-                                        display = display,
-                                        isSelected = isSelected,
-                                        isMuted = isMuted,
-                                        heightDp = pos.heightDp,
-                                        widthRatio = widthFrac,
-                                        modifier = Modifier
-                                            .offset(x = innerLeft, y = topY)
-                                            .size(width = innerWidth, height = hDp),
-                                        onClick = { onSelectBlock(display) },
-                                    )
-                                }
-
-                                if (nowTop != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .offset(x = colLeftDp, y = WEEK_STAGE_TOP_PAD_DP + nowTop.dp)
-                                            .size(width = colWidthDp, height = 1.5.dp)
-                                            .background(Color(0xFFEF4444)),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Floating zoom badge during pinch/zoom
+                // 7-day columns area (horizontally synced with header)
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 8.dp, end = 10.dp),
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(horizontalScroll, enabled = !viewport.isPinching),
                 ) {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = isPinching || showZoomBadge,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                    Box(
+                        modifier = Modifier
+                            .width(colsTotalWidthDp)
+                            .fillMaxHeight(),
                     ) {
-                        Text(
-                            text = if (isFitMode) "全体表示" else "$zoomPct%",
-                            fontFamily = MonoFont,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.stampText,
-                            modifier = Modifier
-                                .background(colors.elevated.copy(alpha = 0.94f), PillShape)
-                                .border(1.dp, colors.stamp.copy(alpha = 0.6f), PillShape)
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
+                        // 1. Gridlines + column separators + today column tint
+                        WeekGridBackgroundCanvas(
+                            dayCount = dayCount,
+                            todayIndex = todayIndex,
+                            colWidthDp = colWidthDp,
+                            hourRange = hourRange,
+                            viewport = viewport,
+                            modifier = Modifier.fillMaxSize(),
                         )
+
+                        // 2. Viewport-culled synchronous 7-day blocks Layout
+                        TimelineWeekBlocksLayer(
+                            weekDayBlocks = weekDayBlocks,
+                            committedPositionedMap = committedPositionedMap,
+                            colWidthDp = colWidthDp,
+                            visibleHours = visibleHours,
+                            viewport = viewport,
+                            selectedBlockKey = selectedBlockKey,
+                            mutedCategories = mutedCategories,
+                            onSelectBlock = onSelectBlock,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        // 3. Today's current-time red line overlay
+                        if (todayDay != null && todayIndex >= 0) {
+                            val visStart = todayDay.startAt + visibleStartRelMs
+                            val visEnd = todayDay.startAt + visibleEndRelMs
+                            if (data.asOfMs in visStart..visEnd) {
+                                WeekNowLineOverlayCanvas(
+                                    todayIndex = todayIndex,
+                                    colWidthDp = colWidthDp,
+                                    nowMs = data.asOfMs,
+                                    visibleStartMs = visStart,
+                                    viewport = viewport,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                 }
             }
+
+            // Floating zoom badge during pinch/zoom (isolated recomposition scope)
+            WeekFloatingZoomBadge(
+                viewport = viewport,
+                isFitMode = isFitMode,
+                showZoomBadge = showZoomBadge,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 8.dp, end = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun WeekGutterCanvas(
+    dayCutoffHour: Int,
+    hourRange: VisibleHourRange,
+    viewport: TimelineViewportState,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPastrackerColors.current
+    val textMeasurer = rememberTextMeasurer(cacheSize = 128)
+    val hourStyle = remember(colors) {
+        TextStyle(fontFamily = MonoFont, fontSize = 9.5.sp, color = colors.textMuted)
+    }
+    val subHourStyle = remember(colors) {
+        TextStyle(fontFamily = MonoFont, fontSize = 8.5.sp, color = colors.textMuted)
+    }
+
+    Canvas(modifier = modifier) {
+        val liveDp = viewport.dpPerHour
+        val scrollY = viewport.scrollYPx
+        val pxPerHour = liveDp * density
+        val pxPerMin = pxPerHour / 60f
+        val topPad = WEEK_STAGE_TOP_PAD_DP.toPx()
+        val rightX = size.width - 6.dp.toPx()
+        val cullMargin = 20.dp.toPx()
+
+        val labelHalf = liveDp >= 120f
+        val showQuarter = liveDp >= 120f
+        val labelQuarter = liveDp >= 240f
+        val sparseHourLabels = liveDp < 30f
+
+        val firstRelHour = floor(((scrollY - topPad - cullMargin) / pxPerHour).toDouble()).toInt()
+        val lastRelHour = ceil(((scrollY + size.height - topPad + cullMargin) / pxPerHour).toDouble()).toInt()
+        val startH = max(hourRange.startHourOffset, hourRange.startHourOffset + firstRelHour)
+        val endH = minOf(hourRange.endHourOffset, hourRange.startHourOffset + lastRelHour)
+
+        for (h in startH..endH) {
+            val relMin = (h - hourRange.startHourOffset) * 60
+            val rawHour = dayCutoffHour + h
+            val clockHour = rawHour % 24
+            val isNextDay = rawHour >= 24
+            val y = topPad + relMin * pxPerMin - scrollY
+
+            val shouldLabelHour = !sparseHourLabels ||
+                h == hourRange.startHourOffset ||
+                h == hourRange.endHourOffset ||
+                clockHour % 2 == 0
+            if (shouldLabelHour && y >= -cullMargin && y <= size.height + cullMargin) {
+                val base = "%02d:00".format(clockHour)
+                val text = if (isNextDay) "翌$base" else base
+                val measured = textMeasurer.measure(text, hourStyle)
+                drawText(
+                    measured,
+                    topLeft = Offset(rightX - measured.size.width, y - measured.size.height / 2f),
+                )
+            }
+
+            if (h == hourRange.endHourOffset) continue
+
+            if (showQuarter) {
+                for (m in intArrayOf(15, 30, 45)) {
+                    val isHalf = m == 30
+                    if ((isHalf && labelHalf) || (!isHalf && labelQuarter)) {
+                        val my = topPad + (relMin + m) * pxPerMin - scrollY
+                        if (my >= -cullMargin && my <= size.height + cullMargin) {
+                            val measured = textMeasurer.measure("%02d:%02d".format(clockHour, m), subHourStyle)
+                            drawText(
+                                measured,
+                                topLeft = Offset(rightX - measured.size.width, my - measured.size.height / 2f),
+                            )
+                        }
+                    }
+                }
+            } else if (labelHalf) {
+                val my = topPad + (relMin + 30) * pxPerMin - scrollY
+                if (my >= -cullMargin && my <= size.height + cullMargin) {
+                    val measured = textMeasurer.measure("%02d:30".format(clockHour), subHourStyle)
+                    drawText(
+                        measured,
+                        topLeft = Offset(rightX - measured.size.width, my - measured.size.height / 2f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeekGridBackgroundCanvas(
+    dayCount: Int,
+    todayIndex: Int,
+    colWidthDp: Dp,
+    hourRange: VisibleHourRange,
+    viewport: TimelineViewportState,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPastrackerColors.current
+    val halfDash = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f) }
+    val todayTint = colors.stamp.copy(alpha = if (colors.isDark) 0.04f else 0.05f)
+    val halfLineColor = if (colors.isDark) Color(0x12FFFFFF) else Color(0x140F172A)
+    val minorLineColor = if (colors.isDark) Color(0x0AFFFFFF) else Color(0x0C0F172A)
+
+    Canvas(modifier = modifier) {
+        val liveDp = viewport.dpPerHour
+        val scrollY = viewport.scrollYPx
+        val pxPerHour = liveDp * density
+        val pxPerMin = pxPerHour / 60f
+        val topPad = WEEK_STAGE_TOP_PAD_DP.toPx()
+        val colW = colWidthDp.toPx()
+        val sepStroke = 0.8.dp.toPx()
+        val cullMargin = 16.dp.toPx()
+
+        for (c in 0..dayCount) {
+            val x = c * colW
+            drawLine(
+                color = colors.borderSubtle,
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = sepStroke,
+            )
+        }
+
+        if (todayIndex in 0 until dayCount) {
+            drawRect(
+                color = todayTint,
+                topLeft = Offset(todayIndex * colW, 0f),
+                size = Size(colW, size.height),
+            )
+        }
+
+        val showHalf = liveDp >= 44f
+        val showQuarter = liveDp >= 120f
+        val showFive = liveDp >= 260f
+
+        val firstRelHour = floor(((scrollY - topPad - cullMargin) / pxPerHour).toDouble()).toInt()
+        val lastRelHour = ceil(((scrollY + size.height - topPad + cullMargin) / pxPerHour).toDouble()).toInt()
+        val startH = max(hourRange.startHourOffset, hourRange.startHourOffset + firstRelHour)
+        val endH = minOf(hourRange.endHourOffset, hourRange.startHourOffset + lastRelHour)
+
+        for (h in startH..endH) {
+            val relMin = (h - hourRange.startHourOffset) * 60
+            val y = topPad + relMin * pxPerMin - scrollY
+            if (y >= -cullMargin && y <= size.height + cullMargin) {
+                drawLine(
+                    color = colors.borderHairline,
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = sepStroke,
+                )
+            }
+            if (h == hourRange.endHourOffset) continue
+
+            if (showFive) {
+                var m = 5
+                while (m < 60) {
+                    val my = topPad + (relMin + m) * pxPerMin - scrollY
+                    if (my >= -cullMargin && my <= size.height + cullMargin) {
+                        if (m == 30) {
+                            drawLine(halfLineColor, Offset(0f, my), Offset(size.width, my), strokeWidth = 1f, pathEffect = halfDash)
+                        } else {
+                            drawLine(minorLineColor, Offset(0f, my), Offset(size.width, my), strokeWidth = 0.8f)
+                        }
+                    }
+                    m += 5
+                }
+            } else if (showQuarter) {
+                for (m in intArrayOf(15, 30, 45)) {
+                    val my = topPad + (relMin + m) * pxPerMin - scrollY
+                    if (my < -cullMargin || my > size.height + cullMargin) continue
+                    if (m == 30) {
+                        drawLine(halfLineColor, Offset(0f, my), Offset(size.width, my), strokeWidth = 1f, pathEffect = halfDash)
+                    } else {
+                        drawLine(minorLineColor, Offset(0f, my), Offset(size.width, my), strokeWidth = 0.8f)
+                    }
+                }
+            } else if (showHalf) {
+                val my = topPad + (relMin + 30) * pxPerMin - scrollY
+                if (my >= -cullMargin && my <= size.height + cullMargin) {
+                    drawLine(halfLineColor, Offset(0f, my), Offset(size.width, my), strokeWidth = 1f, pathEffect = halfDash)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineWeekBlocksLayer(
+    weekDayBlocks: List<WeekDayVisibleBlocks>,
+    committedPositionedMap: IdentityHashMap<DisplayTimelineBlock, PositionedTimelineBlock>,
+    colWidthDp: Dp,
+    visibleHours: Int,
+    viewport: TimelineViewportState,
+    selectedBlockKey: String?,
+    mutedCategories: Set<String>,
+    onSelectBlock: (DisplayTimelineBlock) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val flatItems = remember(weekDayBlocks) {
+        val list = ArrayList<WeekFlatBlockItem>()
+        for (dayEntry in weekDayBlocks) {
+            for (d in dayEntry.blocks) {
+                list.add(WeekFlatBlockItem(dayEntry.dayIndex, d))
+            }
+        }
+        list
+    }
+
+    val indexByDisplay = remember(flatItems) {
+        IdentityHashMap<DisplayTimelineBlock, Int>(flatItems.size).apply {
+            flatItems.forEachIndexed { idx, item -> put(item.display, idx) }
+        }
+    }
+
+    Layout(
+        modifier = modifier,
+        content = {
+            for (item in flatItems) {
+                val display = item.display
+                key(item.dayIndex, display.blockKey, display.startAt, display.endAt) {
+                    val blk = display.block
+                    val isActivity = blk.kind == "activity"
+                    val isSelected = selectedBlockKey == display.blockKey
+                    val isMuted = isActivity && mutedCategories.contains(blk.categoryId)
+                    val committedPos = committedPositionedMap[display]
+                    val cardHeightDp = committedPos?.heightDp ?: 20f
+                    val widthFrac = if (committedPos != null) {
+                        committedPos.colSpan.toFloat() / committedPos.totalCols.toFloat()
+                    } else 1f
+
+                    WeekBlockCell(
+                        display = display,
+                        isSelected = isSelected,
+                        isMuted = isMuted,
+                        heightDp = cardHeightDp,
+                        widthRatio = widthFrac,
+                        modifier = Modifier,
+                        onClick = { onSelectBlock(display) },
+                    )
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        val widthPx = constraints.maxWidth.coerceAtLeast(0)
+        val heightPx = constraints.maxHeight.coerceAtLeast(0)
+        val liveDp = viewport.dpPerHour
+        val scrollY = viewport.scrollYPx
+        val densityVal = density
+
+        val topPadPx = WEEK_STAGE_TOP_PAD_DP.toPx()
+        val bottomPadPx = WEEK_STAGE_BOTTOM_PAD_DP.toPx()
+        val colWPx = colWidthDp.toPx()
+        val cellPadPx = 2.dp.toPx()
+        val minCellWPx = 16.dp.toPx()
+        val cullBufferPx = 64.dp.toPx()
+        val opts = weekLayoutOptionsFor(liveDp)
+
+        val baseStageHeightDp = max(1, visibleHours) * liveDp
+        var maxStageHeightDp = baseStageHeightDp
+        val placements = ArrayList<WeekBlockPlacement>(minOf(flatItems.size, 64))
+
+        for (dayEntry in weekDayBlocks) {
+            if (dayEntry.blocks.isEmpty()) continue
+            val positioned = TimelineLayout.layoutTimelineBlocks(
+                blocks = dayEntry.blocks,
+                visibleStartMs = dayEntry.visibleStartMs,
+                visibleEndMs = dayEntry.visibleEndMs,
+                dpPerHour = liveDp,
+                options = opts,
+            )
+            val colLeftPx = colWPx * dayEntry.dayIndex
+
+            for (pos in positioned) {
+                val b = pos.topDp + pos.heightDp + 14f
+                if (b > maxStageHeightDp) maxStageHeightDp = b
+
+                val yPx = topPadPx + pos.topDp * densityVal - scrollY
+                val hPx = (pos.heightDp * densityVal).roundToInt().coerceAtLeast(1)
+                if (yPx + hPx < -cullBufferPx || yPx > heightPx + cullBufferPx) continue
+
+                val idx = indexByDisplay[pos.display] ?: continue
+                if (idx !in measurables.indices) continue
+
+                val laneFrac = pos.lane.toFloat() / pos.totalCols.toFloat()
+                val widthFrac = pos.colSpan.toFloat() / pos.totalCols.toFloat()
+                val xPx = colLeftPx + colWPx * laneFrac + cellPadPx
+                val wPx = (colWPx * widthFrac - cellPadPx * 2f)
+                    .coerceAtLeast(minCellWPx)
+                    .roundToInt()
+                    .coerceAtLeast(1)
+
+                val placeable = measurables[idx].measure(Constraints.fixed(wPx, hPx))
+                placements.add(WeekBlockPlacement(placeable, xPx.roundToInt(), yPx.roundToInt()))
+            }
+        }
+
+        viewport.syncMeasuredStageHeight(
+            stageHeightDp = maxStageHeightDp,
+            baseStageHeightDp = baseStageHeightDp,
+            topPadPx = topPadPx,
+            bottomPadPx = bottomPadPx,
+            density = densityVal,
+        )
+
+        layout(widthPx, heightPx) {
+            for (i in placements.indices) {
+                val p = placements[i]
+                p.placeable.placeRelative(p.x, p.y)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeekNowLineOverlayCanvas(
+    todayIndex: Int,
+    colWidthDp: Dp,
+    nowMs: Long,
+    visibleStartMs: Long,
+    viewport: TimelineViewportState,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val liveDp = viewport.dpPerHour
+        val scrollY = viewport.scrollYPx
+        val pxPerMin = (liveDp * density) / 60f
+        val topPad = WEEK_STAGE_TOP_PAD_DP.toPx()
+        val nowY = topPad + ((nowMs - visibleStartMs) / 60_000.0).toFloat() * pxPerMin - scrollY
+        if (nowY < -8.dp.toPx() || nowY > size.height + 8.dp.toPx()) return@Canvas
+
+        val colW = colWidthDp.toPx()
+        val leftX = todayIndex * colW
+        drawLine(
+            color = Color(0xFFEF4444),
+            start = Offset(leftX, nowY),
+            end = Offset(leftX + colW, nowY),
+            strokeWidth = 1.5.dp.toPx(),
+        )
+    }
+}
+
+@Composable
+private fun WeekFloatingZoomBadge(
+    viewport: TimelineViewportState,
+    isFitMode: Boolean,
+    showZoomBadge: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPastrackerColors.current
+    val visible = viewport.isPinching || showZoomBadge
+    Box(modifier = modifier) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            val zoomPct = ((viewport.dpPerHour / WEEK_DEFAULT_DP_PER_HOUR) * 100f).roundToInt()
+            Text(
+                text = if (isFitMode && !viewport.isPinching) "全体表示" else "$zoomPct%",
+                fontFamily = MonoFont,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.stampText,
+                modifier = Modifier
+                    .background(colors.elevated.copy(alpha = 0.94f), PillShape)
+                    .border(1.dp, colors.stamp.copy(alpha = 0.6f), PillShape)
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+            )
         }
     }
 }

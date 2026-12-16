@@ -196,4 +196,140 @@ class TimelineLayoutTest {
         assertNotNull(matchedUnpacked)
         assertEquals("b1", matchedUnpacked?.blockKey)
     }
+
+    @Test
+    fun pinchAnchorControllerHandlesSlowContinuousZoomWithoutDriftOrLoss() {
+        val controller = PinchAnchorController(TimelineMode.DAY)
+        val density = 3f
+        val topPad = 42f
+        val bottomPad = 72f
+        val viewportH = 1800f
+        val minSpan = 72f
+        var dp = 76f
+        var scroll = 600f
+        val startSpan = 240f
+        val centroidY = 900f
+        val expectedAnchorHour = (scroll + centroidY - topPad) / (dp * density)
+
+        controller.beginOrReanchor(
+            currentDpPerHour = dp,
+            currentScrollYPx = scroll,
+            spanPx = startSpan,
+            centroidYPx = centroidY,
+            minSpanPx = minSpan,
+            stageTopPadPx = topPad,
+            density = density,
+        )
+
+        // 200 tiny 0.3px increments (each delta ~0.00125, smaller than the old 0.0015 deadzone!)
+        var span = startSpan
+        repeat(200) {
+            span += 0.3f
+            val snap = controller.update(
+                currentDpPerHour = dp,
+                currentScrollYPx = scroll,
+                spanPx = span,
+                centroidYPx = centroidY,
+                minSpanPx = minSpan,
+                stageTopPadPx = topPad,
+                stageBottomPadPx = bottomPad,
+                visibleHours = 16,
+                viewportHeightPx = viewportH,
+                density = density,
+            )
+            dp = snap.dpPerHour
+            scroll = snap.scrollYPx
+        }
+
+        val expectedDp = 76f * (span / startSpan) // 76 * (300 / 240) = 95f
+        assertEquals(expectedDp, dp, 0.05f)
+        val actualAnchorHour = (scroll + centroidY - topPad) / (dp * density)
+        assertTrue(
+            "Anchor hour drifted after 200 tiny pinch updates: expected=$expectedAnchorHour actual=$actualAnchorHour",
+            abs(expectedAnchorHour - actualAnchorHour) < 0.002f,
+        )
+    }
+
+    @Test
+    fun pinchAnchorControllerSimultaneousZoomAndPanKeepsAnchorUnderMovingCentroid() {
+        val controller = PinchAnchorController(TimelineMode.DAY)
+        val density = 3f
+        val topPad = 42f
+        val bottomPad = 72f
+        val viewportH = 1800f
+        val minSpan = 72f
+        var dp = 80f
+        var scroll = 700f
+        val startCentroidY = 850f
+        val expectedAnchorHour = (scroll + startCentroidY - topPad) / (dp * density)
+
+        controller.beginOrReanchor(dp, scroll, spanPx = 200f, centroidYPx = startCentroidY, minSpanPx = minSpan, stageTopPadPx = topPad, density = density)
+
+        val snap = controller.update(
+            currentDpPerHour = dp,
+            currentScrollYPx = scroll,
+            spanPx = 350f,
+            centroidYPx = 970f, // Fingers moved 120px downward while spreading 1.75x
+            minSpanPx = minSpan,
+            stageTopPadPx = topPad,
+            stageBottomPadPx = bottomPad,
+            visibleHours = 16,
+            viewportHeightPx = viewportH,
+            density = density,
+        )
+
+        assertEquals(140f, snap.dpPerHour, 0.05f)
+        val anchorScreenY = topPad + expectedAnchorHour * (snap.dpPerHour * density) - snap.scrollYPx
+        assertEquals(970f, anchorScreenY, 0.25f)
+    }
+
+    @Test
+    fun pinchAnchorControllerReanchorsAtMaxBoundForImmediateReversal() {
+        val controller = PinchAnchorController(TimelineMode.DAY)
+        val density = 3f
+        val topPad = 42f
+        val bottomPad = 72f
+        val viewportH = 1800f
+        val minSpan = 72f
+        var dp = 360f
+        var scroll = 2000f
+
+        controller.beginOrReanchor(dp, scroll, spanPx = 200f, centroidYPx = 900f, minSpanPx = minSpan, stageTopPadPx = topPad, density = density)
+
+        // Over-spread well past DAY_MAX_DP_PER_HOUR (420f)
+        val clamped = controller.update(dp, scroll, spanPx = 400f, centroidYPx = 900f, minSpanPx = minSpan, stageTopPadPx = topPad, stageBottomPadPx = bottomPad, visibleHours = 16, viewportHeightPx = viewportH, density = density)
+        assertEquals(DAY_MAX_DP_PER_HOUR, clamped.dpPerHour, 0.01f)
+        dp = clamped.dpPerHour
+        scroll = clamped.scrollYPx
+
+        // Immediately pinch back by 5% (400 -> 380): must respond on the very first reverse frame
+        val reversed = controller.update(dp, scroll, spanPx = 380f, centroidYPx = 900f, minSpanPx = minSpan, stageTopPadPx = topPad, stageBottomPadPx = bottomPad, visibleHours = 16, viewportHeightPx = viewportH, density = density)
+        assertEquals(DAY_MAX_DP_PER_HOUR * (380f / 400f), reversed.dpPerHour, 0.1f)
+    }
+
+    @Test
+    fun pinchAnchorControllerGuardsTinySpanAndTopPaddingWithoutJump() {
+        val controller = PinchAnchorController(TimelineMode.DAY)
+        val density = 3f
+        val topPad = 42f
+        val bottomPad = 72f
+        val viewportH = 1800f
+        val minSpan = 72f
+
+        // Start with fingers very close (< minSpan) inside the top padding area
+        controller.beginOrReanchor(currentDpPerHour = 76f, currentScrollYPx = 0f, spanPx = 20f, centroidYPx = 20f, minSpanPx = minSpan, stageTopPadPx = topPad, density = density)
+
+        // Jitter while still < minSpan must NOT cause scale explosion or scroll jump
+        val tinyJitter = controller.update(76f, 0f, spanPx = 40f, centroidYPx = 20f, minSpanPx = minSpan, stageTopPadPx = topPad, stageBottomPadPx = bottomPad, visibleHours = 16, viewportHeightPx = viewportH, density = density)
+        assertEquals(76f, tinyJitter.dpPerHour, 0.01f)
+        assertEquals(0f, tinyJitter.scrollYPx, 0.01f)
+
+        // Crossing minSpan establishes zoom cleanly without jumping
+        val crossed = controller.update(tinyJitter.dpPerHour, tinyJitter.scrollYPx, spanPx = 80f, centroidYPx = 20f, minSpanPx = minSpan, stageTopPadPx = topPad, stageBottomPadPx = bottomPad, visibleHours = 16, viewportHeightPx = viewportH, density = density)
+        assertEquals(76f, crossed.dpPerHour, 0.01f)
+
+        // Subsequent spread scales smoothly from the 80px anchor
+        val spread = controller.update(crossed.dpPerHour, crossed.scrollYPx, spanPx = 160f, centroidYPx = 20f, minSpanPx = minSpan, stageTopPadPx = topPad, stageBottomPadPx = bottomPad, visibleHours = 16, viewportHeightPx = viewportH, density = density)
+        assertEquals(152f, spread.dpPerHour, 0.05f)
+    }
 }
