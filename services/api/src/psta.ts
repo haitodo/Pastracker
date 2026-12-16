@@ -85,8 +85,8 @@ export interface PstaAppTitleSearchHit {
   os: string;
   app_tag: string;
   enc_app_meta: string | null;
-  title_tag: string;
-  enc_window_title: string;
+  title_tag: string | null;
+  enc_window_title: string | null;
   start_at: number;
   end_at: number;
   active_ms: number;
@@ -831,6 +831,8 @@ export function searchPstaV1(
     toMs: number;
     includeWeb: boolean;
     includeApp: boolean;
+    includeAndroid: boolean;
+    androidTags: readonly string[];
     domainTagHexFilter: string;
     queryBf: Bloom256;
     originKindFilter: number | null;
@@ -867,7 +869,7 @@ export function searchPstaV1(
     number,
     { titleTagHex: string; encTitleB64: string; appTagHex: string; encAppMetaB64: string | null }
   >();
-  if (opts.includeApp) {
+  if (opts.includeApp && opts.originKindFilter !== 1) {
     for (let idx = 0; idx < d.titles.length; idx++) {
       const t = d.titles[idx]!;
       if (hasBf && !bloom256Contains(t.bf, opts.queryBf)) continue;
@@ -884,12 +886,8 @@ export function searchPstaV1(
 
   const webHits: PstaVisitSearchHit[] = [];
   const appHits: PstaAppTitleSearchHit[] = [];
-  if (matchingPages.size === 0 && matchingTitles.size === 0) {
-    return { webHits, appHits };
-  }
-
   const needWeb = opts.includeWeb && matchingPages.size > 0 && opts.webLimit > 0;
-  const needApp = opts.includeApp && matchingTitles.size > 0 && opts.appRawCap > 0;
+  const needApp = opts.includeApp && (opts.includeAndroid || matchingTitles.size > 0) && opts.appRawCap > 0;
 
   // Walk fixed-stride 48-byte array backwards (newest -> oldest) in O(1) stride jumps
   for (let i = d.recordCount - 1; i >= 0; i--) {
@@ -909,7 +907,9 @@ export function searchPstaV1(
       if (vt < opts.fromMs || vt >= opts.toMs) continue;
 
       const flags = d.bytes[off + 1]!;
-      const originKind = (flags >>> 3) & 0x03;
+      const visitIdx = d.dv.getUint32(off + 44, true);
+      const visitId = d.pool[visitIdx] ? UTF8_DEC.decode(d.pool[visitIdx]) : undefined;
+      const originKind = visitId === "android_share" ? 1 : (flags >>> 3) & 0x03;
       if (opts.originKindFilter !== null && originKind !== opts.originKindFilter) continue;
 
       const src = d.sources[d.dv.getUint16(off + 2, true)];
@@ -920,7 +920,6 @@ export function searchPstaV1(
           ? bytesToBase64Url(d.pool[secondaryIdx]!)
           : null;
 
-      const visitIdx = d.dv.getUint32(off + 44, true);
       webHits.push({
         record_id: readEventRecordId(d, off, flags),
         source_id: src.sourceId,
@@ -930,14 +929,9 @@ export function searchPstaV1(
         enc_title: overrideTitle ?? page.encTitleB64,
         visited_at: vt,
         origin_kind: originKind,
-        origin_visit_id: d.pool[visitIdx] ? UTF8_DEC.decode(d.pool[visitIdx]) : undefined,
+        origin_visit_id: visitId,
       });
     } else if (kindCode === PSTA_KIND_APP_SESSION && !appDone) {
-      const secondaryIdx = d.dv.getUint32(off + 40, true);
-      if (secondaryIdx === PSTA_NONE_U32) continue;
-      const title = matchingTitles.get(secondaryIdx);
-      if (!title) continue;
-
       const sAt = Number(d.dv.getBigInt64(off + 20, true));
       const eAt = Number(d.dv.getBigInt64(off + 28, true));
       if (eAt <= opts.fromMs || sAt >= opts.toMs) continue;
@@ -946,14 +940,22 @@ export function searchPstaV1(
       const src = d.sources[d.dv.getUint16(off + 2, true)];
       if (!src) continue;
 
+      const android = src.os === "android";
+      if (android && !opts.includeAndroid) continue;
+      if (opts.originKindFilter !== null && opts.originKindFilter !== Number(android)) continue;
+      const title = matchingTitles.get(d.dv.getUint32(off + 40, true));
+      const app = d.apps[d.dv.getUint32(off + 36, true)];
+      if (!app || (!title && (!android || !app.encMeta))) continue;
+      const appTag = title?.appTagHex ?? bytesToHex(app.appTag);
+      if (android && opts.androidTags.length && !opts.androidTags.includes(appTag)) continue;
       appHits.push({
         record_id: readEventRecordId(d, off, flags),
         source_id: src.sourceId,
         os: src.os,
-        app_tag: title.appTagHex,
-        enc_app_meta: title.encAppMetaB64,
-        title_tag: title.titleTagHex,
-        enc_window_title: title.encTitleB64,
+        app_tag: appTag,
+        enc_app_meta: title?.encAppMetaB64 ?? (app.encMeta ? bytesToBase64Url(app.encMeta) : null),
+        title_tag: title?.titleTagHex ?? null,
+        enc_window_title: title?.encTitleB64 ?? null,
         start_at: sAt,
         end_at: eAt,
         active_ms: Math.max(0, eAt - sAt),

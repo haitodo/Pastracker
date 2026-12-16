@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 
+use crate::app_names::matches_app_query;
 use crate::db::LocalStore;
 use crate::models::*;
 use crate::presets::{
@@ -1733,13 +1734,17 @@ pub(crate) fn history_visits(
         .collect();
     let mut pending: Option<(WebVisitRecord, bool)> = None;
     let mut accept = |candidate: Option<(WebVisitRecord, bool)>, remote: bool| -> bool {
-        let Some((raw_visit, matches)) = candidate else {
+        let Some((mut raw_visit, matches)) = candidate else {
             if let Some((held, was_remote)) = pending.take() {
                 add(&mut out, &mut streams, held, was_remote);
             }
             return true;
         };
 
+        // Share intents are local visits on the phone, even in older caches with origin 0.
+        if raw_visit.origin_visit_id.as_deref() == Some("android_share") {
+            raw_visit.origin_kind = 1;
+        }
         if !matches {
             // A non-matching local visit only breaks adjacency for its own (source, origin) stream.
             let break_key = (raw_visit.source_id.clone(), raw_visit.origin_kind);
@@ -1910,10 +1915,45 @@ pub struct CoalescedAppTitleSession {
     pub app_key: String,
     pub observed_app_name: Option<String>,
     pub browser_family: Option<String>,
-    pub window_title: String,
+    pub window_title: Option<String>,
     pub start_at: i64,
     pub end_at: i64,
     pub active_ms: i64,
+}
+
+impl CoalescedAppTitleSession {
+    pub(crate) fn origin_kind(&self) -> u8 {
+        u8::from(self.os == "android")
+    }
+}
+
+pub(crate) fn local_history_apps(
+    store: &LocalStore,
+    from_ms: i64,
+    to_ms: i64,
+    origin_kind: Option<u8>,
+    query: Option<&str>,
+    raw_scan_cap: usize,
+) -> rusqlite::Result<Vec<CoalescedAppTitleSession>> {
+    let rows = store.query_history_app_sessions(from_ms, to_ms, origin_kind, query, raw_scan_cap)?;
+    Ok(rows.into_iter().filter_map(|r| {
+        let window_title = r.window_title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if window_title.is_none() && r.os != "android" {
+            return None;
+        }
+        Some(CoalescedAppTitleSession {
+            record_id: r.record_id,
+            source_id: r.source_id,
+            os: r.os,
+            app_key: r.app_key,
+            observed_app_name: r.app_name,
+            browser_family: r.browser_family,
+            window_title: window_title.map(str::to_owned),
+            start_at: r.start_at,
+            end_at: r.end_at,
+            active_ms: (r.end_at - r.start_at).max(0),
+        })
+    }).collect())
 }
 
 /// Coalesce adjacent or overlapping sessions of the same `(source_id, app_key, window_title)`
@@ -1929,7 +1969,7 @@ pub fn coalesce_app_title_sessions(
         return raw;
     }
 
-    let mut by_key: HashMap<(String, String, String), Vec<CoalescedAppTitleSession>> =
+    let mut by_key: HashMap<(String, String, Option<String>), Vec<CoalescedAppTitleSession>> =
         HashMap::new();
     for item in raw {
         let k = (
@@ -2072,17 +2112,17 @@ pub fn enrich_history_search_items(
     }
 
     for a in coalesced_apps {
+        let origin_kind = a.origin_kind();
         let resolved_name = app_names.resolve(
             &a.app_key,
             a.observed_app_name.as_deref(),
             a.browser_family.as_deref(),
         );
-        if let Some(ref q) = q_lower {
-            let wt_match = a.window_title.to_lowercase().contains(q);
-            let name_match = resolved_name.to_lowercase().contains(q);
-            if !wt_match && !name_match {
-                continue;
-            }
+        // Android UsageEvents exposes the package and app label, not the screen title.
+        if let Some(ref q) = q_lower
+            && !matches_app_query(&a.app_key, &resolved_name, a.window_title.as_deref(), q)
+        {
+            continue;
         }
         let color = apps_meta
             .get(&a.app_key)
@@ -2108,13 +2148,13 @@ pub fn enrich_history_search_items(
             start_at: a.start_at,
             end_at: a.end_at,
             time_label,
-            title: a.window_title,
+            title: a.window_title.unwrap_or_else(|| resolved_name.clone()),
             subtitle: resolved_name.clone(),
             url: None,
             domain: None,
             app_key: Some(a.app_key),
             app_name: Some(resolved_name),
-            origin_kind: 0,
+            origin_kind,
             active_sec: active_sec.max(1),
             brand_color: color,
         });
@@ -2143,9 +2183,7 @@ pub fn search_unified_history(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     let include_web = kind_norm != "app";
-    let include_app = kind_norm != "web"
-        && !has_domain
-        && (origin_kind_filter.is_none() || origin_kind_filter == Some(0));
+    let include_app = kind_norm != "web" && !has_domain;
 
     let visits = if include_web {
         history_visits(
@@ -2166,29 +2204,7 @@ pub fn search_unified_history(
 
     let app_sessions = if include_app {
         let raw_scan_cap = (limit * 12).clamp(300, 4000);
-        store
-            .query_titled_app_sessions(from_ms, to_ms, raw_scan_cap)?
-            .into_iter()
-            .filter_map(|r| {
-                let wt = r.window_title?.trim().to_string();
-                if wt.is_empty() {
-                    return None;
-                }
-                let dur = (r.end_at - r.start_at).max(0);
-                Some(CoalescedAppTitleSession {
-                    record_id: r.record_id,
-                    source_id: r.source_id,
-                    os: r.os,
-                    app_key: r.app_key,
-                    observed_app_name: r.app_name,
-                    browser_family: r.browser_family,
-                    window_title: wt,
-                    start_at: r.start_at,
-                    end_at: r.end_at,
-                    active_ms: dur,
-                })
-            })
-            .collect()
+        local_history_apps(store, from_ms, to_ms, origin_kind_filter, query, raw_scan_cap)?
     } else {
         Vec::new()
     };

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::LocalStore;
-use crate::app_names::{AppNameResolver, observed_name, valid_name};
+use crate::app_names::{AppNameResolver, matches_app_query, observed_name, valid_name};
 use crate::crypto::is_valid_png_bytes;
 use crate::id::sha256_hex;
 
@@ -195,6 +195,28 @@ impl LocalStore {
             }
         }
         Ok(names)
+    }
+
+    /// Android has no window-title index. Resolve matching packages locally, including
+    /// names retained after their sessions have aged out of the 30-day cache.
+    pub(crate) fn matching_android_keys(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        let names = self.load_app_names()?;
+        let mut keys = self.conn.prepare_cached(
+            "SELECT app_key FROM cached_app_sessions WHERE os = 'android'
+             UNION SELECT app_key FROM app_metadata_cache WHERE os = 'android'
+             UNION SELECT app_key FROM app_custom_names WHERE app_key GLOB 'android:*'
+             UNION SELECT app_key FROM app_icons WHERE os = 'android'
+             UNION SELECT app_key FROM apps_meta WHERE os = 'android'",
+        )?;
+        let q = query.trim().to_lowercase();
+        let mut matches = Vec::new();
+        for key in keys.query_map([], |r| r.get::<_, String>(0))? {
+            let key = key?;
+            if matches_app_query(&key, &names.resolve(&key, None, None), None, &q) {
+                matches.push(key);
+            }
+        }
+        Ok(matches)
     }
 
     /// A NULL row is an explicit reset. A missing row has never been edited.

@@ -186,6 +186,8 @@ private fun PastrackerAndroidApp() {
         }
     }
 
+    // Search the freshly collected sessions and package labels, even on the first tab visit.
+    var historyReady by remember(tab, showSettings, scope, cutoffHour, reloadTick) { mutableStateOf(false) }
     LaunchedEffect(tab, showSettings, scope, cutoffHour, appsPeriod, reloadTick) {
         withContext(Dispatchers.IO) {
             val nowMs = System.currentTimeMillis()
@@ -193,6 +195,7 @@ private fun PastrackerAndroidApp() {
             NativeBridge.nativeInitDb(dbPath, false, nowMs)
             if (showSettings || tab != MainTab.Timeline) {
                 UsageCollectWorker.harvestNow(context)
+                if (!showSettings && tab == MainTab.History) historyReady = true
             }
 
             runCatching {
@@ -236,8 +239,8 @@ private fun PastrackerAndroidApp() {
         else -> -1
     }
 
-    LaunchedEffect(tab, showSettings, cutoffHour, webQuery, historyKind, historyDomain, historyDays, historyOriginKind, reloadTick) {
-        if (showSettings || tab != MainTab.History) return@LaunchedEffect
+    LaunchedEffect(historyReady, cutoffHour, webQuery, historyKind, historyDomain, historyDays, historyOriginKind, reloadTick) {
+        if (!historyReady) return@LaunchedEffect
         val isCloudSearch = historyDays <= 0 || historyDays > 30
         if (isCloudSearch && webQuery.isNotEmpty()) {
             delay(700)
@@ -525,7 +528,6 @@ private fun PastrackerAndroidApp() {
                                 MainTab.History -> AndroidHistoryScreen(
                                     context = context,
                                     scope = scope,
-                                    onChangeScope = { scope = it },
                                     query = webQuery,
                                     onQueryChange = { webQuery = it },
                                     kind = historyKind,
@@ -534,8 +536,9 @@ private fun PastrackerAndroidApp() {
                                     onDomainFilterChange = { historyDomain = it },
                                     days = historyDays,
                                     onDaysChange = { historyDays = it },
-                                    loading = historyLoading,
+                                    loading = !historyReady || historyLoading,
                                     response = historyJson,
+                                    onRefresh = { reloadTick++ },
                                     onInspectItem = { entityKey, inspectItem ->
                                         activeDetailRequest = EntityDetailRequest(
                                             key = entityKey,

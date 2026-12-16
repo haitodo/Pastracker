@@ -29,6 +29,7 @@ import {
   epochDayUtc,
   extractMaxD1SizeAfter,
   formatDayUtc,
+  hexToBytes,
   padPartitionBfOnce,
   partitionBfContainsAll,
   sha256Hex,
@@ -659,6 +660,11 @@ export async function archiveColdPartitions(
       break;
     }
 
+    // Android usage has no title dictionary. The keyed app tag supplies eight
+    // bit positions so clients can find an app even after a local rename.
+    for (const rec of mergedMap.values()) {
+      if (rec.os === "android" && rec.app_tag) pbitsChunks.push(rec.app_tag);
+    }
     const partBf = new Uint8Array(PARTITION_BF_BYTES);
     const existingBf = existingManifest ? blobToBytes(existingManifest.partition_bf) : null;
     if (existingBf && existingBf.byteLength === PARTITION_BF_BYTES) {
@@ -698,7 +704,7 @@ export async function archiveColdPartitions(
         `INSERT INTO archive_manifests
            (manifest_id, stream_kind, partition_day, partition_ym, r2_object_key, schema_ver,
             min_start_at, max_end_at, record_count, compressed_size, sha256_hex, partition_bf, status, created_at)
-         VALUES (?1, 'unified_psta', ?2, ?3, ?4, 5, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11)`,
+         VALUES (?1, 'unified_psta', ?2, ?3, ?4, 6, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11)`,
       ).bind(
         manifestIdBlob,
         partitionDay,
@@ -859,11 +865,12 @@ export async function findMatchingColdManifests(
   fromMs: number,
   toMs: number,
   queryPbits: readonly number[],
+  androidTags: readonly string[] = [],
 ): Promise<Array<ColdManifestDescriptor & { r2_object_key: string }>> {
   if (!env.ARCHIVE_BUCKET) return [];
 
   const manifests = await env.DB.prepare(
-    `SELECT manifest_id, partition_day, partition_ym, r2_object_key,
+    `SELECT manifest_id, partition_day, partition_ym, r2_object_key, schema_ver,
             min_start_at, max_end_at, record_count, compressed_size, sha256_hex, partition_bf
      FROM archive_manifests
      WHERE status = 'active'
@@ -874,11 +881,18 @@ export async function findMatchingColdManifests(
     .all<ArchiveManifestRow>();
 
   const matched: Array<ColdManifestDescriptor & { r2_object_key: string }> = [];
+  const appBits = androidTags.map((tag) => {
+    const bytes = hexToBytes(tag, 16)!;
+    return Array.from({ length: 8 }, (_, i) => bytes[2 * i]! | (bytes[2 * i + 1]! << 8));
+  });
   for (const mf of manifests.results) {
     if (queryPbits.length > 0) {
       const partBf = blobToBytes(mf.partition_bf);
       if (partBf && partBf.byteLength === PARTITION_BF_BYTES) {
-        if (!partitionBfContainsAll(partBf, queryPbits)) {
+        // Manifests before v6 did not index untitled Android apps.
+        const mayContainApp = appBits.length > 0 &&
+          (mf.schema_ver < 6 || appBits.some((bits) => partitionBfContainsAll(partBf, bits)));
+        if (!mayContainApp && !partitionBfContainsAll(partBf, queryPbits)) {
           continue;
         }
       }
@@ -911,6 +925,8 @@ export async function queryArchivedPstaPartitions(
     toMs: number;
     includeWeb: boolean;
     includeApp: boolean;
+    includeAndroid: boolean;
+    androidTags: readonly string[];
     domainTagHexFilter: string;
     queryBf: Bloom256;
     originKindFilter: number | null;
@@ -947,6 +963,8 @@ export async function queryArchivedPstaPartitions(
       toMs: opts.toMs,
       includeWeb: !webDone,
       includeApp: !appDone,
+      includeAndroid: opts.includeAndroid,
+      androidTags: opts.androidTags,
       domainTagHexFilter: opts.domainTagHexFilter,
       queryBf: opts.queryBf,
       originKindFilter: opts.originKindFilter,

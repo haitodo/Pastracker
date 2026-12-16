@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::analytics::{
-    CoalescedAppTitleSession, enrich_history_search_items, history_visits, search_unified_history,
+    CoalescedAppTitleSession, enrich_history_search_items, history_visits, local_history_apps,
+    search_unified_history,
 };
 use crate::app_names::{observed_name, valid_name};
 use crate::cf_analytics::{save_cached_cloud_storage, CloudStorageSummary};
@@ -20,7 +21,7 @@ use crate::models::{
     WebVisitRecord, INGEST_SCHEMA_VERSION,
 };
 use crate::presets::detect_browser_family;
-use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_v1_decrypted};
+use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_with_app_names};
 
 pub const MAX_BATCH_RECORDS_NORMAL: usize = 500;
 pub const MAX_BATCH_RECORDS_BACKFILL: usize = 250;
@@ -1815,6 +1816,7 @@ impl SansIoSync {
             limit,
             false,
             false,
+            None,
         )
     }
 
@@ -1835,6 +1837,7 @@ impl SansIoSync {
         limit: usize,
         stream_blobs: bool,
         skip_r2: bool,
+        store: Option<&LocalStore>,
     ) -> String {
         let fetch_limit = Self::history_fetch_limit(limit);
         let clean_kind = match kind.trim().to_ascii_lowercase().as_str() {
@@ -1854,6 +1857,29 @@ impl SansIoSync {
         }
         if let Some(ok) = origin_kind {
             url.push_str(&format!("&origin_kind={ok}"));
+        }
+        // Older clients require every app hit to contain an encrypted window title.
+        if clean_kind != "web"
+            && origin_kind != Some(0)
+            && domain.is_none_or(|d| d.trim().is_empty())
+        {
+            let keys = query
+                .filter(|q| !q.trim().is_empty())
+                .and_then(|q| store?.matching_android_keys(q).ok());
+            // An unrelated keyword should not fill a mixed result set with phone usage.
+            if origin_kind == Some(1) || keys.as_ref().is_none_or(|keys| !keys.is_empty()) {
+                url.push_str("&android_apps=1");
+            }
+            // Very broad matches (e.g. "com") use the bounded recent window instead
+            // of sending a URL that could exceed the Worker's request size limit.
+            if let Some(keys) = keys.filter(|k| (1..=256).contains(&k.len())) {
+                let tags: Vec<_> = keys
+                    .iter()
+                    .map(|k| keyring.app_tag_hex("android", k))
+                    .collect();
+                url.push_str("&android_tags=");
+                url.push_str(&tags.join(","));
+            }
         }
         if let Some(d) = domain.map(str::trim).filter(|s| !s.is_empty()) {
             url.push_str("&domain_tag=");
@@ -1910,8 +1936,8 @@ impl SansIoSync {
             app_tag: String,
             #[serde(default)]
             enc_app_meta: Option<String>,
-            title_tag: String,
-            enc_window_title: String,
+            title_tag: Option<String>,
+            enc_window_title: Option<String>,
             start_at: i64,
             end_at: i64,
             #[serde(default)]
@@ -1986,12 +2012,6 @@ impl SansIoSync {
 
         let mut app_out = Vec::with_capacity(parsed.app_items.len());
         for it in parsed.app_items {
-            let Ok(window_title) = keyring.decrypt_str_b64(
-                &format!("v1:app_title:{}", it.title_tag),
-                &it.enc_window_title,
-            ) else {
-                continue;
-            };
             let meta = it.enc_app_meta.as_deref().and_then(|ct| {
                 keyring
                     .decrypt_json_b64::<AppIngestMetaPlain>(
@@ -2000,6 +2020,17 @@ impl SansIoSync {
                     )
                     .ok()
             });
+            let window_title = match (it.title_tag, it.enc_window_title) {
+                (Some(tag), Some(ct)) => {
+                    let Ok(title) = keyring.decrypt_str_b64(&format!("v1:app_title:{tag}"), &ct)
+                    else {
+                        continue;
+                    };
+                    Some(title)
+                }
+                (None, None) if meta.as_ref().is_some_and(|m| m.os == "android") => None,
+                _ => continue,
+            };
             let (eff_os, app_key, obs_name, browser_family) = match meta {
                 Some(m) => {
                     let obs = observed_name(&m.app_key, &m.name).map(str::to_owned);
@@ -2145,8 +2176,7 @@ impl SansIoSync {
         let kind_norm = kind.trim().to_ascii_lowercase();
         let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
         let include_web = kind_norm != "app";
-        let include_app =
-            kind_norm != "web" && !has_domain && (origin_kind.is_none() || origin_kind == Some(0));
+        let include_app = kind_norm != "web" && !has_domain;
         let raw_scan_cap = (limit * 12).clamp(300, 4000);
 
         let mut web_seen = HashSet::new();
@@ -2163,20 +2193,27 @@ impl SansIoSync {
         }
         if include_app {
             for a in cloud_apps {
-                if app_seen.insert(a.record_id.clone()) {
+                if origin_kind.is_none_or(|k| k == a.origin_kind())
+                    && app_seen.insert(a.record_id.clone())
+                {
                     merged_apps.push(a);
                 }
             }
         }
 
         // Streamed zero-Worker-CPU cold `PSTA v1` partitions
+        let app_names = if include_app && !cold_psta_blobs.is_empty() {
+            store.load_app_names().map_err(|e| e.to_string())?
+        } else {
+            Default::default()
+        };
         for blob in cold_psta_blobs {
             let need_web = include_web && merged_web.len() < fetch_limit;
             let need_app = include_app && merged_apps.len() < raw_scan_cap;
             if !need_web && !need_app {
                 break;
             }
-            if let Ok((p_web, p_app)) = search_psta_v1_decrypted(
+            if let Ok((p_web, p_app)) = search_psta_with_app_names(
                 blob,
                 ring,
                 from_ms,
@@ -2188,6 +2225,7 @@ impl SansIoSync {
                 origin_kind,
                 fetch_limit,
                 raw_scan_cap,
+                &app_names,
             ) {
                 for w in p_web {
                     if web_seen.insert(w.record_id.clone()) {
@@ -2221,33 +2259,11 @@ impl SansIoSync {
         };
 
         if include_app {
-            let local_apps = store
-                .query_titled_app_sessions(from_ms, to_ms, raw_scan_cap)
+            let local_apps = local_history_apps(store, from_ms, to_ms, origin_kind, query, raw_scan_cap)
                 .map_err(|e| e.to_string())?;
-            for r in local_apps {
-                let Some(wt) = r
-                    .window_title
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                if app_seen.insert(r.record_id.clone()) {
-                    let dur = (r.end_at - r.start_at).max(0);
-                    merged_apps.push(CoalescedAppTitleSession {
-                        record_id: r.record_id,
-                        source_id: r.source_id,
-                        os: r.os,
-                        app_key: r.app_key,
-                        observed_app_name: r.app_name,
-                        browser_family: r.browser_family,
-                        window_title: wt,
-                        start_at: r.start_at,
-                        end_at: r.end_at,
-                        active_ms: dur,
-                    });
-                }
-            }
+            merged_apps.extend(
+                local_apps.into_iter().filter(|a| app_seen.insert(a.record_id.clone())),
+            );
         }
 
         let items = enrich_history_search_items(

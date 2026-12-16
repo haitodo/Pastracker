@@ -57,14 +57,17 @@ function HistoryItemDetails({
   action: ReactNode;
 }) {
   if (item.item_kind === "app") {
+    const heading = item.origin_kind === 1 ? "Android アプリ" : "アプリタイトル";
     return (
-      <section className="visit-details" aria-label="アプリタイトル">
+      <section className="visit-details" aria-label={heading}>
         <div className="visit-heading">
-          <span className="kicker">アプリタイトル</span>
+          <span className="kicker">{heading}</span>
           {action}
         </div>
         <h2 className="section-title">{item.title}</h2>
-        <div className="inspector-key">{item.app_name || item.subtitle}</div>
+        {(item.app_name || item.subtitle) !== item.title && (
+          <div className="inspector-key">{item.app_name || item.subtitle}</div>
+        )}
         <div className="visit-meta">
           <time className="tabular" dateTime={new Date(item.start_at).toISOString()}>
             {visitDateOnly.format(item.start_at)} {item.time_label}

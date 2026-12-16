@@ -1161,6 +1161,76 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(await pull("src-android", 3)).toEqual([]);
   });
 
+  it("searches encrypted Android usage and shared URLs in D1 and archived history", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv(true);
+    const now = Date.now();
+    const at = (Math.floor(now / 86_400_000) - 120) * 86_400_000;
+    const post = (path: string, token: string, payload: unknown) =>
+      worker.fetch(new Request(`https://app.example.com/v1/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }), env);
+    const phone = await post("admin/sources", appToken, {
+      device_id: "dev-phone", device_name: "Phone", name: "Phone", os: "android",
+      device_type: "mobile", source_id: "src-phone", source_type: "android_usage",
+    });
+    const { token_once } = await phone.json() as { token_once: string };
+    const session = (id: string, key: string, ms: number) => keyring.encryptAppSessionRecord({
+      record_id: id, os: "android", app_key: key, app_name: "メモ帳",
+      start_at: ms, end_at: ms + 10_000,
+    });
+    const key = "android:com.example.notes";
+    const tag = keyring.appTagHex("android", key);
+    const ingest = await post("ingest", token_once, {
+      schema_version: 3, batch_id: "phone-history", source_id: "src-phone",
+      records: [
+        session("first", key, at), session("second", key, at + 20_000),
+        session("other", "android:com.example.other", at + 86_400_000),
+        keyring.encryptWebVisitRecord({
+          record_id: "share", url: "https://example.org/", domain: "example.org",
+          visited_at: at + 40_000, origin_kind: 0, origin_visit_id: "android_share",
+        }),
+      ],
+    });
+    expect(await ingest.json()).toMatchObject({ accepted_count: 4, rejected: [] });
+    const search = async (params: string) => {
+      const res = await worker.fetch(new Request(
+        `https://app.example.com/v1/history/search?from=0&${params}`,
+        { headers: { authorization: `Bearer ${appToken}` } },
+      ), env);
+      expect(res.status).toBe(200);
+      return await res.json() as {
+        app_items: Array<{ record_id: string; enc_app_meta: string }>;
+        web_items: Array<{ record_id: string; origin_kind: number }>;
+        matched_manifests?: unknown[];
+      };
+    };
+    const q = keyring.computeQueryBloom("買い物リスト");
+    const named = `kind=app&origin_kind=1&android_apps=1&android_tags=${tag}&bf=${q.bf}&pbits=${q.pbits}`;
+    for (const archived of [false, true]) {
+      if (archived) {
+        const result = await post("admin/archive/run", appToken, { now_ms: now, hot_retention_days: 90 });
+        expect(await result.json()).toMatchObject({ archived_partitions: 2 });
+        expect((await search(named + "&stream_blobs=1")).matched_manifests).toHaveLength(1);
+      }
+      const all = await search("kind=all&android_apps=1");
+      expect(all.app_items).toHaveLength(2);
+      expect(all.web_items).toMatchObject([{ record_id: "share", origin_kind: 1 }]);
+      expect(await search("kind=all&android_apps=1&origin_kind=0")).toMatchObject({ app_items: [], web_items: [] });
+      expect((await search("kind=web&android_apps=1&origin_kind=1")).web_items).toHaveLength(1);
+      expect((await search("kind=app")).app_items).toEqual([]);
+      const filtered = await search(named);
+      expect(filtered.app_items).toMatchObject([{
+        record_id: "first", os: "android", title_tag: null, enc_window_title: null, active_ms: 20_000,
+      }]);
+      expect(keyring.decryptStrB64(`v1:app_ingest:${tag}`, filtered.app_items[0]!.enc_app_meta)).toContain(key);
+      expect(JSON.stringify(filtered)).not.toContain(key);
+    }
+    raw.exec("UPDATE archive_manifests SET schema_ver = 5, partition_bf = zeroblob(4096)");
+    expect((await search(named)).app_items).toHaveLength(1);
+  });
+
   it("supports intra-batch ciphertext dedup, v4 R2 dictionary-deduplicated cold app title pruning, and unified /v1/history/search", async () => {
     const { env, raw, r2Objects, appToken, keyring } = await setupEnv(true);
     const now = Date.UTC(2026, 11, 10, 12, 0, 0);

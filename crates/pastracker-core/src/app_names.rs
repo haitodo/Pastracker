@@ -60,6 +60,12 @@ pub struct AppNameResolver {
     pub(crate) known: HashMap<String, String>,
 }
 
+pub(crate) fn matches_app_query(key: &str, name: &str, title: Option<&str>, query: &str) -> bool {
+    name.to_lowercase().contains(query)
+        || title.is_some_and(|t| t.to_lowercase().contains(query))
+        || key.strip_prefix("android:").is_some_and(|p| p.to_lowercase().contains(query))
+}
+
 impl AppNameResolver {
     pub fn custom_name(&self, key: &str) -> Option<&str> {
         self.custom.get(key).map(String::as_str)

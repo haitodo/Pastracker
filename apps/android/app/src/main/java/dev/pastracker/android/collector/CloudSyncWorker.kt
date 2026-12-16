@@ -231,7 +231,7 @@ class CloudSyncWorker(
         }
 
         /**
-         * Hybrid Zero-Knowledge History Search (Web pages + PC App window titles):
+         * Hybrid history search for web pages, Windows titles and Android app usage:
          * - 30-day range: instant <2ms local SQLite search with 0 network bytes.
          * - 90-day / All-time (`days <= 0` or `days > 30`): queries `GET /v1/history/search` using
          *   2-tier Keyed Bloom Filter via Android 17 OkHttp (ECH/CT) and merges with local unsynced cache.
@@ -279,6 +279,7 @@ class CloudSyncWorker(
             val fromMs = if (days <= 0) 0L else nowMs - days.coerceIn(1, 3650).toLong() * 86_400_000L
             val toMs = nowMs + 60_000L
             val searchUrl = NativeBridge.nativeBuildCloudHistorySearchUrlV2(
+                dbPath,
                 masterKey,
                 rawEndpoint,
                 fromMs,

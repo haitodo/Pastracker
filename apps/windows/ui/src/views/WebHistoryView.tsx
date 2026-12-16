@@ -21,7 +21,6 @@ export interface HistoryHeaderSummary {
 interface Props {
   dayCutoffHour: number;
   scope?: DeviceScope;
-  onChangeScope?: (scope: DeviceScope) => void;
   selectedId?: string;
   onInspectItem: (item: HistorySearchItemView) => void;
   onSummaryChange?: (summary: HistoryHeaderSummary) => void;
@@ -48,7 +47,6 @@ function pageLabel(url: string): string {
 export function WebHistoryView({
   dayCutoffHour,
   scope = "all",
-  onChangeScope,
   selectedId,
   onInspectItem,
   onSummaryChange,
@@ -84,7 +82,7 @@ export function WebHistoryView({
   // Local SQLite retains 30 days across all synced devices; only >30d / All-Time needs Cloud D1+R2!
   const useCloud = days === 0 || days > 30;
   // Map the global title-bar device scope onto unified history origin_kind:
-  // all -> null, windows -> 0 (PC), android -> 1 (synced mobile web)
+  // all -> null, windows -> 0 (PC), android -> 1 (mobile web and Android apps)
   const originKind = scope === "windows" ? 0 : scope === "android" ? 1 : null;
 
   useEffect(() => {
@@ -162,8 +160,6 @@ export function WebHistoryView({
     arr.push(it);
     grouped.set(it.logical_date, arr);
   }
-
-  const isAndroidAppOnly = scope === "android" && kindFilter === "app";
 
   return (
     <section className="tab-view" aria-label="履歴検索">
@@ -297,38 +293,16 @@ export function WebHistoryView({
           <div className="card list-empty">
             <div>
               {loading
-                ? "タイトル・URL 履歴を検索しています..."
-                : isAndroidAppOnly
-                  ? "Android 端末のアプリ画面タイトルは記録対象外です。Web 履歴を見るか、対象デバイスを切り替えてください。"
-                  : days === 0 || days > 30
-                    ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
-                    : "直近キャッシュに一致する履歴が見つかりません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"}
+                ? "履歴を検索しています..."
+                : useCloud
+                  ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
+                  : "直近キャッシュに一致する履歴が見つかりません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"}
             </div>
-            {!loading && (isAndroidAppOnly || hasActiveFilters) && (
+            {!loading && hasActiveFilters && (
               <div className="list-empty-actions">
-                {isAndroidAppOnly && (
-                  <button
-                    type="button"
-                    className="pill-btn primary"
-                    onClick={() => setKindFilter("web")}
-                  >
-                    Web 履歴を表示
-                  </button>
-                )}
-                {isAndroidAppOnly && onChangeScope && (
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={() => onChangeScope("all")}
-                  >
-                    デバイスを「すべて」にする
-                  </button>
-                )}
-                {!isAndroidAppOnly && hasActiveFilters && (
-                  <button type="button" className="pill-btn" onClick={resetFilters}>
-                    絞り込みをリセット
-                  </button>
-                )}
+                <button type="button" className="pill-btn" onClick={resetFilters}>
+                  絞り込みをリセット
+                </button>
               </div>
             )}
           </div>
@@ -345,6 +319,7 @@ export function WebHistoryView({
                   const url = it.url ?? "";
                   const appKey = it.app_key ?? it.subtitle;
                   const appName = it.app_name ?? it.subtitle;
+                  const subtitle = isApp ? appName : url;
                   const pages = it.pages;
                   const isExpanded = expanded === it.record_id;
                   return (
@@ -408,17 +383,23 @@ export function WebHistoryView({
                         aria-current={selectedId === it.record_id}
                       >
                         <span className="history-title">{it.title || domain || appName}</span>
-                        <span
-                          className={isApp ? "history-url" : "mono history-url"}
-                          title={isApp ? appName : url}
-                        >
-                          {isApp ? appName : url}
-                        </span>
+                        {(!isApp || it.title !== subtitle) && (
+                          <span
+                            className={isApp ? "history-url" : "mono history-url"}
+                            title={subtitle}
+                          >
+                            {subtitle}
+                          </span>
+                        )}
                       </button>
                       <div className="history-badges">
                         {isApp ? (
                           <>
-                            <span className="badge-tag">アプリ</span>
+                            {it.origin_kind === 1 ? (
+                              <span className="badge-tag android">Android アプリ</span>
+                            ) : (
+                              <span className="badge-tag">アプリ</span>
+                            )}
                             {it.active_sec > 0 && (
                               <span className="badge-tag tabular">
                                 利用 {formatDuration(it.active_sec)}
@@ -462,7 +443,11 @@ export function WebHistoryView({
                           }}
                         >
                           {copiedId === it.record_id ? <CheckIcon /> : <CopyIcon />}
-                          <span>{copiedId === it.record_id ? "コピー済" : "タイトルコピー"}</span>
+                          <span>
+                            {copiedId === it.record_id
+                              ? "コピー済"
+                              : it.origin_kind === 1 ? "アプリ名コピー" : "タイトルコピー"}
+                          </span>
                         </button>
                       ) : (
                         <div className="history-actions">

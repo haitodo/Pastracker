@@ -117,4 +117,21 @@ test("pinned inspectors retain history details independently of domain or app us
   assert.match(appHtml, /14:00–14:40/);
   assert.match(appHtml, /利用 40分/);
   assert.match(appHtml, /過去30日間.*このアプリの利用時間を集計できる記録がありません/);
+
+  const mobileHtml = render(null, {
+    key: "android:com.example.notes",
+    period: "all",
+    historyItem: {
+      ...appHistoryItem,
+      app_key: "android:com.example.notes",
+      title: "メモ帳",
+      app_name: "メモ帳",
+      subtitle: "メモ帳",
+      origin_kind: 1,
+    },
+  });
+  assert.match(mobileHtml, /Android アプリ/);
+  assert.equal(mobileHtml.match(/メモ帳/g)?.length, 1);
+  assert.ok(!mobileHtml.includes("com.example.notes"));
+  assert.doesNotMatch(mobileHtml, /アプリタイトル/);
 });

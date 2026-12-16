@@ -1,7 +1,11 @@
 package dev.pastracker.android.ui
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
@@ -48,7 +53,6 @@ import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationShort
 import dev.pastracker.android.ui.theme.parseHexColor
-import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -68,7 +72,6 @@ private val historyDayHeaderFormat = DateTimeFormatter.ofPattern("yyyy年M月d�
 internal fun AndroidHistoryScreen(
     context: Context,
     scope: String,
-    onChangeScope: (String) -> Unit,
     query: String,
     onQueryChange: (String) -> Unit,
     kind: String,
@@ -79,10 +82,14 @@ internal fun AndroidHistoryScreen(
     onDaysChange: (Int) -> Unit,
     loading: Boolean,
     response: JSONObject?,
+    onRefresh: () -> Unit,
     onInspectItem: (entityKey: String, inspectItem: HistoryInspectItem) -> Unit,
     onSummaryText: (String) -> Unit,
 ) {
     val colors = LocalPastrackerColors.current
+    val usageSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        onRefresh()
+    }
     val rows = remember(response) {
         val arr = response?.optJSONArray("items")
         if (arr == null) emptyList() else List(arr.length()) { arr.getJSONObject(it) }
@@ -93,7 +100,6 @@ internal fun AndroidHistoryScreen(
     var copiedId by remember { mutableStateOf<String?>(null) }
 
     val hasActiveFilters = query.isNotBlank() || kind != "all" || domainFilter != null || days != 30
-    val isAndroidAppOnly = scope == "android" && kind == "app"
 
     LaunchedEffect(rows.size, loading, useCloud) {
         onSummaryText(
@@ -229,32 +235,32 @@ internal fun AndroidHistoryScreen(
         HorizontalDivider(color = colors.borderSubtle)
 
         if (rows.isEmpty()) {
+            val needsUsageAccess = !loading && response != null && scope != "windows" &&
+                kind != "web" && domainFilter == null && query.isBlank() &&
+                !UsageCollectWorker.hasUsageStatsPermission(context)
             Box(Modifier.fillMaxWidth().padding(14.dp)) {
                 CompactPanel {
                     val emptyText = when {
-                        loading || response == null -> "タイトル・URL 履歴を検索しています…"
-                        isAndroidAppOnly -> "Android 端末のアプリ画面タイトルは記録対象外です。Web 履歴を見るか、対象デバイスを切り替えてください。"
+                        loading || response == null -> "履歴を検索しています…"
+                        needsUsageAccess ->
+                            "この端末のアプリ利用履歴を記録するには、Pastracker に「使用状況へのアクセス」を許可してください。"
                         useCloud -> "一致する履歴はありません（全期間検索には設定画面でアプリ同期トークンと共通マスターキーを設定してください）。"
                         else -> "直近キャッシュに一致する履歴はありません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"
                     }
                     Text(emptyText, fontFamily = SansFont, fontSize = 13.sp, color = colors.textSecondary)
-                    if (!loading) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (isAndroidAppOnly) {
-                                CompactAction("Web 履歴を表示", highlighted = true, compactTouch = true) {
-                                    onKindChange("web")
-                                }
-                                CompactAction("すべて表示", outlined = true, compactTouch = true) {
-                                    onChangeScope("all")
-                                }
-                            } else if (hasActiveFilters) {
-                                CompactAction("絞り込みをリセット", outlined = true, compactTouch = true) {
-                                    onQueryChange("")
-                                    onKindChange("all")
-                                    onDomainFilterChange(null)
-                                    onDaysChange(30)
-                                }
-                            }
+                    if (needsUsageAccess) {
+                        CompactAction("使用状況へのアクセスを設定", highlighted = true, compactTouch = true) {
+                            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                            if (intent.resolveActivity(context.packageManager) == null) intent.data = null
+                            usageSettings.launch(intent)
+                        }
+                    }
+                    if (!loading && hasActiveFilters) {
+                        CompactAction("絞り込みをリセット", outlined = true, compactTouch = true) {
+                            onQueryChange("")
+                            onKindChange("all")
+                            onDomainFilterChange(null)
+                            onDaysChange(30)
                         }
                     }
                 }
@@ -375,14 +381,16 @@ internal fun AndroidHistoryScreen(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    text = if (isApp) appName else url.ifBlank { domain },
-                                    fontFamily = if (isApp) SansFont else MonoFont,
-                                    fontSize = 10.5.sp,
-                                    color = colors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (!isApp || title != appName) {
+                                    Text(
+                                        text = if (isApp) appName else url.ifBlank { domain },
+                                        fontFamily = if (isApp) SansFont else MonoFont,
+                                        fontSize = 10.5.sp,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
 
@@ -392,7 +400,9 @@ internal fun AndroidHistoryScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (isApp) {
+                            if (isApp && originKind == 1) {
+                                HistoryBadge("Android アプリ", colors.devAndroidSoft, colors.devAndroidText)
+                            } else if (isApp) {
                                 HistoryBadge("アプリ", colors.well, colors.textSecondary)
                             } else if (originKind == 1) {
                                 HistoryBadge("同期モバイル", colors.devAndroidSoft, colors.devAndroidText)

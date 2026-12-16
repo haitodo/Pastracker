@@ -2525,23 +2525,41 @@ impl LocalStore {
         Ok(true)
     }
 
-    pub fn query_titled_app_sessions(
+    pub(crate) fn query_history_app_sessions(
         &self,
         from_ms: i64,
         to_ms: i64,
+        origin_kind: Option<u8>,
+        query: Option<&str>,
         limit: usize,
     ) -> rusqlite::Result<Vec<AppSessionRecord>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT record_id, source_id, os, app_key, app_name, browser_family, window_title, start_at, end_at, quality, is_continued
              FROM cached_app_sessions
              WHERE start_at > ?1 AND start_at < ?2 AND end_at > ?3
-               AND window_title IS NOT NULL AND window_title != ''
+               AND os = ?4
+               AND (os = 'android' OR trim(window_title) != '')
+               AND (?5 IS NULL OR app_key IN (SELECT value FROM json_each(?5)))
              ORDER BY start_at DESC
-             LIMIT ?4",
+             LIMIT ?6",
         )?;
-        let rows = stmt
-            .query_map(
-                params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms, limit as i64],
+        // Keep independent candidate windows. A busy PC must not hide an older
+        // Android match (or vice versa) before display names are resolved.
+        let mut rows = Vec::new();
+        for (origin, os) in [(0, "windows"), (1, "android")] {
+            if origin_kind.is_some_and(|k| k != origin) {
+                continue;
+            }
+            let mut packages = None;
+            if os == "android" && let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+                let keys = self.matching_android_keys(q)?;
+                if keys.is_empty() {
+                    continue;
+                }
+                packages = Some(serde_json::Value::from(keys).to_string());
+            }
+            let matches = stmt.query_map(
+                params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms, os, packages, limit as i64],
                 |r| {
                     Ok(AppSessionRecord {
                         record_id: r.get(0)?,
@@ -2557,8 +2575,11 @@ impl LocalStore {
                         is_continued: r.get(10)?,
                     })
                 },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+            )?;
+            for row in matches {
+                rows.push(row?);
+            }
+        }
         Ok(rows)
     }
 

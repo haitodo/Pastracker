@@ -616,8 +616,8 @@ function decodeD1AppTitleRows(
     const atag = blobToBytes(r.app_tag);
     const ttag = blobToBytes(r.title_tag);
     const encWt = blobToBytes(r.enc_window_title);
-    if (!atag || !ttag || !encWt) continue;
     const encIngMeta = blobToBytes(r.enc_ingest_meta);
+    if (!atag || ((!ttag || !encWt) && (r.os !== "android" || !encIngMeta))) continue;
     const sAt = Number(r.start_at);
     const eAt = Number(r.end_at);
     out.push({
@@ -626,8 +626,8 @@ function decodeD1AppTitleRows(
       os: String(r.os),
       app_tag: bytesToHex(atag),
       enc_app_meta: encIngMeta ? bytesToBase64Url(encIngMeta) : null,
-      title_tag: bytesToHex(ttag),
-      enc_window_title: bytesToBase64Url(encWt),
+      title_tag: ttag ? bytesToHex(ttag) : null,
+      enc_window_title: encWt ? bytesToBase64Url(encWt) : null,
       start_at: sAt,
       end_at: eAt,
       active_ms: Math.max(0, eAt - sAt),
@@ -661,11 +661,19 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   const { qBf, hasBfMask, qPbits } = parseBloomQueryParams(u);
 
   const includeWeb = kindParam !== "app";
-  const includeApp =
-    kindParam !== "web" && domainTagBlob === null && (originKind === null || originKind === 0);
+  const allowApps = kindParam !== "web" && domainTagBlob === null;
+  const includeTitles = allowApps && (originKind === null || originKind === 0);
+  // Older clients can't decode an app hit with no encrypted window title.
+  const includeAndroid = allowApps && (originKind === null || originKind === 1)
+    && u.searchParams.get("android_apps") === "1";
+  const includeApp = includeTitles || includeAndroid;
+  const androidTags = includeAndroid
+    ? (u.searchParams.get("android_tags") ?? "").split(",").filter((t) => /^[0-9a-f]{32}$/.test(t))
+    : [];
 
-  const sourcesRes = await env.DB.prepare(`SELECT source_no FROM sources`).all<{
+  const sourcesRes = await env.DB.prepare(`SELECT source_no, source_type FROM sources`).all<{
     source_no: number;
+    source_type: string;
   }>();
   const sourceNos = sourcesRes.results.map((s) => s.source_no);
 
@@ -675,7 +683,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
 
   if (sourceNos.length > 0 && (includeWeb || includeApp)) {
     const filterWebByDict = includeWeb && (hasBfMask || domainTagBlob !== null);
-    const filterAppByDict = includeApp && hasBfMask;
+    const filterAppByDict = includeTitles && hasBfMask;
 
     // Stage 1: Dictionary pre-resolution
     const dictStmts: D1PreparedStatement[] = [];
@@ -737,6 +745,8 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
     const factStmts: Array<{ kind: "web" | "app"; stmt: D1PreparedStatement }> = [];
 
     if (includeWeb) {
+      // Local share intents on Android have origin_kind 0 in the raw event log.
+      const webOrigin = "CASE WHEN wv.origin_visit_id = 'android_share' THEN 1 ELSE wv.origin_kind END";
       if (matchedPageIds !== null) {
         for (const idChunk of chunkArray(matchedPageIds, 90)) {
           const binds: unknown[] = [fromMs, toMs, originKind];
@@ -750,13 +760,13 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
             stmt: env.DB.prepare(
               `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
                       COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                      wv.visited_at, wv.origin_kind, wv.origin_visit_id
+                      wv.visited_at, ${webOrigin} AS origin_kind, wv.origin_visit_id
                FROM web_visits wv
                JOIN web_pages wp ON wp.page_id = wv.page_id
                JOIN sources s ON s.source_no = wv.source_no
                WHERE wv.page_id IN (${idPh.join(",")})
                  AND wv.visited_at >= ?1 AND wv.visited_at < ?2
-                 AND (?3 IS NULL OR wv.origin_kind = ?3)
+                 AND (?3 IS NULL OR ${webOrigin} = ?3)
                ORDER BY wv.visited_at DESC
                LIMIT ?${binds.length}`,
             ).bind(...binds),
@@ -774,13 +784,13 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
           stmt: env.DB.prepare(
             `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
                     COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                    wv.visited_at, wv.origin_kind, wv.origin_visit_id
+                    wv.visited_at, ${webOrigin} AS origin_kind, wv.origin_visit_id
              FROM web_visits wv
              JOIN web_pages wp ON wp.page_id = wv.page_id
              JOIN sources s ON s.source_no = wv.source_no
              WHERE wv.source_no IN (${srcPh.join(",")})
                AND wv.visited_at >= ?1 AND wv.visited_at < ?2
-               AND (?3 IS NULL OR wv.origin_kind = ?3)
+               AND (?3 IS NULL OR ${webOrigin} = ?3)
              ORDER BY wv.visited_at DESC
              LIMIT ?${binds.length}`,
           ).bind(...binds),
@@ -788,7 +798,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
       }
     }
 
-    if (includeApp) {
+    if (includeTitles) {
       if (matchedTitleIds !== null) {
         // Uses `idx_app_sessions_title_time(title_id, start_at) WHERE title_id IS NOT NULL`!
         for (const idChunk of chunkArray(matchedTitleIds, 90)) {
@@ -811,6 +821,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
                JOIN sources s ON s.source_no = a.source_no
                JOIN devices d ON d.device_id = s.device_id
                WHERE a.title_id IS NOT NULL
+                 AND d.os = 'windows'
                  AND a.title_id IN (${idPh.join(",")})
                  AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
                ORDER BY a.start_at DESC
@@ -840,11 +851,35 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
              WHERE a.source_no IN (${srcPh.join(",")})
                AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
                AND a.title_id IS NOT NULL
+               AND d.os = 'windows'
              ORDER BY a.start_at DESC
              LIMIT ?${binds.length}`,
           ).bind(...binds),
         });
       }
+    }
+
+    if (includeAndroid && sourcesRes.results.some((s) => s.source_type === "android_usage")) {
+      // Seek by Android source and time. App names and package IDs stay on the client.
+      // One JSON bind keeps broad package searches below D1's parameter limit.
+      const tags = androidTags.length ? JSON.stringify(androidTags.map((t) => t.toUpperCase())) : null;
+      factStmts.push({
+        kind: "app",
+        stmt: env.DB.prepare(
+          `SELECT a.record_id, s.source_id, 'android' AS os,
+                  ap.app_tag, ap.enc_ingest_meta, a.start_at, a.end_at
+           FROM app_sessions a
+           JOIN apps ap ON ap.app_id = a.app_id
+           JOIN sources s ON s.source_no = a.source_no
+           WHERE a.source_no IN (SELECT source_no FROM sources WHERE source_type = 'android_usage')
+             AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
+             AND (?4 IS NULL OR a.app_id IN (
+               SELECT app_id FROM apps WHERE hex(app_tag) IN (SELECT value FROM json_each(?4))
+             ))
+           ORDER BY a.start_at DESC
+           LIMIT ?5`,
+        ).bind(fromMs - 86_400_000, toMs, fromMs, tags, rawAppScanCap),
+      });
     }
 
     if (factStmts.length > 0) {
@@ -867,7 +902,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   // Cold R2 tier resolution
   const matchedCold = skipR2
     ? []
-    : await findMatchingColdManifests(env, fromMs, toMs, qPbits);
+    : await findMatchingColdManifests(env, fromMs, toMs, qPbits, androidTags);
 
   if (streamBlobs) {
     // Zero-Worker-CPU mode: return hot D1 hits + pruned cold manifest descriptors for client-side Rust PSTA streaming
@@ -887,6 +922,8 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
     toMs,
     includeWeb,
     includeApp,
+    includeAndroid,
+    androidTags,
     domainTagHexFilter: domainTagBlob ? bytesToHex(domainTagBlob) : "",
     queryBf: qBf,
     originKindFilter: originKind,

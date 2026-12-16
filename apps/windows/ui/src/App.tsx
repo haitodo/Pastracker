@@ -759,7 +759,6 @@ export function App() {
                 <WebHistoryView
                   dayCutoffHour={dayCutoffHour}
                   scope={scope}
-                  onChangeScope={setScope}
                   selectedId={selection?.historyItem?.record_id}
                   onInspectItem={(item) =>
                     setSelection({

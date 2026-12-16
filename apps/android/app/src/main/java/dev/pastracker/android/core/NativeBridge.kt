@@ -138,6 +138,7 @@ object NativeBridge {
     ): String
 
     external fun nativeBuildCloudHistorySearchUrlV2(
+        dbPath: String,
         masterKey: String,
         baseUrl: String,
         fromMs: Long,

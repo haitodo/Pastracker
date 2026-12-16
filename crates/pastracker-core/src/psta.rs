@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use url::Url;
 
 use crate::analytics::CoalescedAppTitleSession;
-use crate::app_names::observed_name;
+use crate::app_names::{AppNameResolver, matches_app_query, observed_name};
 use crate::crypto::{bf256_matches, E2eeKeyring};
 use crate::db::url_text_matches_query;
 use crate::id::sha256_hex;
@@ -600,6 +600,27 @@ pub fn search_psta_v1_decrypted(
     web_limit: usize,
     app_raw_cap: usize,
 ) -> Result<(Vec<WebVisitRecord>, Vec<CoalescedAppTitleSession>), String> {
+    search_psta_with_app_names(
+        bytes, keyring, from_ms, to_ms, include_web, include_app, query, domain,
+        origin_kind_filter, web_limit, app_raw_cap, &AppNameResolver::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_psta_with_app_names(
+    bytes: &[u8],
+    keyring: &E2eeKeyring,
+    from_ms: i64,
+    to_ms: i64,
+    include_web: bool,
+    include_app: bool,
+    query: Option<&str>,
+    domain: Option<&str>,
+    origin_kind_filter: Option<u8>,
+    web_limit: usize,
+    app_raw_cap: usize,
+    names: &AppNameResolver,
+) -> Result<(Vec<WebVisitRecord>, Vec<CoalescedAppTitleSession>), String> {
     let d = parse_psta(bytes)?;
     if d.header.max_ts <= from_ms || d.header.min_ts >= to_ms {
         return Ok((Vec::new(), Vec::new()));
@@ -694,21 +715,14 @@ pub fn search_psta_v1_decrypted(
         }
     }
 
-    struct DecryptedAppEntry {
-        os: Option<String>,
-        app_key: String,
-        obs_name: Option<String>,
-        browser_family: Option<String>,
-    }
-
     struct DecryptedTitleEntry {
         app_idx: u32,
         window_title: String,
     }
 
-    let mut decrypted_apps: HashMap<u32, DecryptedAppEntry> = HashMap::new();
+    let mut decrypted_apps: HashMap<u32, Option<AppIngestMetaPlain>> = HashMap::new();
     let mut matching_titles: HashMap<u32, DecryptedTitleEntry> = HashMap::new();
-    if include_app && app_raw_cap > 0 {
+    if include_app && app_raw_cap > 0 && origin_kind_filter != Some(1) {
         for (idx, t) in d.titles.iter().enumerate() {
             if has_bf && !bf256_matches(&t.bf, &q_bf) {
                 continue;
@@ -721,36 +735,6 @@ pub fn search_psta_v1_decrypted(
             ) else {
                 continue;
             };
-            if !decrypted_apps.contains_key(&t.app_idx) {
-                if let Some(app) = d.apps.get(t.app_idx as usize) {
-                    let app_tag_hex = hex::encode(app.app_tag);
-                    let meta = app
-                        .enc_meta
-                        .as_deref()
-                        .and_then(|ct| {
-                            decrypt_scoped_str(keyring, &format!("v1:app_ingest:{app_tag_hex}"), ct)
-                        })
-                        .and_then(|json| serde_json::from_str::<AppIngestMetaPlain>(&json).ok());
-                    let entry = match meta {
-                        Some(m) => {
-                            let obs = observed_name(&m.app_key, &m.name).map(str::to_owned);
-                            DecryptedAppEntry {
-                                os: if m.os.is_empty() { None } else { Some(m.os) },
-                                app_key: m.app_key,
-                                obs_name: obs,
-                                browser_family: m.browser_family,
-                            }
-                        }
-                        None => DecryptedAppEntry {
-                            os: None,
-                            app_key: format!("app_tag:{app_tag_hex}"),
-                            obs_name: None,
-                            browser_family: None,
-                        },
-                    };
-                    decrypted_apps.insert(t.app_idx, entry);
-                }
-            }
             matching_titles.insert(
                 idx as u32,
                 DecryptedTitleEntry {
@@ -763,12 +747,9 @@ pub fn search_psta_v1_decrypted(
 
     let mut web_hits = Vec::new();
     let mut app_hits = Vec::new();
-    if matching_pages.is_empty() && matching_titles.is_empty() {
-        return Ok((web_hits, app_hits));
-    }
-
     let need_web = include_web && !matching_pages.is_empty() && web_limit > 0;
-    let need_app = include_app && !matching_titles.is_empty() && app_raw_cap > 0;
+    let has_android = origin_kind_filter != Some(0) && d.sources.iter().any(|s| s.os == "android");
+    let need_app = include_app && app_raw_cap > 0 && (has_android || !matching_titles.is_empty());
     let count = d.header.record_count as usize;
     let base = d.header.events_offset as usize;
 
@@ -792,7 +773,9 @@ pub fn search_psta_v1_decrypted(
                 continue;
             }
             let flags = d.bytes[off + 1];
-            let origin_kind = (flags >> 3) & 0x03;
+            let visit_idx = ev_u32(d.bytes, off + 44);
+            let origin_visit_id = d.pool.get(visit_idx as usize).and_then(|id| std::str::from_utf8(id).ok());
+            let origin_kind = if origin_visit_id == Some("android_share") { 1 } else { (flags >> 3) & 0x03 };
             if let Some(ok_filter) = origin_kind_filter {
                 if origin_kind != ok_filter {
                     continue;
@@ -826,7 +809,6 @@ pub fn search_psta_v1_decrypted(
                 }
             }
 
-            let visit_idx = ev_u32(d.bytes, off + 44);
             web_hits.push(WebVisitRecord {
                 record_id: read_event_record_id(&d, off, flags),
                 source_id: src.source_id.clone(),
@@ -835,20 +817,9 @@ pub fn search_psta_v1_decrypted(
                 title: eff_title,
                 visited_at: vt,
                 origin_kind,
-                origin_visit_id: d
-                    .pool
-                    .get(visit_idx as usize)
-                    .and_then(|id| std::str::from_utf8(id).ok())
-                    .map(str::to_owned),
+                origin_visit_id: origin_visit_id.map(str::to_owned),
             });
         } else if kind_code == PSTA_KIND_APP_SESSION && !app_done {
-            let secondary_idx = ev_u32(d.bytes, off + 40);
-            if secondary_idx == PSTA_NONE_U32 {
-                continue;
-            }
-            let Some(title) = matching_titles.get(&secondary_idx) else {
-                continue;
-            };
             let s_at = ev_i64(d.bytes, off + 20);
             let e_at = ev_i64(d.bytes, off + 28);
             if e_at <= from_ms || s_at >= to_ms {
@@ -857,19 +828,53 @@ pub fn search_psta_v1_decrypted(
             let Some(src) = d.sources.get(ev_u16(d.bytes, off + 2) as usize) else {
                 continue;
             };
-            let Some(app) = decrypted_apps.get(&title.app_idx) else {
+            let android = src.os == "android";
+            if origin_kind_filter.is_some_and(|k| k != u8::from(android)) {
                 continue;
+            }
+            let app_idx = ev_u32(d.bytes, off + 36);
+            let title_idx = ev_u32(d.bytes, off + 40);
+            let window_title = match matching_titles.get(&title_idx) {
+                Some(t) if t.app_idx == app_idx => Some(t.window_title.clone()),
+                None if android && title_idx == PSTA_NONE_U32 => None,
+                _ => continue,
+            };
+            let Some(app) = d.apps.get(app_idx as usize) else {
+                continue;
+            };
+            // Untitled Android usage references the app dictionary directly.
+            let meta = decrypted_apps.entry(app_idx).or_insert_with(|| {
+                let scope = format!("v1:app_ingest:{}", hex::encode(app.app_tag));
+                let json = decrypt_scoped_str(keyring, &scope, app.enc_meta.as_deref()?)?;
+                let meta: AppIngestMetaPlain = serde_json::from_str(&json).ok()?;
+                // Check each Android package once, before unrelated sessions consume the cap.
+                if android && let Some(q) = &q_lower {
+                    let name = names.resolve(&meta.app_key, Some(&meta.name), meta.browser_family.as_deref());
+                    if !matches_app_query(&meta.app_key, &name, None, q) {
+                        return None;
+                    }
+                }
+                Some(meta)
+            });
+            let (app_key, observed_app_name, browser_family) = match meta {
+                Some(m) => (
+                    m.app_key.clone(),
+                    observed_name(&m.app_key, &m.name).map(str::to_owned),
+                    m.browser_family.clone(),
+                ),
+                None if window_title.is_some() => (format!("app_tag:{}", hex::encode(app.app_tag)), None, None),
+                None => continue,
             };
             let flags = d.bytes[off + 1];
             let dur = (e_at - s_at).max(0);
             app_hits.push(CoalescedAppTitleSession {
                 record_id: read_event_record_id(&d, off, flags),
                 source_id: src.source_id.clone(),
-                os: app.os.clone().unwrap_or_else(|| src.os.clone()),
-                app_key: app.app_key.clone(),
-                observed_app_name: app.obs_name.clone(),
-                browser_family: app.browser_family.clone(),
-                window_title: title.window_title.clone(),
+                os: src.os.clone(),
+                app_key,
+                observed_app_name,
+                browser_family,
+                window_title,
                 start_at: s_at,
                 end_at: e_at,
                 active_ms: dur,

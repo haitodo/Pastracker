@@ -751,6 +751,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearc
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuildCloudHistorySearchUrlV2(
     mut env: JNIEnv,
     _class: JClass,
+    db_path: JString,
     master_key: JString,
     base_url: JString,
     from_ms: jlong,
@@ -778,6 +779,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         return to_jstring(&mut env, "");
     };
     let skip_r2 = q.trim().is_empty() && dom.is_none();
+    let store = LocalStore::open(&read_jstr(&mut env, &db_path)).ok();
     let url = SansIoSync::build_cloud_history_search_url_v2(
         &keyring,
         &norm_base,
@@ -790,6 +792,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         limit.clamp(1, 250) as usize,
         true,
         skip_r2,
+        store.as_ref(),
     );
     to_jstring(&mut env, &url)
 }
@@ -876,6 +879,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         limit.clamp(1, 250) as usize,
         true,
         skip_r2,
+        None,
     );
     to_jstring(&mut env, &url)
 }

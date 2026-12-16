@@ -204,7 +204,11 @@ internal fun EntityDetailSheet(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = if (h.isApp) "アプリタイトル" else "訪問ページ",
+                            text = when {
+                                !h.isApp -> "訪問ページ"
+                                h.originKind == 1 -> "Android アプリ"
+                                else -> "アプリタイトル"
+                            },
                             fontFamily = SansFont,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -217,14 +221,16 @@ internal fun EntityDetailSheet(
                             fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
                         )
-                        Text(
-                            text = h.url ?: h.subtitle,
-                            fontFamily = if (h.isApp) SansFont else MonoFont,
-                            fontSize = 11.sp,
-                            color = colors.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        if (!h.isApp || h.title != h.subtitle) {
+                            Text(
+                                text = h.url ?: h.subtitle,
+                                fontFamily = if (h.isApp) SansFont else MonoFont,
+                                fontSize = 11.sp,
+                                color = colors.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         val durPart = if (h.activeSec > 0) " · ${if (h.isApp) "利用" else "閲覧"} ${formatDurationShort(h.activeSec)}" else ""
                         val originPart = if (!h.isApp) (if (h.originKind == 1) " · 同期モバイル" else " · PCブラウザ") else ""
                         Text(

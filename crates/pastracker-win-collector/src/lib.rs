@@ -415,6 +415,7 @@ impl WindowsCloud {
         let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
         // Skip cold R2 scan when browsing with empty query + no domain filter (recent hot D1 rows already satisfy `limit`)
         let skip_r2 = !has_query && !has_domain;
+        let store = LocalStore::open(&self.db_path).map_err(|e| e.to_string())?;
         let url = SansIoSync::build_cloud_history_search_url_v2(
             &keyring,
             &base_url,
@@ -427,6 +428,7 @@ impl WindowsCloud {
             clamped_limit,
             true,
             skip_r2,
+            Some(&store),
         );
 
         let auth = format!("Bearer {}", app_sync_token.trim());
@@ -435,7 +437,6 @@ impl WindowsCloud {
             return Err(format!("Cloud search HTTP {}: {}", resp.status, resp.body));
         }
 
-        let store = LocalStore::open(&self.db_path).map_err(|e| e.to_string())?;
         let manifests = SansIoSync::extract_matched_manifests_from_search_response(&resp.body);
         let cold_blobs =
             fetch_or_cache_cold_psta_blobs(&store, &base_url, app_sync_token, &manifests)?;
