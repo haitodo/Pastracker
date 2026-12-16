@@ -13,6 +13,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,7 +24,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,7 +34,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -48,11 +48,11 @@ import dev.pastracker.android.core.KeystoreVault
 import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactField
 import dev.pastracker.android.ui.components.CompactPanel
 import dev.pastracker.android.ui.components.CompactSegments
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatTimestampShortJa
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +61,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AndroidSettingsScreen(
     context: Context,
@@ -218,7 +219,7 @@ internal fun AndroidSettingsScreen(
 
                 Text(
                     "送信待ち: ${pending}件 · 送信: ${formatTimestampShortJa(lastPush)} · 受信: ${if (lastPull > 0L) "#$batchSeq (${formatTimestampShortJa(lastPull)})" else "未受信"}",
-                    fontFamily = MonoFont,
+                    fontFamily = SansFont,
                     fontSize = 11.sp,
                     color = colors.textSecondary,
                 )
@@ -236,7 +237,7 @@ internal fun AndroidSettingsScreen(
                         )
                         Text(
                             sourceId,
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 11.sp,
                             color = colors.textSecondary,
                             maxLines = 2,
@@ -253,36 +254,26 @@ internal fun AndroidSettingsScreen(
                         feedbackMsg = "この端末の Source ID をクリップボードにコピーしました。"
                     }
                 }
-                OutlinedTextField(
+                CompactField(
                     value = endpoint,
                     onValueChange = { endpoint = it },
-                    modifier = Modifier.fillMaxWidth(),
                     label = { Text("Cloudflare Workers API URL") },
-                    shape = ControlShape,
-                    singleLine = true,
                 )
-                OutlinedTextField(
+                CompactField(
                     value = ingestToken,
                     onValueChange = { ingestToken = it },
-                    modifier = Modifier.fillMaxWidth(),
                     label = { Text(if (hasIngestToken) "書込専用トークン pst_ing_*（Keystore 保管済）" else "書込専用トークン (pst_ing_*)") },
                     visualTransformation = PasswordVisualTransformation(),
-                    shape = ControlShape,
-                    singleLine = true,
                 )
-                OutlinedTextField(
+                CompactField(
                     value = appSyncToken,
                     onValueChange = { appSyncToken = it },
-                    modifier = Modifier.fillMaxWidth(),
                     label = { Text(if (hasAppSyncToken) "双方向同期トークン pst_app_*（Keystore 保管済）" else "双方向同期トークン (pst_app_* · PC履歴受信)") },
                     visualTransformation = PasswordVisualTransformation(),
-                    shape = ControlShape,
-                    singleLine = true,
                 )
-                OutlinedTextField(
+                CompactField(
                     value = e2eeMasterKeyInput,
                     onValueChange = { e2eeMasterKeyInput = it },
-                    modifier = Modifier.fillMaxWidth(),
                     label = {
                         Text(
                             if (e2eeKeyId.isNotEmpty()) "E2EE マスターキー（Key ID: $e2eeKeyId）"
@@ -290,10 +281,8 @@ internal fun AndroidSettingsScreen(
                         )
                     },
                     visualTransformation = PasswordVisualTransformation(),
-                    shape = ControlShape,
-                    singleLine = true,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     CompactAction("保存", highlighted = true) {
                         val trimmedKey = e2eeMasterKeyInput.trim()
                         if (trimmedKey.isNotEmpty()) {
@@ -373,7 +362,7 @@ internal fun AndroidSettingsScreen(
                     }
                 }
                 feedbackMsg?.let { msg ->
-                    Text(msg, fontFamily = SansFont, fontSize = 11.5.sp, color = colors.stampText)
+                    Text(msg, fontFamily = SansFont, fontSize = 11.5.sp, color = colors.textPrimary)
                 }
             }
         }
@@ -398,7 +387,7 @@ internal fun AndroidSettingsScreen(
 
                 alerts.forEach { al ->
                     val lvl = al.optString("level", "notice")
-                    val alColor = if (lvl == "critical") colors.statusDanger else colors.devAndroidText
+                    val alColor = if (lvl == "critical") colors.statusDanger else colors.statusWarn
                     Text(
                         "⚠ ${al.optString("title")}",
                         fontFamily = SansFont,
@@ -413,7 +402,7 @@ internal fun AndroidSettingsScreen(
                     val status = m.optString("status", "ok")
                     val barColor = when (status) {
                         "critical" -> colors.statusDanger
-                        "warning", "notice" -> colors.devAndroidText
+                        "warning", "notice" -> colors.statusWarn
                         else -> colors.stamp
                     }
                     val unit = m.optString("unit", "rows")
@@ -441,13 +430,13 @@ internal fun AndroidSettingsScreen(
                             )
                             Text(
                                 "$valText (${"%.1f".format(pct)}%)",
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 11.sp,
                                 color = barColor,
                             )
                         }
                         Box(
-                            Modifier.fillMaxWidth().height(5.dp).background(colors.navigation, ControlShape),
+                            Modifier.fillMaxWidth().height(5.dp).background(colors.well, ControlShape),
                         ) {
                             val frac = (pct.toFloat() / 100f).coerceIn(0f, 1f)
                             Box(
@@ -460,13 +449,13 @@ internal fun AndroidSettingsScreen(
                 if (cpuObj != null) {
                     Text(
                         "Workers CPU: P50 ${"%.2f".format(cpuObj.optDouble("cpu_p50_ms", 0.0))} ms / P99 ${"%.2f".format(cpuObj.optDouble("cpu_p99_ms", 0.0))} ms (上限 10.0 ms)",
-                        fontFamily = MonoFont,
+                        fontFamily = SansFont,
                         fontSize = 11.sp,
                         color = colors.textMuted,
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (hasCfToken && cfAccountId.isNotBlank()) {
                         CompactAction(
                             if (isRefreshingCf) "取得中…" else "使用量を更新",
@@ -494,18 +483,14 @@ internal fun AndroidSettingsScreen(
                 }
 
                 if (showCfConfig) {
-                    OutlinedTextField(
+                    CompactField(
                         value = cfAccountId,
                         onValueChange = { cfAccountId = it },
-                        modifier = Modifier.fillMaxWidth(),
                         label = { Text("Cloudflare Account ID (32桁 hex)") },
-                        shape = ControlShape,
-                        singleLine = true,
                     )
-                    OutlinedTextField(
+                    CompactField(
                         value = cfApiTokenInput,
                         onValueChange = { cfApiTokenInput = it },
-                        modifier = Modifier.fillMaxWidth(),
                         label = {
                             Text(
                                 if (hasCfToken) "Analytics Read トークン（Keystore 保管済）"
@@ -513,8 +498,6 @@ internal fun AndroidSettingsScreen(
                             )
                         },
                         visualTransformation = PasswordVisualTransformation(),
-                        shape = ControlShape,
-                        singleLine = true,
                     )
                     CompactAction("監視設定を保存して取得", highlighted = true) {
                         val err = NativeBridge.nativeSaveCfMonitorConfig(dbPath, cfAccountId.trim(), null, null, null)
@@ -578,8 +561,8 @@ private fun HealthRow(label: String, ok: Boolean, onFix: () -> Unit) {
             if (ok) "許可済み" else "設定する ›",
             fontFamily = SansFont,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (ok) colors.stampText else colors.devAndroidText,
+            fontWeight = FontWeight.Medium,
+            color = if (ok) colors.textSecondary else colors.statusWarn,
         )
     }
 }

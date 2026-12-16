@@ -23,11 +23,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -51,13 +52,14 @@ import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactField
 import dev.pastracker.android.ui.components.CompactSegments
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.EntityTrendChart
 import dev.pastracker.android.ui.components.OutlineIcon
 import dev.pastracker.android.ui.components.PillShape
+import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatCategoryLabel
 import dev.pastracker.android.ui.theme.formatDurationCompact
@@ -150,7 +152,8 @@ internal fun EntityDetailSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.card,
+        shape = SheetShape,
+        containerColor = colors.popover,
         contentColor = colors.textPrimary,
     ) {
         LazyColumn(
@@ -179,13 +182,13 @@ internal fun EntityDetailSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        OutlineIcon(AppIcon.Back, colors.stampText, Modifier.size(14.dp))
+                        OutlineIcon(AppIcon.Back, colors.textPrimary, Modifier.size(14.dp))
                         Text(
                             text = "${request.backLabel} に戻る",
                             fontFamily = SansFont,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = colors.stampText,
+                            color = colors.textPrimary,
                         )
                     }
                 }
@@ -198,7 +201,7 @@ internal fun EntityDetailSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(ControlShape)
-                            .background(colors.elevated)
+                            .background(colors.panel)
                             .border(1.dp, colors.borderSubtle, ControlShape)
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -224,7 +227,7 @@ internal fun EntityDetailSheet(
                         if (!h.isApp || h.title != h.subtitle) {
                             Text(
                                 text = h.url ?: h.subtitle,
-                                fontFamily = if (h.isApp) SansFont else MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 11.sp,
                                 color = colors.textSecondary,
                                 maxLines = 2,
@@ -235,13 +238,13 @@ internal fun EntityDetailSheet(
                         val originPart = if (!h.isApp) (if (h.originKind == 1) " · 同期モバイル" else " · PCブラウザ") else ""
                         Text(
                             text = "${h.logicalDate} ${h.timeLabel}$originPart$durPart",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 11.sp,
                             color = colors.textMuted,
                         )
                         val openUrl = h.url
                         if (!h.isApp && !openUrl.isNullOrBlank() && (openUrl.startsWith("https://") || openUrl.startsWith("http://"))) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
                                 CompactAction("ブラウザで開く", icon = AppIcon.ExternalLink, highlighted = true, compactTouch = true) {
                                     openExternalBrowser(context, openUrl)
                                 }
@@ -326,13 +329,10 @@ internal fun EntityDetailSheet(
 
                         if (entityType == "app" && editingName != null) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedTextField(
+                                CompactField(
                                     value = editingName!!,
                                     onValueChange = { editingName = it },
                                     label = { Text("アプリの表示名") },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = ControlShape,
-                                    singleLine = true,
                                 )
                                 nameError?.let {
                                     Text(it, fontFamily = SansFont, fontSize = 11.sp, color = colors.statusDanger)
@@ -424,7 +424,7 @@ internal fun EntityDetailSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(ControlShape)
-                            .background(colors.elevated)
+                            .background(colors.panel)
                             .border(1.dp, colors.borderSubtle, ControlShape)
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -437,7 +437,7 @@ internal fun EntityDetailSheet(
                             Column {
                                 Text(sectionTitle, fontFamily = SansFont, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
                                 if (breakdownTotal > 0) {
-                                    Text(formatDurationShort(breakdownTotal), fontFamily = MonoFont, fontSize = 10.5.sp, color = colors.textMuted)
+                                    Text(formatDurationShort(breakdownTotal), fontFamily = SansFont, fontSize = 10.5.sp, color = colors.textMuted)
                                 }
                             }
                             CompactSegments(
@@ -501,13 +501,13 @@ internal fun EntityDetailSheet(
                                                         )
                                                         Text(
                                                             formatDurationCompact(grpDur),
-                                                            fontFamily = MonoFont,
+                                                            fontFamily = SansFont,
                                                             fontSize = 11.sp,
                                                             color = colors.textSecondary,
                                                         )
                                                     }
                                                     Box(Modifier.fillMaxWidth().height(3.dp).clip(PillShape).background(colors.well)) {
-                                                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(grpColor, PillShape))
+                                                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(colors.categoryAccent(grpColor), PillShape))
                                                     }
                                                 }
                                             }
@@ -551,7 +551,7 @@ internal fun EntityDetailSheet(
                                                     )
                                                     Text(
                                                         text = formatDurationCompact(pg.optInt("duration_sec", 0)),
-                                                        fontFamily = MonoFont,
+                                                        fontFamily = SansFont,
                                                         fontSize = 10.sp,
                                                         color = colors.textMuted,
                                                     )
@@ -591,10 +591,10 @@ internal fun EntityDetailSheet(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f).padding(end = 8.dp),
                                             )
-                                            Text(formatDurationCompact(dur), fontFamily = MonoFont, fontSize = 11.sp, color = colors.textSecondary)
+                                            Text(formatDurationCompact(dur), fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary)
                                         }
                                         Box(Modifier.fillMaxWidth().height(3.dp).clip(PillShape).background(colors.well)) {
-                                            Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(brandColor, PillShape))
+                                            Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(colors.categoryAccent(brandColor), PillShape))
                                         }
                                     }
                                 }
@@ -628,7 +628,7 @@ internal fun EntityDetailSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(ControlShape)
-                            .background(colors.elevated)
+                            .background(colors.panel)
                             .border(1.dp, colors.borderSubtle, ControlShape)
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -646,18 +646,19 @@ internal fun EntityDetailSheet(
                             )
                         }
                         FlowRow(
+                            modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             catOptions.forEach { opt ->
                                 val active = activeCatId == opt.id
-                                val dotColor = parseHexColor(opt.colorHex, colors.stamp)
+                                val dotColor = colors.categoryAccent(parseHexColor(opt.colorHex, colors.catOther))
                                 Row(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(if (active) dotColor.copy(alpha = 0.16f) else colors.card)
-                                        .border(1.dp, if (active) dotColor else colors.borderSubtle, PillShape)
-                                        .clickable(enabled = !busy, role = Role.RadioButton) {
+                                        .background(if (active) colors.stampSoft else colors.canvas)
+                                        .border(1.dp, if (active) colors.borderActive else colors.borderSubtle, PillShape)
+                                        .selectable(active, enabled = !busy, role = Role.RadioButton) {
                                             busy = true
                                             coroutineScope.launch {
                                                 withContext(Dispatchers.IO) {
@@ -686,11 +687,11 @@ internal fun EntityDetailSheet(
                                         text = opt.name,
                                         fontFamily = SansFont,
                                         fontSize = 11.5.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = colors.textPrimary,
+                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (active) colors.textPrimary else colors.textSecondary,
                                     )
                                     if (active) {
-                                        OutlineIcon(AppIcon.Check, dotColor, Modifier.size(12.dp))
+                                        OutlineIcon(AppIcon.Check, colors.stamp, Modifier.size(12.dp))
                                     }
                                 }
                             }
@@ -712,7 +713,7 @@ internal fun EntityDetailSheet(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(ControlShape)
-                                        .background(colors.elevated)
+                                        .background(colors.panel)
                                         .border(0.5.dp, colors.borderSubtle, ControlShape)
                                         .clickable { openExternalBrowser(context, pUrl) }
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -723,7 +724,7 @@ internal fun EntityDetailSheet(
                                         text = "${pg.optString("logical_date")} ${pg.optString("time_label")}" +
                                             (if (pDur > 0) " · ${formatDurationShort(pDur)}" else "") +
                                             " · $pUrl",
-                                        fontFamily = MonoFont,
+                                        fontFamily = SansFont,
                                         fontSize = 10.sp,
                                         color = colors.textMuted,
                                         maxLines = 1,
@@ -745,13 +746,13 @@ private fun KpiTile(label: String, value: String, modifier: Modifier = Modifier)
     Column(
         modifier = modifier
             .clip(ControlShape)
-            .background(colors.elevated)
+            .background(colors.panel)
             .border(1.dp, colors.borderSubtle, ControlShape)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(label, fontFamily = SansFont, fontSize = 10.5.sp, color = colors.textMuted)
-        Text(value, fontFamily = MonoFont, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
+        Text(value, fontFamily = SansFont, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
     }
 }
 

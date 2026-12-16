@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,7 +25,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,13 +44,13 @@ import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactFilterChip
 import dev.pastracker.android.ui.components.CompactPanel
+import dev.pastracker.android.ui.components.CompactSearch
 import dev.pastracker.android.ui.components.CompactSegments
 import dev.pastracker.android.ui.components.ControlShape
-import dev.pastracker.android.ui.components.OutlineIcon
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationShort
 import dev.pastracker.android.ui.theme.parseHexColor
@@ -68,6 +69,7 @@ private val historyPeriodOptions = listOf(
 )
 private val historyDayHeaderFormat = DateTimeFormatter.ofPattern("yyyy年M月d日(E)", Locale.JAPAN)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AndroidHistoryScreen(
     context: Context,
@@ -121,25 +123,14 @@ internal fun AndroidHistoryScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .background(colors.chrome)
+                .padding(start = 10.dp, end = 10.dp, top = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            OutlinedTextField(
+            CompactSearch(
                 value = query,
                 onValueChange = onQueryChange,
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("タイトル・URL・アプリ名を検索…", fontSize = 13.sp) },
-                leadingIcon = { OutlineIcon(AppIcon.Search, colors.textMuted, Modifier.size(16.dp)) },
-                trailingIcon = if (query.isNotEmpty()) {
-                    {
-                        CompactAction(icon = AppIcon.Close, description = "検索クリア", compactTouch = true) {
-                            onQueryChange("")
-                        }
-                    }
-                } else null,
-                shape = ControlShape,
-                singleLine = true,
+                placeholder = "タイトル・URL・アプリ名を検索…",
             )
 
             CompactSegments(
@@ -154,32 +145,16 @@ internal fun AndroidHistoryScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation)
+                .background(colors.chrome)
                 .horizontalScroll(rememberScrollState())
-                .padding(start = 10.dp, end = 10.dp, bottom = 6.dp),
+                .padding(start = 10.dp, end = 10.dp, bottom = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             historyKindOptions.forEach { (k, label) ->
-                val active = kind == k
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(if (active) colors.stampSoft else colors.card)
-                        .border(1.dp, if (active) colors.stamp else colors.borderSubtle, PillShape)
-                        .clickable(role = Role.RadioButton) {
-                            onKindChange(k)
-                            if (k == "app") onDomainFilterChange(null)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = label,
-                        fontFamily = SansFont,
-                        fontSize = 11.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) colors.stampText else colors.textPrimary,
-                    )
+                CompactFilterChip(label, active = kind == k) {
+                    onKindChange(k)
+                    if (k == "app") onDomainFilterChange(null)
                 }
             }
 
@@ -188,34 +163,24 @@ internal fun AndroidHistoryScreen(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(colors.stampSoft)
-                        .border(1.dp, colors.stamp, PillShape)
+                        .border(1.dp, colors.borderActive, PillShape)
                         .clickable { onDomainFilterChange(null) }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(domainFilter, fontFamily = MonoFont, fontSize = 11.sp, color = colors.stampText)
-                    Text("×", fontSize = 11.sp, color = colors.stampText)
+                    Text(domainFilter, fontFamily = SansFont, fontSize = 11.sp, color = colors.textPrimary)
+                    Text("×", fontSize = 11.sp, color = colors.textPrimary)
                 }
             }
 
             if (hasActiveFilters) {
-                Text(
-                    text = "リセット",
-                    fontFamily = SansFont,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.stampText,
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .clickable {
-                            onQueryChange("")
-                            onKindChange("all")
-                            onDomainFilterChange(null)
-                            onDaysChange(30)
-                        }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
+                CompactAction("リセット", compactTouch = true) {
+                    onQueryChange("")
+                    onKindChange("all")
+                    onDomainFilterChange(null)
+                    onDaysChange(30)
+                }
             }
 
             Text(
@@ -224,7 +189,7 @@ internal fun AndroidHistoryScreen(
                     useCloud -> "クラウド横断"
                     else -> "ローカル30日"
                 },
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 10.sp,
                 color = colors.textMuted,
                 modifier = Modifier
@@ -280,7 +245,7 @@ internal fun AndroidHistoryScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(colors.navigation)
+                            .background(colors.chrome)
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -294,7 +259,7 @@ internal fun AndroidHistoryScreen(
                         )
                         Text(
                             text = "${dayRows.size}件",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 10.5.sp,
                             color = colors.textMuted,
                         )
@@ -329,7 +294,7 @@ internal fun AndroidHistoryScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(colors.card)
+                            .background(colors.canvas)
                             .clickable(role = Role.Button) {
                                 onInspectItem(
                                     inspectEntityKey,
@@ -345,8 +310,8 @@ internal fun AndroidHistoryScreen(
                                     ),
                                 )
                             }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                            .padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 3.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -355,7 +320,7 @@ internal fun AndroidHistoryScreen(
                         ) {
                             Text(
                                 text = timeLabel,
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 11.sp,
                                 color = colors.textMuted,
                             )
@@ -384,7 +349,7 @@ internal fun AndroidHistoryScreen(
                                 if (!isApp || title != appName) {
                                     Text(
                                         text = if (isApp) appName else url.ifBlank { domain },
-                                        fontFamily = if (isApp) SansFont else MonoFont,
+                                        fontFamily = SansFont,
                                         fontSize = 10.5.sp,
                                         color = colors.textSecondary,
                                         maxLines = 1,
@@ -400,67 +365,53 @@ internal fun AndroidHistoryScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (isApp && originKind == 1) {
-                                HistoryBadge("Android アプリ", colors.devAndroidSoft, colors.devAndroidText)
-                            } else if (isApp) {
-                                HistoryBadge("アプリ", colors.well, colors.textSecondary)
-                            } else if (originKind == 1) {
-                                HistoryBadge("同期モバイル", colors.devAndroidSoft, colors.devAndroidText)
-                            }
-                            if (activeSec > 0) {
-                                HistoryBadge(
-                                    text = "${if (isApp) "利用" else "閲覧"} ${formatDurationShort(activeSec)}",
-                                    bg = colors.well,
-                                    fg = colors.textSecondary,
-                                )
-                            }
-                            if (pages.size > 1) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(colors.stampSoft)
-                                        .clickable { expandedPagesId = if (pagesOpen) null else id }
-                                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                                ) {
+                            FlowRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                if (isApp && originKind == 1) {
+                                    HistoryBadge("Android アプリ", colors.devAndroidSoft, colors.statusWarn)
+                                } else if (isApp) {
+                                    HistoryBadge("アプリ", colors.well, colors.textSecondary)
+                                } else if (originKind == 1) {
+                                    HistoryBadge("同期モバイル", colors.devAndroidSoft, colors.statusWarn)
+                                }
+                                if (activeSec > 0) {
+                                    HistoryBadge(
+                                        text = "${if (isApp) "利用" else "閲覧"} ${formatDurationShort(activeSec)}",
+                                        bg = colors.well,
+                                        fg = colors.textSecondary,
+                                    )
+                                }
+                                if (pages.size > 1) {
                                     Text(
                                         text = "${pages.size}ページ ${if (pagesOpen) "▴" else "▾"}",
-                                        fontFamily = SansFont,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = colors.stampText,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        modifier = Modifier
+                                            .clip(PillShape)
+                                            .background(colors.stampSoft)
+                                            .clickable(role = Role.Button) { expandedPagesId = if (pagesOpen) null else id }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
                                     )
                                 }
                             }
-                            Box(Modifier.weight(1f))
                             if (!isApp && (url.startsWith("https://") || url.startsWith("http://"))) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(ControlShape)
-                                        .background(colors.stampSoft)
-                                        .clickable(role = Role.Button) { openExternalBrowser(context, url) }
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                ) {
-                                    Text("開く", fontFamily = SansFont, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = colors.stampText)
+                                CompactAction(icon = AppIcon.ExternalLink, description = "ブラウザで開く", compactTouch = true) {
+                                    openExternalBrowser(context, url)
                                 }
                             }
                             val copyTarget = if (isApp) title else url
                             if (copyTarget.isNotBlank()) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(ControlShape)
-                                        .background(colors.well)
-                                        .clickable(role = Role.Button) {
-                                            copyToClipboard(context, copyTarget)
-                                            copiedId = rowKey
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                CompactAction(
+                                    icon = if (copiedId == rowKey) AppIcon.Check else AppIcon.Copy,
+                                    description = if (copiedId == rowKey) "コピー済み" else "コピー",
+                                    compactTouch = true,
                                 ) {
-                                    Text(
-                                        text = if (copiedId == rowKey) "コピー済" else "コピー",
-                                        fontFamily = SansFont,
-                                        fontSize = 10.5.sp,
-                                        color = if (copiedId == rowKey) colors.statusLive else colors.textSecondary,
-                                    )
+                                    copyToClipboard(context, copyTarget)
+                                    copiedId = rowKey
                                 }
                             }
                         }
@@ -472,7 +423,7 @@ internal fun AndroidHistoryScreen(
                                     .fillMaxWidth()
                                     .padding(start = 42.dp, top = 2.dp)
                                     .clip(ControlShape)
-                                    .background(colors.elevated)
+                                    .background(colors.panel)
                                     .border(0.5.dp, colors.borderSubtle, ControlShape)
                                     .padding(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -487,7 +438,7 @@ internal fun AndroidHistoryScreen(
                                     ) {
                                         Text(
                                             text = "${pg.optString("time_label")} · ${formatPageUrlLabel(pUrl)}",
-                                            fontFamily = MonoFont,
+                                            fontFamily = SansFont,
                                             fontSize = 10.5.sp,
                                             color = colors.textSecondary,
                                             maxLines = 1,
@@ -498,7 +449,7 @@ internal fun AndroidHistoryScreen(
                                             text = if (copiedId == pId) "済" else "コピー",
                                             fontFamily = SansFont,
                                             fontSize = 10.sp,
-                                            color = if (copiedId == pId) colors.statusLive else colors.stampText,
+                                            color = if (copiedId == pId) colors.statusLive else colors.textPrimary,
                                             modifier = Modifier.clickable {
                                                 copyToClipboard(context, pUrl)
                                                 copiedId = pId
@@ -509,7 +460,7 @@ internal fun AndroidHistoryScreen(
                             }
                         }
                     }
-                    HorizontalDivider(color = colors.borderSubtle)
+                    HorizontalDivider(color = colors.borderHairline)
                 }
             }
         }

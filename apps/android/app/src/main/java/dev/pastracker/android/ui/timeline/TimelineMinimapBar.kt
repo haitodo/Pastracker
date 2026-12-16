@@ -32,7 +32,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -40,8 +39,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
+import dev.pastracker.android.ui.theme.TabularStyle
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.parseHexColor
 import kotlin.math.max
@@ -149,12 +148,16 @@ internal fun TimelineMinimapBar(
         list
     }
 
+    val accents = remember(blocks, colors) {
+        blocks.map { it.categoryColor }.distinct().associateWith {
+            colors.categoryAccent(parseHexColor(it, colors.catOther))
+        }
+    }
     val hourLabelStyle = remember(colors) {
-        TextStyle(
-            fontFamily = MonoFont,
-            fontSize = 8.sp,
-            lineHeight = 9.sp,
-            color = colors.textMuted.copy(alpha = 0.78f),
+        TabularStyle.copy(
+            fontSize = 9.sp,
+            lineHeight = 10.sp,
+            color = colors.textMuted,
         )
     }
 
@@ -181,7 +184,7 @@ internal fun TimelineMinimapBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.navigation)
+            .background(colors.chrome)
             .border(width = 0.5.dp, color = colors.borderSubtle)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -215,7 +218,7 @@ internal fun TimelineMinimapBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(24.dp)
+                .height(18.dp + with(density) { 10.sp.toDp() })
                 .background(colors.canvas)
                 .border(0.5.dp, colors.borderSubtle)
                 .onSizeChanged { trackWidthPx = max(1f, it.width.toFloat()) }
@@ -256,8 +259,8 @@ internal fun TimelineMinimapBar(
                 }
 
                 // Activity ribbon
-                val ribbonTop = 4.dp.toPx()
-                val ribbonHeight = h - 8.dp.toPx()
+                val ribbonHeight = 9.dp.toPx()
+                val ribbonTop = h - ribbonHeight - 4.dp.toPx()
                 val minSegW = 1.5.dp.toPx()
                 val segCorner = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
                 for (blk in blocks) {
@@ -269,7 +272,7 @@ internal fun TimelineMinimapBar(
                     val isActivity = blk.kind == "activity"
                     val isMuted = isActivity && mutedCategories.contains(blk.categoryId)
                     val segColor = if (isActivity) {
-                        parseHexColor(blk.categoryColor, colors.stamp)
+                        accents.getValue(blk.categoryColor)
                             .copy(alpha = if (isMuted) 0.16f else 0.88f)
                     } else {
                         colors.textMuted.copy(alpha = 0.28f)
@@ -284,13 +287,13 @@ internal fun TimelineMinimapBar(
                     )
                 }
 
-                // Current-time red indicator
+                // Current-time indicator
                 if (nowMs != null && nowMs in visibleStartMs..visibleEndMs) {
                     val nx = ((nowMs - visibleStartMs).toFloat() / totalSpanMs.toFloat()) * w
                     drawLine(
-                        color = Color(0xFFEF4444),
-                        start = Offset(nx, 0f),
-                        end = Offset(nx, h),
+                        color = colors.stamp,
+                        start = Offset(nx, ribbonTop - 2.dp.toPx()),
+                        end = Offset(nx, h - 2.dp.toPx()),
                         strokeWidth = 1.5.dp.toPx(),
                     )
                 }
@@ -306,16 +309,16 @@ internal fun TimelineMinimapBar(
                     density = this.density,
                     isFitMode = isFitMode,
                 )
-                val minLensW = 8.dp.toPx()
+                val minLensW = minOf(8.dp.toPx(), w)
                 val lensLeft = (((win.startMs - visibleStartMs).toFloat() / totalSpanMs.toFloat()) * w)
-                    .coerceIn(0f, w)
+                    .coerceIn(0f, w - minLensW)
                 val lensRight = (((win.endMs - visibleStartMs).toFloat() / totalSpanMs.toFloat()) * w)
                     .coerceIn(lensLeft + minLensW, w)
                 val lensW = (lensRight - lensLeft).coerceAtLeast(minLensW)
                 val lensCorner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
 
                 if (!win.isFullView) {
-                    val veilColor = if (colors.isDark) Color(0x88000000) else Color(0xAAEEF2F6)
+                    val veilColor = if (colors.isDark) Color(0x8F000000) else Color(0xB8F6F6F6)
                     if (lensLeft > 0f) {
                         drawRect(veilColor, topLeft = Offset.Zero, size = Size(lensLeft, h))
                     }
@@ -340,7 +343,7 @@ internal fun TimelineMinimapBar(
 
                 // Hour labels pinned to tick positions directly inside Canvas
                 val labelOffsetX = 2.dp.toPx()
-                val labelOffsetY = 1.dp.toPx()
+                val labelOffsetY = 2.dp.toPx()
                 for ((frac, text) in hourLabels) {
                     if (frac <= 0.94f) {
                         val layoutResult = textMeasurer.measure(text, hourLabelStyle)
@@ -404,9 +407,9 @@ private fun MinimapReadoutText(
     }
     Text(
         text = readout,
-        fontFamily = MonoFont,
+        fontFamily = SansFont,
         fontSize = 10.sp,
-        color = if (!isFullView || isDragging) colors.stampText else colors.textSecondary,
+        color = if (!isFullView || isDragging) colors.textPrimary else colors.textSecondary,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )

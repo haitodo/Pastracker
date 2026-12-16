@@ -2,22 +2,18 @@ package dev.pastracker.android.ui
 
 import android.app.DatePickerDialog
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,12 +27,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.PastrackerApplication
@@ -44,13 +38,14 @@ import dev.pastracker.android.collector.UsageCollectWorker
 import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactFilterChip
 import dev.pastracker.android.ui.components.CompactPanel
 import dev.pastracker.android.ui.components.CompactSegments
-import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.OutlineIcon
 import dev.pastracker.android.ui.components.PillShape
+import dev.pastracker.android.ui.components.raisedPill
+import dev.pastracker.android.ui.components.segmentTrack
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.parseHexColor
@@ -82,6 +77,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private val timelineZone = ZoneId.of("Asia/Tokyo")
+private val weekDateFormat = DateTimeFormatter.ofPattern("M/d", Locale.JAPAN)
 private val shortDateLabelFormat = DateTimeFormatter.ofPattern("M/d(E)", Locale.JAPAN)
 
 internal data class TimelineHeaderSummary(
@@ -98,7 +94,7 @@ internal fun AndroidTimelineScreen(
     reloadTick: Int,
     darkMode: Boolean,
     onTodayStatus: (activeSec: Int, isPaused: Boolean, startLabel: String?) -> Unit,
-    onHeaderSummary: (TimelineHeaderSummary) -> Unit,
+    onHeaderSummary: (TimelineHeaderSummary?) -> Unit,
     onCategoriesLoaded: (List<CategoryDef>) -> Unit,
     onResumeCollection: () -> Unit,
     onOpenCategoryManager: () -> Unit,
@@ -163,6 +159,7 @@ internal fun AndroidTimelineScreen(
             }
         }
         failed = result.isFailure
+        if (failed) onHeaderSummary(null)
         result.onSuccess { (dVm, wVm) ->
             if (dVm != null) {
                 dayVm = dVm
@@ -228,9 +225,11 @@ internal fun AndroidTimelineScreen(
     val zoomPct = ((activeEffectiveDp / activeDefaultDp) * 100f).roundToInt()
     val hasActiveFilter = mutedCategories.isNotEmpty() || !showIdle
 
-    val dateButtonLabel = when {
-        mode == TimelineMode.WEEK && !weekVm?.weekRangeLabel.isNullOrBlank() -> weekVm!!.weekRangeLabel
-        else -> date.format(shortDateLabelFormat)
+    val dateButtonLabel = if (mode == TimelineMode.WEEK) {
+        val monday = date.minusDays(date.dayOfWeek.value - 1L)
+        "${monday.format(weekDateFormat)}–${monday.plusDays(6).format(weekDateFormat)}"
+    } else {
+        date.format(shortDateLabelFormat)
     }
 
     Column(Modifier.fillMaxSize().background(colors.canvas)) {
@@ -238,13 +237,14 @@ internal fun AndroidTimelineScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation)
+                .background(colors.chrome)
                 .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             CompactAction(
                 icon = AppIcon.Previous,
+                outlined = true,
                 description = if (mode == TimelineMode.WEEK) "前の週" else "前の日",
                 compactTouch = true,
             ) {
@@ -252,6 +252,7 @@ internal fun AndroidTimelineScreen(
             }
             CompactAction(
                 label = dateButtonLabel,
+                modifier = Modifier.weight(1f),
                 description = "日付を選択",
                 outlined = true,
                 compactTouch = true,
@@ -271,6 +272,7 @@ internal fun AndroidTimelineScreen(
             }
             CompactAction(
                 icon = AppIcon.Next,
+                outlined = true,
                 description = if (mode == TimelineMode.WEEK) "次の週" else "次の日",
                 enabled = date < today,
                 compactTouch = true,
@@ -286,7 +288,6 @@ internal fun AndroidTimelineScreen(
                 selectedDate = null
                 inspectedBlock = null
             }
-            Spacer(Modifier.weight(1f))
             CompactSegments(
                 options = listOf(TimelineMode.DAY to "日", TimelineMode.WEEK to "週"),
                 selected = mode,
@@ -303,18 +304,16 @@ internal fun AndroidTimelineScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation)
+                .background(colors.chrome)
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 3.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             // Zoom cluster
             Row(
                 modifier = Modifier
-                    .clip(ControlShape)
-                    .background(colors.well)
-                    .border(1.dp, colors.borderSubtle, ControlShape)
+                    .segmentTrack(colors)
                     .padding(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(1.dp),
@@ -341,7 +340,6 @@ internal fun AndroidTimelineScreen(
                 ZoomPillSegment(
                     label = "$zoomPct%",
                     active = !isFitMode && zoomPct == 100,
-                    mono = true,
                     onClick = { issueZoom(ZoomCommandKind.RESET) },
                 )
                 ZoomIconSegment(
@@ -357,27 +355,12 @@ internal fun AndroidTimelineScreen(
                 options = listOf(true to "稼働帯", false to "24h"),
                 selected = trimToActive,
                 onSelect = { trimToActive = it },
-                modifier = Modifier.width(106.dp),
+                modifier = Modifier.width(96.dp),
                 height = 28.dp,
             )
 
             if (mode == TimelineMode.DAY && dayVm?.isToday == true) {
-                Box(
-                    modifier = Modifier
-                        .clip(ControlShape)
-                        .background(colors.card)
-                        .border(1.dp, colors.borderSubtle, ControlShape)
-                        .clickable(role = Role.Button) { scrollToNowTick++ }
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
-                ) {
-                    Text(
-                        text = "現在時刻",
-                        fontFamily = SansFont,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.stampText,
-                    )
-                }
+                CompactAction("現在時刻", outlined = true, compactTouch = true) { scrollToNowTick++ }
             }
         }
 
@@ -386,89 +369,35 @@ internal fun AndroidTimelineScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.navigation)
+                    .background(colors.chrome)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(start = 10.dp, end = 10.dp, bottom = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 categories.forEach { cat ->
                     val muted = mutedCategories.contains(cat.id)
                     val dur = categoryDurations[cat.id] ?: 0
-                    val chipColor = parseHexColor(cat.colorHex, colors.stamp)
-                    Row(
-                        modifier = Modifier
-                            .alpha(if (muted) 0.38f else 1f)
-                            .clip(PillShape)
-                            .background(colors.card)
-                            .border(1.dp, colors.borderSubtle, PillShape)
-                            .clickable(role = Role.Checkbox) {
-                                mutedCategories = if (muted) mutedCategories - cat.id else mutedCategories + cat.id
-                            }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    CompactFilterChip(
+                        label = cat.name,
+                        active = !muted,
+                        dot = parseHexColor(cat.colorHex, colors.catOther),
+                        detail = if (dur > 0) formatDurationCompact(dur) else null,
+                        multiSelect = true,
                     ) {
-                        Box(Modifier.size(7.dp).background(chipColor, CircleShape))
-                        Text(
-                            text = cat.name,
-                            fontFamily = SansFont,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                        )
-                        if (dur > 0) {
-                            Text(
-                                text = formatDurationCompact(dur),
-                                fontFamily = MonoFont,
-                                fontSize = 10.sp,
-                                color = colors.textMuted,
-                            )
-                        }
+                        mutedCategories = if (muted) mutedCategories - cat.id else mutedCategories + cat.id
                     }
                 }
-                Row(
-                    modifier = Modifier
-                        .alpha(if (showIdle) 1f else 0.38f)
-                        .clip(PillShape)
-                        .background(colors.card)
-                        .border(1.dp, colors.borderSubtle, PillShape)
-                        .clickable(role = Role.Checkbox) { showIdle = !showIdle }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("離席・中断", fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary)
+                CompactFilterChip("離席・中断", active = showIdle, dot = colors.catAway, multiSelect = true) {
+                    showIdle = !showIdle
                 }
                 if (hasActiveFilter) {
-                    Text(
-                        text = "リセット",
-                        fontFamily = SansFont,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.stampText,
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .clickable {
-                                mutedCategories = emptySet()
-                                showIdle = true
-                            }
-                            .padding(horizontal = 7.dp, vertical = 4.dp),
-                    )
+                    CompactAction("リセット", compactTouch = true) {
+                        mutedCategories = emptySet()
+                        showIdle = true
+                    }
                 }
-                Row(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(colors.well)
-                        .border(1.dp, colors.borderSubtle, PillShape)
-                        .clickable(role = Role.Button, onClick = onOpenCategoryManager)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    OutlineIcon(AppIcon.Sliders, colors.textSecondary, Modifier.size(12.dp))
-                    Text("カテゴリ編集", fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary)
-                }
+                CompactAction("カテゴリ編集", icon = AppIcon.Sliders, outlined = true, compactTouch = true, onClick = onOpenCategoryManager)
             }
         }
 
@@ -483,12 +412,13 @@ internal fun AndroidTimelineScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "タイムラインを読み込めませんでした。",
+                            "読み込みに失敗しました。",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
                             fontFamily = SansFont,
                             fontSize = 12.5.sp,
                             color = colors.textSecondary,
                         )
-                        CompactAction("再読込", outlined = true, compactTouch = true) { refreshTick++ }
+                        CompactAction("再読み込み", outlined = true, compactTouch = true) { refreshTick++ }
                     }
                 }
             }
@@ -579,24 +509,23 @@ internal fun AndroidTimelineScreen(
 private fun ZoomPillSegment(
     label: String,
     active: Boolean,
-    mono: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPastrackerColors.current
     Box(
         modifier = Modifier
-            .clip(ControlShape)
-            .background(if (active) colors.stampSoft else androidx.compose.ui.graphics.Color.Transparent)
+            .clip(PillShape)
+            .then(if (active) Modifier.raisedPill(colors, selected = true) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 7.dp, vertical = 4.dp),
+            .padding(horizontal = 5.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            fontFamily = if (mono) MonoFont else SansFont,
+            fontFamily = SansFont,
             fontSize = 11.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (active) colors.stampText else colors.textSecondary,
+            fontWeight = FontWeight.Medium,
+            color = if (active) colors.textPrimary else colors.textSecondary,
             maxLines = 1,
         )
     }
@@ -612,7 +541,7 @@ private fun ZoomIconSegment(
     val colors = LocalPastrackerColors.current
     Box(
         modifier = Modifier
-            .clip(ControlShape)
+            .clip(PillShape)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = description, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,

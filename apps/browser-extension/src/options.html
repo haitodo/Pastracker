@@ -2,200 +2,88 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pastracker 拡張機能の設定</title>
-    <style>
-      :root {
-        color-scheme: light dark;
-        --bg: #f6f7f9;
-        --surface: #ffffff;
-        --surface-muted: #f1f3f6;
-        --border: rgba(15, 23, 42, 0.12);
-        --text: #0f172a;
-        --text-sub: #64748b;
-        --accent: #3b82f6;
-        --ok: #10b981;
-        --err: #ef4444;
-      }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg: #0b0b0d;
-          --surface: #141418;
-          --surface-muted: #1c1c22;
-          --border: rgba(255, 255, 255, 0.1);
-          --text: #f3f4f6;
-          --text-sub: #9ca3af;
-          --accent: #4f7cff;
-          --ok: #34d399;
-          --err: #f87171;
-        }
-      }
-      * {
-        box-sizing: border-box;
-      }
-      body {
-        max-width: 680px;
-        margin: 28px auto;
-        padding: 0 18px;
-        font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
-        background: var(--bg);
-        color: var(--text);
-        font-size: 13px;
-        line-height: 1.5;
-      }
-      h2 {
-        font-size: 18px;
-        margin: 0 0 4px;
-      }
-      .subtitle {
-        color: var(--text-sub);
-        font-size: 12px;
-        margin-bottom: 18px;
-      }
-      .card {
-        background: var(--surface);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 16px 18px;
-        margin-bottom: 14px;
-      }
-      .card-title {
-        font-size: 13px;
-        font-weight: 700;
-        margin-bottom: 8px;
-      }
-      .hint {
-        font-size: 12px;
-        color: var(--text-sub);
-        margin-bottom: 10px;
-      }
-      label {
-        display: block;
-        font-size: 11.5px;
-        font-weight: 600;
-        margin: 12px 0 4px;
-        color: var(--text-sub);
-      }
-      input,
-      select,
-      textarea {
-        width: 100%;
-        background: var(--surface-muted);
-        color: var(--text);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 8px 10px;
-        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
-        font-size: 12.5px;
-      }
-      select {
-        font-family: inherit;
-      }
-      .actions {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 8px;
-        margin-top: 14px;
-      }
-      button {
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 7px 14px;
-        background: var(--surface-muted);
-        color: var(--text);
-        font-family: inherit;
-        font-size: 12px;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #ffffff;
-      }
-      .msg {
-        font-size: 12px;
-        font-weight: 600;
-      }
-      .mono {
-        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
-        font-variant-numeric: tabular-nums;
-      }
-    </style>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./options.js" blocking="render"></script>
   </head>
-  <body>
-    <h2>Pastracker ブラウザ拡張機能</h2>
-    <div class="subtitle">
-      Windows 版でブラウザ連携を有効にしていれば、追加設定は不要です。
-    </div>
+  <body class="options">
+    <header>
+      <div class="pane-icon">
+        <svg viewBox="0 0 18 18" aria-hidden="true">
+          <circle cx="9" cy="9" r="6.75" />
+          <path d="M2.6 9h12.8M9 2.25a10 10 0 0 1 0 13.5M9 2.25a10 10 0 0 0 0 13.5" />
+        </svg>
+      </div>
+      <div>
+        <h1>Pastracker Web の設定</h1>
+        <p class="note">Windows 版でブラウザ連携を有効にしていれば、追加設定は不要です。</p>
+      </div>
+    </header>
 
-    <div class="card">
-      <label class="card-title" for="connection_mode">接続モード</label>
-      <select id="connection_mode">
-        <option value="local_only">Windows ローカル連携のみ（推奨・自動接続）</option>
-        <option value="cloud_only">拡張機能単体でクラウドに送信（Windows 版のない PC 用）</option>
-        <option value="auto" id="legacy_mode" hidden>旧設定（Windows への初回接続までクラウドに送信）</option>
-      </select>
-      <div id="local_settings">
-        <p class="hint">
-          接続後は Windows 版がクラウド同期を管理します。接続できない間はこのブラウザに履歴を保留し、復旧後に自動で再送します。
-        </p>
-        <div class="actions">
-          <button id="test_local">Windows ローカル連携を確認</button>
-          <span id="local_msg" class="msg" role="status"></span>
+    <main>
+      <section>
+        <h2><label for="connection_mode">接続モード</label></h2>
+        <select id="connection_mode">
+          <option value="local_only">Windows ローカル連携（推奨・自動接続）</option>
+          <option value="cloud_only">拡張機能から直接クラウドに送信</option>
+          <option value="auto" id="legacy_mode" hidden>旧設定（Windows 初回接続までクラウドに送信）</option>
+        </select>
+        <div id="local_settings">
+          <p class="note">クラウド同期は Windows 版が管理します。接続できない間はブラウザに履歴を保留し、復旧後に自動で再送します。</p>
+          <div class="actions">
+            <button id="test_local">Windows ローカル連携を確認</button>
+            <span id="local_msg" class="msg" role="status"></span>
+          </div>
         </div>
-      </div>
-    </div>
+      </section>
 
-    <div class="card" id="cloud_settings" hidden>
-      <div class="card-title">拡張機能単体のクラウド同期</div>
-      <div class="hint">トークンとマスターキーはこのブラウザのプロファイルに保存します。</div>
-      <label for="ingest_endpoint">Cloudflare Workers API URL</label>
-      <input id="ingest_endpoint" placeholder="https://pastracker-api.your-domain.workers.dev" />
-      <label for="ingest_token">書込専用トークン</label>
-      <input id="ingest_token" type="password" placeholder="pst_ing_..." />
-      <label for="e2ee_master_key">E2EE マスターキー（他端末と共通）</label>
-      <input id="e2ee_master_key" type="password" placeholder="pst_e2ee_..." />
-      <div id="key_id_hint" class="hint mono" style="margin-top: 4px; margin-bottom: 0"></div>
-      <div class="actions">
-        <button id="test_conn">クラウド接続・E2EE キー確認</button>
-        <span id="cloud_msg" class="msg" role="status"></span>
-      </div>
-    </div>
+      <section id="cloud_settings" hidden>
+        <h2>拡張機能単体のクラウド同期</h2>
+        <p class="note">Windows 版がない PC で使えます。トークンとマスターキーはこのブラウザのプロファイルに保存します。</p>
+        <label for="ingest_endpoint">Cloudflare Workers API URL</label>
+        <input id="ingest_endpoint" placeholder="https://pastracker-api.your-domain.workers.dev" />
+        <label for="ingest_token">書込専用トークン</label>
+        <input id="ingest_token" type="password" placeholder="pst_ing_..." />
+        <label for="e2ee_master_key">E2EE マスターキー（他端末と共通）</label>
+        <input id="e2ee_master_key" type="password" placeholder="pst_e2ee_..." />
+        <p id="key_id_hint" class="msg" role="status"></p>
+        <div class="actions">
+          <button id="test_conn">クラウド接続・E2EE キー確認</button>
+          <span id="cloud_msg" class="msg" role="status"></span>
+        </div>
+      </section>
 
-    <div class="card">
-      <div class="card-title">閲覧履歴の記録</div>
+      <section>
+        <h2>閲覧履歴の記録</h2>
+        <label for="synced_policy">他端末からブラウザに同期された履歴</label>
+        <select id="synced_policy">
+          <option value="exclude">除外してこの PC の閲覧のみ記録（既定）</option>
+          <option value="record_tagged">同期モバイル履歴としてタグ付きで記録</option>
+        </select>
+        <label for="backfill_hours">インストール時に取り込む履歴</label>
+        <select id="backfill_hours">
+          <option value="0">導入時点以降のみ記録（0時間）</option>
+          <option value="24" selected>過去24時間分（既定）</option>
+          <option value="168">過去7日間分を段階的に取得</option>
+        </select>
+        <label for="source_id">Source ID（プロファイルごとに自動生成）</label>
+        <input id="source_id" />
+      </section>
 
-      <label for="synced_policy">他端末からブラウザに同期された履歴</label>
-      <select id="synced_policy">
-        <option value="exclude">リモート同期履歴を除外する（既定・PC自身の閲覧のみ記録）</option>
-        <option value="record_tagged">同期モバイル履歴としてタグ付き記録する（モバイル URL 再発見を補完）</option>
-      </select>
-
-      <label for="backfill_hours">初回インストール時の履歴遡及期間</label>
-      <select id="backfill_hours">
-        <option value="0">導入時点以降のみ記録（0時間）</option>
-        <option value="24" selected>過去24時間分を回収（既定）</option>
-        <option value="168">過去7日間分を段階回収</option>
-      </select>
-
-      <label for="source_id">Source ID（このプロファイル固有・自動生成）</label>
-      <input id="source_id" />
-
-      <div class="actions">
-        <button id="save" class="primary">設定を保存</button>
-        <span id="msg" class="msg" role="status"></span>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">プロファイル設定のバックアップ／復元（JSON・秘密鍵とトークン除外）</div>
-      <textarea id="json_io" rows="5" placeholder='{"source_id": "..."}'></textarea>
-      <div class="actions">
-        <button id="export_btn">JSON を出力</button>
-        <button id="import_btn">JSON を読み込み</button>
-      </div>
-    </div>
-    <script type="module" src="./options.js"></script>
+      <details>
+        <summary>プロファイル設定のバックアップと復元</summary>
+        <label for="json_io">設定 JSON（秘密鍵とトークンを除く）</label>
+        <textarea id="json_io" rows="5" spellcheck="false" placeholder='{"source_id": "..."}'></textarea>
+        <div class="actions">
+          <button id="export_btn">JSON を出力</button>
+          <button id="import_btn">JSON を読み込み</button>
+        </div>
+      </details>
+    </main>
+    <footer class="actions">
+      <span id="msg" class="msg" role="status"></span>
+      <button id="save" class="primary">設定を保存</button>
+    </footer>
   </body>
 </html>

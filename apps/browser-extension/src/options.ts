@@ -1,3 +1,4 @@
+import "./theme";
 import { connectionMode } from "./connection";
 
 const modeEl = document.getElementById("connection_mode") as HTMLSelectElement;
@@ -15,12 +16,12 @@ const jsonIo = document.getElementById("json_io") as HTMLTextAreaElement;
 
 function showMsg(text: string, isError = false) {
   msgEl.textContent = text;
-  msgEl.style.color = isError ? "var(--err)" : "var(--ok)";
+  msgEl.dataset.tone = isError ? "danger" : "live";
 }
 
 function showLocalMsg(text: string, isError = false) {
   localMsgEl.textContent = text;
-  localMsgEl.style.color = isError ? "var(--err)" : "var(--ok)";
+  localMsgEl.dataset.tone = isError ? "danger" : "live";
 }
 
 async function refreshKeyIdPreview() {
@@ -32,10 +33,10 @@ async function refreshKeyIdPreview() {
   const res = await chrome.runtime.sendMessage({ type: "GET_KEY_ID", masterKey: mk });
   if (res?.ok && res.keyId) {
     keyIdHintEl.textContent = `Key ID (照合用フィンガープリント): ${res.keyId}`;
-    keyIdHintEl.style.color = "var(--ok)";
+    keyIdHintEl.dataset.tone = "live";
   } else {
     keyIdHintEl.textContent = res?.error ?? "E2EE マスターキーの形式を確認してください";
-    keyIdHintEl.style.color = "var(--err)";
+    keyIdHintEl.dataset.tone = "danger";
   }
 }
 
@@ -117,7 +118,7 @@ document.getElementById("test_conn")!.onclick = async () => {
     masterKey: masterKeyEl.value.trim(),
   });
   cloudMsgEl.textContent = res.message;
-  cloudMsgEl.style.color = res.ok ? "var(--ok)" : "var(--err)";
+  cloudMsgEl.dataset.tone = res.ok ? "live" : "danger";
 };
 
 document.getElementById("export_btn")!.onclick = async () => {

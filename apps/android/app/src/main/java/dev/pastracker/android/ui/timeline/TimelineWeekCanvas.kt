@@ -42,8 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -54,7 +52,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -66,10 +63,9 @@ import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
+import dev.pastracker.android.ui.theme.TabularStyle
 import dev.pastracker.android.ui.theme.formatDurationCompact
-import dev.pastracker.android.ui.theme.mixColor
 import dev.pastracker.android.ui.theme.parseHexColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -344,7 +340,7 @@ internal fun TimelineWeekCanvas(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation),
+                .background(colors.chrome),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.width(WEEK_GUTTER_DP))
@@ -358,7 +354,7 @@ internal fun TimelineWeekCanvas(
                     Column(
                         modifier = Modifier
                             .width(colWidthDp)
-                            .background(if (day.isToday) colors.stampSoft.copy(alpha = 0.35f) else Color.Transparent)
+                            .background(if (day.isToday) colors.stamp.copy(alpha = 0.06f) else Color.Transparent)
                             .clickable(role = Role.Button) { onJumpToDay(day.logicalDate) }
                             .padding(vertical = 5.dp, horizontal = 2.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -372,7 +368,7 @@ internal fun TimelineWeekCanvas(
                                 text = day.dayShort,
                                 fontFamily = SansFont,
                                 fontSize = 10.sp,
-                                color = if (day.isToday) colors.stampText else colors.textSecondary,
+                                color = if (day.isToday) colors.textPrimary else colors.textSecondary,
                             )
                             Box(
                                 modifier = Modifier
@@ -382,16 +378,16 @@ internal fun TimelineWeekCanvas(
                             ) {
                                 Text(
                                     text = "${day.dayNumber}",
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 10.5.sp,
-                                    fontWeight = if (day.isToday) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (day.isToday) Color.White else colors.textPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (day.isToday) colors.stampOn else colors.textPrimary,
                                 )
                             }
                         }
                         Text(
                             text = if (day.activeSec > 0) formatDurationCompact(day.activeSec) else "—",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 9.sp,
                             color = if (day.activeSec > 0) colors.textSecondary else colors.textMuted,
                             maxLines = 1,
@@ -527,7 +523,7 @@ internal fun TimelineWeekCanvas(
                             modifier = Modifier.fillMaxSize(),
                         )
 
-                        // 3. Today's current-time red line overlay
+                        // 3. Today's current-time line overlay
                         if (todayDay != null && todayIndex >= 0) {
                             val visStart = todayDay.startAt + visibleStartRelMs
                             val visEnd = todayDay.startAt + visibleEndRelMs
@@ -569,10 +565,10 @@ private fun WeekGutterCanvas(
     val colors = LocalPastrackerColors.current
     val textMeasurer = rememberTextMeasurer(cacheSize = 128)
     val hourStyle = remember(colors) {
-        TextStyle(fontFamily = MonoFont, fontSize = 9.5.sp, color = colors.textMuted)
+        TabularStyle.copy(fontSize = 9.5.sp, color = colors.textMuted)
     }
     val subHourStyle = remember(colors) {
-        TextStyle(fontFamily = MonoFont, fontSize = 8.5.sp, color = colors.textMuted)
+        TabularStyle.copy(fontSize = 8.5.sp, color = colors.textMuted)
     }
 
     Canvas(modifier = modifier) {
@@ -656,9 +652,9 @@ private fun WeekGridBackgroundCanvas(
 ) {
     val colors = LocalPastrackerColors.current
     val halfDash = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f) }
-    val todayTint = colors.stamp.copy(alpha = if (colors.isDark) 0.04f else 0.05f)
-    val halfLineColor = if (colors.isDark) Color(0x12FFFFFF) else Color(0x140F172A)
-    val minorLineColor = if (colors.isDark) Color(0x0AFFFFFF) else Color(0x0C0F172A)
+    val todayTint = colors.stamp.copy(alpha = 0.03f)
+    val halfLineColor = if (colors.isDark) Color(0x12FFFFFF) else Color(0x14171717)
+    val minorLineColor = if (colors.isDark) Color(0x0AFFFFFF) else Color(0x0C171717)
 
     Canvas(modifier = modifier) {
         val liveDp = viewport.dpPerHour
@@ -879,6 +875,7 @@ private fun WeekNowLineOverlayCanvas(
     viewport: TimelineViewportState,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalPastrackerColors.current
     Canvas(modifier = modifier) {
         val liveDp = viewport.dpPerHour
         val scrollY = viewport.scrollYPx
@@ -890,7 +887,7 @@ private fun WeekNowLineOverlayCanvas(
         val colW = colWidthDp.toPx()
         val leftX = todayIndex * colW
         drawLine(
-            color = Color(0xFFEF4444),
+            color = colors.stamp,
             start = Offset(leftX, nowY),
             end = Offset(leftX + colW, nowY),
             strokeWidth = 1.5.dp.toPx(),
@@ -916,13 +913,13 @@ private fun WeekFloatingZoomBadge(
             val zoomPct = ((viewport.dpPerHour / WEEK_DEFAULT_DP_PER_HOUR) * 100f).roundToInt()
             Text(
                 text = if (isFitMode && !viewport.isPinching) "全体表示" else "$zoomPct%",
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = colors.stampText,
+                color = colors.textPrimary,
                 modifier = Modifier
                     .background(colors.elevated.copy(alpha = 0.94f), PillShape)
-                    .border(1.dp, colors.stamp.copy(alpha = 0.6f), PillShape)
+                    .border(1.dp, colors.borderActive, PillShape)
                     .padding(horizontal = 9.dp, vertical = 3.dp),
             )
         }
@@ -942,7 +939,7 @@ private fun WeekBlockCell(
     val colors = LocalPastrackerColors.current
     val blk = display.block
     val isActivity = blk.kind == "activity"
-    val catColor = if (isActivity) parseHexColor(blk.categoryColor, colors.stamp) else colors.textMuted
+    val catColor = if (isActivity) parseHexColor(blk.categoryColor, colors.catOther) else colors.textMuted
     val shape = RoundedCornerShape(5.dp)
 
     if (!isActivity) {
@@ -950,7 +947,7 @@ private fun WeekBlockCell(
             modifier = modifier
                 .clip(shape)
                 .background(if (isSelected) colors.elevated else colors.well.copy(alpha = 0.55f))
-                .border(0.6.dp, if (isSelected) colors.borderStrong else colors.borderSubtle, shape)
+                .border(1.dp, if (isSelected) colors.textSecondary else colors.borderActive, shape)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 3.dp),
             contentAlignment = Alignment.CenterStart,
@@ -969,8 +966,6 @@ private fun WeekBlockCell(
         return
     }
 
-    val bg = mixColor(colors.card, catColor, if (isSelected) 0.22f else if (colors.isDark) 0.11f else 0.13f)
-    val border = if (isSelected) catColor else mixColor(colors.borderSubtle, catColor, 0.32f)
     val primaryItem = blk.items.firstOrNull()
     val secondaryItems = if (blk.items.size > 1) blk.items.drop(1) else emptyList()
     val headline = primaryItem?.displayName?.ifBlank { blk.categoryName } ?: blk.primaryEntityName.ifBlank { blk.categoryName }
@@ -981,40 +976,9 @@ private fun WeekBlockCell(
     Column(
         modifier = modifier
             .alpha(if (isMuted) 0.18f else 1f)
-            .clip(shape)
-            .background(bg)
-            .border(if (isSelected) 1.5.dp else 0.8.dp, border, shape)
-            .drawBehind {
-                val stripeW = 2.5.dp.toPx()
-                val stripeLeft = 2.5.dp.toPx()
-                val vPad = minOf(3.dp.toPx(), size.height * 0.12f)
-                val stripeH = (size.height - vPad * 2f).coerceAtLeast(3f)
-                val segs = display.categoryBreakdown.take(4)
-                if (segs.size <= 1) {
-                    drawRoundRect(
-                        color = catColor,
-                        topLeft = Offset(stripeLeft, vPad),
-                        size = Size(stripeW, stripeH),
-                        cornerRadius = CornerRadius(stripeW / 2f, stripeW / 2f),
-                    )
-                } else {
-                    val total = segs.sumOf { max(1, it.durationSec) }.toFloat()
-                    var yCur = vPad
-                    segs.forEachIndexed { idx, seg ->
-                        val frac = max(0.08f, max(1, seg.durationSec) / total)
-                        val segH = if (idx == segs.lastIndex) (vPad + stripeH - yCur).coerceAtLeast(2f) else (stripeH * frac).coerceAtLeast(2f)
-                        drawRoundRect(
-                            color = parseHexColor(seg.categoryColor, catColor),
-                            topLeft = Offset(stripeLeft, yCur),
-                            size = Size(stripeW, segH),
-                            cornerRadius = CornerRadius(stripeW / 2f, stripeW / 2f),
-                        )
-                        yCur += segH
-                    }
-                }
-            }
+            .activityBlock(colors, catColor, display.categoryBreakdown, isSelected, week = true)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(start = 7.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
+            .padding(start = 8.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
         verticalArrangement = Arrangement.spacedBy(1.5.dp),
     ) {
         if (heightDp >= 14f) {
@@ -1046,7 +1010,7 @@ private fun WeekBlockCell(
         if (showSecondRow) {
             Text(
                 text = formatDurationCompact(blk.durationSec),
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 8.5.sp,
                 lineHeight = 10.sp,
                 color = colors.textSecondary,

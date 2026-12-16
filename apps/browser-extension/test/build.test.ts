@@ -6,6 +6,19 @@ import { describe, expect, it } from "vitest";
 const DIST = path.resolve(import.meta.dirname, "../dist");
 
 describe("Browser extension manual-install & dual packaging verification", () => {
+  it("bundles the same light and dark theme for both extension pages", () => {
+    const unpacked = path.join(DIST, "unpacked");
+    const styles = fs.readFileSync(path.join(unpacked, "styles.css"), "utf8");
+    expect(styles).toContain("--bg-canvas:");
+    expect(styles).toContain("--control-face:");
+    expect(styles).toMatch(/data-theme=["']?light/);
+    expect(styles).not.toContain("@import");
+    for (const page of ["popup", "options"]) {
+      const html = fs.readFileSync(path.join(unpacked, page + ".html"), "utf8");
+      expect(html).toContain('href="./styles.css"');
+    }
+  });
+
   it("produces valid unpacked manifest, zip package, and CRX3 package with fixed key and minimal permissions", () => {
     const manifestPath = path.join(DIST, "unpacked/manifest.json");
     expect(fs.existsSync(manifestPath)).toBe(true);

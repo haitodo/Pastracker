@@ -1,0 +1,190 @@
+/* Pastracker surfaces, controls and data colors for Windows and the browser extension. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  /* Windows may expose variable fonts under their "Text" family names. */
+  --font-sans:
+    "Inter", "Inter Variable", "Inter Variable Text", "Segoe UI Variable", "Segoe UI Variable Text",
+    "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif;
+  --font-weight-emphasis: 500;
+
+  --bg-canvas: #101010;
+  --bg-chrome: #161616;
+  --bg-rail: #090909;
+  --bg-sidebar: #171717;
+  --bg-card: #1a1a1a;
+  --bg-elevated: #252525;
+  --bg-popover: #1d1d1d;
+  --bg-well: #111111;
+  --bg-hover: #2e2e2e;
+
+  --border-subtle: #2c2c2c;
+  --border-strong: #454545;
+  --border-hairline: rgba(255, 255, 255, 0.09);
+
+  --control-face: linear-gradient(178deg, #ffffff18, #ffffff04 90%), #1b1b1bb8;
+  --control-hover: linear-gradient(178deg, #ffffff21, #ffffff09), #232323;
+  --control-shadow: inset 0 1px #ffffff28, 0 2px 3px #0005;
+  --control-inset: inset 0 1px 3px #0007, 0 1px #ffffff0a;
+  --chip-face: linear-gradient(#ffffff0f, #ffffff04), #1c1c1cc9;
+  --chip-shadow: inset 0 1px #ffffff10, 0 1px 2px #0002;
+  --category-min-l: 0.64;
+  --category-max-l: 1;
+
+  --shadow-card: none;
+  --shadow-popover: 0 20px 48px -10px rgba(0, 0, 0, 0.85), 0 4px 14px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
+  --shadow-selected: inset 0 0 0 1.5px var(--stamp);
+
+  --rail-width: 48px;
+  --titlebar-height: 38px;
+  --toolbar-height: 40px;
+  --filterbar-height: 34px;
+  --topbar-height: 40px;
+  --panel-radius: 10px;
+  --item-radius: 7px;
+  --control-radius: 7px;
+  --pill-radius: 999px;
+  --section-gap: 0px;
+  --control-height: 26px;
+
+  /* Neutral controls and selections keep category colors distinct. */
+  --text-primary: #f4f4f4;
+  --text-secondary: #c4c4c4;
+  --text-muted: #a3a3a3;
+
+  --stamp: #dedede;
+  --stamp-hover: #ffffff;
+  --stamp-soft: #ffffff17;
+  --stamp-text: var(--text-primary);
+  --stamp-on: #141414;
+  --border-active: #747474;
+
+  --btn-primary-bg: var(--stamp);
+  --btn-primary-hover: var(--stamp-hover);
+  --btn-primary-fg: var(--stamp-on);
+  --row-select-bar: var(--stamp);
+  --meter-track: rgba(255, 255, 255, 0.03);
+  --meter-border: rgba(255, 255, 255, 0.065);
+  --meter-fill-start: rgba(255, 255, 255, 0.075);
+  --meter-fill-end: rgba(255, 255, 255, 0.145);
+  --meter-fill-edge: rgba(255, 255, 255, 0.24);
+  --meter-fill-hover-start: rgba(255, 255, 255, 0.105);
+  --meter-fill-hover-end: rgba(255, 255, 255, 0.19);
+  --meter-fill-selected-start: rgba(255, 255, 255, 0.15);
+  --meter-fill-selected-end: rgba(255, 255, 255, 0.24);
+  --meter-fill-selected-edge: rgba(255, 255, 255, 0.42);
+  --breakdown-bar-base: #737373;
+
+  /* Semantic Visualization Palette */
+  --cat-work: #29b6f6;
+  --cat-social: #a78bfa;
+  --cat-fun: #fb923c;
+  --cat-other: #64748b;
+  --cat-away: #545454;
+
+  --dev-pc: #29b6f6;
+  --dev-android: #f59e0b;
+  --dev-android-soft: rgba(245, 158, 11, 0.14);
+  --status-warn: #fbbf24;
+  --status-danger: #f87171;
+  --status-live: #22c55e;
+
+  /* Stock-Tool Chart Palette (Obsidian Terminal Teal) */
+  --chart-surface: var(--bg-canvas);
+  --chart-line: #20b8a0;
+  --chart-line-bright: #2dd4bf;
+  --chart-grad-top-opacity: 0.30;
+  --chart-grad-mid-opacity: 0.09;
+  --chart-grid: rgba(255, 255, 255, 0.065);
+  --chart-grid-base: rgba(255, 255, 255, 0.11);
+  --chart-avg: rgba(255, 255, 255, 0.24);
+  --chart-crosshair: rgba(255, 255, 255, 0.30);
+  --chart-pill-bg: #20b8a0;
+  --chart-pill-fg: #031512;
+  --chart-up: #2dd4bf;
+  --chart-up-soft: rgba(32, 184, 160, 0.14);
+  --chart-down: #f87171;
+  --chart-down-soft: rgba(248, 113, 113, 0.14);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #ffffff;
+  --bg-chrome: #fafafa;
+  --bg-rail: #f0f0f0;
+  --bg-sidebar: #f7f7f7;
+  --bg-card: #ffffff;
+  --bg-elevated: #ededed;
+  --bg-popover: #ffffff;
+  --bg-well: #ebebeb;
+  --bg-hover: #f4f4f4;
+
+  --border-subtle: #e5e5e5;
+  --border-strong: #cecece;
+  --border-hairline: rgba(23, 23, 23, 0.06);
+
+  --control-face: linear-gradient(#ffffff, #f2f2f2);
+  --control-hover: linear-gradient(#ffffff, #eaeaea);
+  --control-shadow: inset 0 1px #fff, 0 1px 3px #16161620;
+  --control-inset: inset 0 1px 3px #16161614, 0 1px #fff;
+  --chip-face: linear-gradient(#ffffff, #f4f4f4);
+  --chip-shadow: inset 0 1px #fff, 0 1px 2px #1616160d;
+  --category-min-l: 0;
+  --category-max-l: 0.54;
+
+  --shadow-card: none;
+  --shadow-popover: 0 14px 36px -8px rgba(23, 23, 23, 0.18), 0 2px 8px rgba(23, 23, 23, 0.06), 0 0 0 1px var(--border-strong);
+
+  --text-primary: #161616;
+  --text-secondary: #545454;
+  --text-muted: #656565;
+
+  --stamp: #323232;
+  --stamp-hover: #101010;
+  --stamp-soft: #00000012;
+  --stamp-text: var(--text-primary);
+  --stamp-on: #ffffff;
+  --border-active: #828282;
+
+  --meter-track: rgba(23, 23, 23, 0.024);
+  --meter-border: rgba(23, 23, 23, 0.07);
+  --meter-fill-start: rgba(23, 23, 23, 0.055);
+  --meter-fill-end: rgba(23, 23, 23, 0.115);
+  --meter-fill-edge: rgba(23, 23, 23, 0.22);
+  --meter-fill-hover-start: rgba(23, 23, 23, 0.08);
+  --meter-fill-hover-end: rgba(23, 23, 23, 0.155);
+  --meter-fill-selected-start: rgba(23, 23, 23, 0.11);
+  --meter-fill-selected-end: rgba(23, 23, 23, 0.2);
+  --meter-fill-selected-edge: rgba(23, 23, 23, 0.38);
+  --breakdown-bar-base: #a3a3a3;
+
+  --cat-work: #0284c7;
+  --cat-social: #7c3aed;
+  --cat-fun: #ea580c;
+  --cat-other: #64748b;
+  --cat-away: #a3a3a3;
+
+  --dev-pc: #0284c7;
+  --dev-android: #d97706;
+  --dev-android-soft: #fef3c7;
+  --status-warn: #b45309;
+  --status-danger: #dc2626;
+  --status-live: #16a34a;
+
+  /* Stock-Tool Chart Palette (Daylight Precision Teal) */
+  --chart-surface: #ffffff;
+  --chart-line: #0d9488;
+  --chart-line-bright: #0f766e;
+  --chart-grad-top-opacity: 0.20;
+  --chart-grad-mid-opacity: 0.055;
+  --chart-grid: rgba(23, 23, 23, 0.07);
+  --chart-grid-base: rgba(23, 23, 23, 0.14);
+  --chart-avg: rgba(23, 23, 23, 0.24);
+  --chart-crosshair: rgba(23, 23, 23, 0.32);
+  --chart-pill-bg: #0d9488;
+  --chart-pill-fg: #ffffff;
+  --chart-up: #0f766e;
+  --chart-up-soft: rgba(13, 148, 136, 0.11);
+  --chart-down: #dc2626;
+  --chart-down-soft: rgba(220, 38, 38, 0.10);
+}

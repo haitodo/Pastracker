@@ -63,6 +63,7 @@ async function buildUnpacked() {
       background: path.join(ROOT, "src/background.ts"),
       popup: path.join(ROOT, "src/popup.ts"),
       options: path.join(ROOT, "src/options.ts"),
+      styles: path.join(ROOT, "src/styles.css"),
     },
     outdir: UNPACKED_DIR,
     bundle: true,

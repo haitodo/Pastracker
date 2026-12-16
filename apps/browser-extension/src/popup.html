@@ -2,184 +2,61 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
-    <title>Pastracker</title>
-    <style>
-      :root {
-        color-scheme: light dark;
-        --bg: #f6f7f9;
-        --surface: #ffffff;
-        --surface-muted: #f1f3f6;
-        --border: rgba(15, 23, 42, 0.1);
-        --text: #0f172a;
-        --text-sub: #64748b;
-        --accent: #3b82f6;
-        --accent-fg: #ffffff;
-        --ok: #10b981;
-        --warn: #d97706;
-        --warn-bg: rgba(217, 119, 6, 0.12);
-        --err: #ef4444;
-      }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg: #0b0b0d;
-          --surface: #141418;
-          --surface-muted: #1c1c22;
-          --border: rgba(255, 255, 255, 0.09);
-          --text: #f3f4f6;
-          --text-sub: #9ca3af;
-          --accent: #4f7cff;
-          --accent-fg: #ffffff;
-          --ok: #34d399;
-          --warn: #f59e0b;
-          --warn-bg: rgba(245, 158, 11, 0.16);
-          --err: #f87171;
-        }
-      }
-      * {
-        box-sizing: border-box;
-      }
-      body {
-        width: 316px;
-        margin: 0;
-        padding: 12px;
-        font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
-        background: var(--bg);
-        color: var(--text);
-        font-size: 12.5px;
-        line-height: 1.45;
-      }
-      .card {
-        background: var(--surface);
-        border: 1px solid var(--border);
-        border-radius: 10px;
-        padding: 10px 12px;
-        margin-bottom: 8px;
-      }
-      .row {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 8px;
-      }
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-weight: 700;
-        font-size: 12.5px;
-      }
-      .brand-dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 999px;
-        background: var(--ok);
-      }
-      .status-pill {
-        font-size: 11px;
-        font-weight: 700;
-        padding: 2px 8px;
-        border-radius: 999px;
-        background: var(--surface-muted);
-        color: var(--ok);
-      }
-      .kicker {
-        font-size: 10.5px;
-        font-weight: 700;
-        letter-spacing: 0.03em;
-        color: var(--text-sub);
-      }
-      .mono {
-        font-family: ui-monospace, "Cascadia Mono", "BIZ UDGothic", monospace;
-        font-variant-numeric: tabular-nums;
-      }
-      .meta-grid {
-        display: flex;
-        justify-content: space-between;
-        margin-top: 7px;
-        padding-top: 7px;
-        border-top: 1px solid var(--border);
-        font-size: 11px;
-        color: var(--text-sub);
-      }
-      .domain-title {
-        font-size: 13px;
-        font-weight: 700;
-        margin: 4px 0 4px;
-        word-break: break-all;
-      }
-      .note {
-        font-size: 10.5px;
-        color: var(--text-sub);
-      }
-      .btn {
-        border: 1px solid var(--border);
-        background: var(--surface);
-        color: var(--text);
-        font-family: inherit;
-        border-radius: 7px;
-        padding: 6px 10px;
-        font-size: 11.5px;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .btn:hover {
-        background: var(--surface-muted);
-      }
-      .btn.primary {
-        background: var(--accent);
-        color: var(--accent-fg);
-        border-color: var(--accent);
-        flex: 1;
-      }
-      .btn.warn {
-        width: 100%;
-        background: var(--warn-bg);
-        color: var(--warn);
-        border-color: var(--warn);
-      }
-      .pause-grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 6px;
-      }
-    </style>
+    <title>Pastracker Web</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./popup.js" blocking="render"></script>
   </head>
-  <body>
-    <div class="card">
-      <div class="row">
-        <div class="brand">
-          <span class="brand-dot" id="brand-dot"></span>
-          <span>Pastracker Web</span>
+  <body class="popup">
+    <header class="titlebar">
+      <svg viewBox="0 0 18 18" aria-hidden="true">
+        <circle cx="9" cy="9" r="6.75" />
+        <path d="M2.6 9h12.8M9 2.25a10 10 0 0 1 0 13.5M9 2.25a10 10 0 0 0 0 13.5" />
+      </svg>
+      <h1>Pastracker Web</h1>
+      <span id="status-badge" role="status">接続確認中</span>
+    </header>
+    <section class="sync-info" aria-label="同期状況">
+      <div class="sync-row">
+        <span>未送信 <strong id="sync-meta">—</strong></span>
+        <span><span id="sync-label">最終同期</span> <strong id="last-sync">—</strong></span>
+      </div>
+      <p class="note" id="connection-hint" hidden></p>
+    </section>
+
+    <main>
+      <section>
+        <h2>現在のタブ</h2>
+        <div id="cur-domain" dir="auto">—</div>
+        <p class="note" id="domain-note"></p>
+      </section>
+      <section>
+        <h2 id="pause-title">一時停止（指定時間後に自動再開）</h2>
+        <div id="pause-buttons" role="group" aria-labelledby="pause-title">
+          <button id="btn-p15">15分</button>
+          <button id="btn-p60">1時間</button>
+          <button id="btn-p180">3時間</button>
         </div>
-        <span id="status-badge" class="status-pill">接続確認中</span>
+        <button class="primary" id="btn-resume" hidden>今すぐ記録を再開</button>
+      </section>
+    </main>
+    <footer>
+      <div class="actions">
+        <button class="primary" id="btn-sync">
+          <svg viewBox="0 0 18 18" aria-hidden="true">
+            <path d="M14.75 7.5A6 6 0 0 0 4.4 4.85L3 6.25M3 3.25v3h3M3.25 10.5a6 6 0 0 0 10.35 2.65L15 11.75M15 14.75v-3h-3" />
+          </svg>
+          <span id="sync-action">今すぐ同期</span>
+        </button>
+        <button id="btn-options">
+          <svg viewBox="0 0 18 18" aria-hidden="true">
+            <path d="M3 5.5h7.5M13.5 5.5H15M3 12.5h2.5M8.5 12.5H15" />
+            <circle cx="12" cy="5.5" r="1.5" />
+            <circle cx="7" cy="12.5" r="1.5" />
+          </svg>
+          設定
+        </button>
       </div>
-      <div class="meta-grid mono">
-        <span id="sync-meta">未送信: 0件</span>
-        <span id="last-sync">最終同期: —</span>
-      </div>
-      <div id="connection-hint" class="note" hidden></div>
-    </div>
-
-    <div class="card">
-      <div class="kicker">現在のタブ</div>
-      <div id="cur-domain" class="domain-title mono">—</div>
-      <div id="domain-note" class="note"></div>
-    </div>
-
-    <div class="card">
-      <div class="kicker" style="margin-bottom: 7px">一時停止（指定時間後に自動再開）</div>
-      <div id="pause-buttons" class="pause-grid">
-        <button class="btn" id="btn-p15">15分</button>
-        <button class="btn" id="btn-p60">1時間</button>
-        <button class="btn" id="btn-p180">3時間</button>
-      </div>
-      <button class="btn warn" id="btn-resume" style="display: none">記録を今すぐ再開する</button>
-    </div>
-
-    <div class="row">
-      <button class="btn primary" id="btn-sync">今すぐ同期</button>
-      <button class="btn" id="btn-options">設定</button>
-    </div>
-    <script type="module" src="./popup.js"></script>
+      <p id="sync-result" class="msg" role="status"></p>
+    </footer>
   </body>
 </html>

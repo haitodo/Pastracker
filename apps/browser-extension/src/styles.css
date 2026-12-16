@@ -1,0 +1,367 @@
+@import "../../shared/theme.css";
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font: 12.5px/1.45 var(--font-sans);
+  font-variant-numeric: lining-nums tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+h1, h2, p {
+  margin: 0;
+}
+
+h1, h2, summary {
+  font-weight: 600;
+}
+
+svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.note {
+  margin-top: 5px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 13px;
+  font-size: 12px;
+  font-weight: var(--font-weight-emphasis);
+  background: var(--control-face);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--pill-radius);
+  box-shadow: var(--control-shadow);
+  cursor: pointer;
+}
+
+button:hover:enabled {
+  background: var(--control-hover);
+  border-color: var(--border-active);
+}
+
+button.primary {
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+
+button.primary:hover:enabled {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover);
+}
+
+button:active:enabled {
+  box-shadow: var(--control-inset);
+  transform: translateY(1px);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--stamp);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--stamp);
+  color: var(--stamp-on);
+}
+
+.msg {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+p.msg:not(:empty) {
+  margin-top: 7px;
+}
+
+[data-tone]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 7px;
+  background: var(--dot-color);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--dot-color) 20%, transparent);
+}
+
+[data-tone="live"] {
+  --dot-color: var(--status-live);
+}
+
+[data-tone="warn"] {
+  --dot-color: var(--dev-android);
+  color: var(--status-warn);
+}
+
+[data-tone="danger"] {
+  --dot-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+.msg:empty::before, .note::before {
+  content: none;
+}
+
+/* Extension popup */
+.popup {
+  width: 344px;
+}
+
+.titlebar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: var(--titlebar-height);
+  padding: 7px 14px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.titlebar h1 {
+  font-size: 14px;
+  letter-spacing: -0.015em;
+}
+
+#status-badge {
+  margin-left: auto;
+  padding: 3px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--pill-radius);
+  background: var(--chip-face);
+  box-shadow: var(--chip-shadow);
+  font-size: 11px;
+  font-weight: var(--font-weight-emphasis);
+}
+
+#status-badge[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--dev-android) 65%, var(--border-subtle));
+  background: var(--dev-android-soft);
+}
+
+.popup section, .popup footer {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.popup .sync-info, .popup footer {
+  background: var(--bg-chrome);
+}
+
+.popup .sync-info {
+  padding-block: 8px;
+}
+
+.sync-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.sync-row strong {
+  margin-left: 4px;
+  color: var(--text-primary);
+  font-weight: var(--font-weight-emphasis);
+}
+
+.popup h2 {
+  color: var(--text-muted);
+}
+
+.popup h2, .popup .note {
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+#cur-domain {
+  margin-top: 3px;
+  font-size: 15px;
+  font-weight: var(--font-weight-emphasis);
+}
+
+#pause-buttons {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+}
+
+#pause-buttons, #btn-resume {
+  margin-top: 8px;
+}
+
+#btn-resume {
+  width: 100%;
+}
+
+#btn-sync {
+  flex: 1;
+}
+
+#btn-sync:disabled svg {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #btn-sync:disabled svg { animation: none; }
+}
+
+/* Match the Windows settings pane. */
+.options {
+  max-width: 716px;
+  margin: 28px auto;
+  padding: 0 18px;
+}
+
+.options header {
+  display: flex;
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.pane-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--panel-radius);
+  background: var(--bg-elevated);
+}
+
+.pane-icon svg {
+  width: 19px;
+  height: 19px;
+}
+
+.options h1 {
+  font-size: 17px;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.options .note {
+  font-size: 12px;
+}
+
+.options section, details {
+  margin-bottom: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--panel-radius);
+  background: color-mix(in srgb, var(--bg-elevated) 38%, var(--bg-card));
+}
+
+[data-theme="light"] .options :is(section, details) {
+  background: var(--bg-chrome);
+}
+
+.options h2, summary {
+  font-size: 13px;
+}
+
+summary {
+  cursor: pointer;
+}
+
+.options h2 {
+  margin-bottom: 6px;
+}
+
+.options :is(section, details) > label {
+  display: block;
+  margin: 10px 0 4px;
+  font-size: 11.5px;
+  font-weight: var(--font-weight-emphasis);
+}
+
+input, select, textarea {
+  display: block;
+  width: 100%;
+  min-height: 31px;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--control-radius);
+  box-shadow: var(--control-inset);
+}
+
+:is(input, select, textarea):focus {
+  outline: none;
+  border-color: var(--stamp);
+}
+
+::placeholder {
+  color: var(--text-muted);
+}
+
+textarea {
+  resize: vertical;
+}
+
+.options .actions {
+  margin-top: 12px;
+}
+
+.options footer {
+  position: sticky;
+  bottom: 0;
+  justify-content: flex-end;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 12px;
+}
+
+#save {
+  min-width: 104px;
+}

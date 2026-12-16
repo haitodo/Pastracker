@@ -10,19 +10,19 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,10 +56,12 @@ import dev.pastracker.android.collector.PendingInvitePeerModel
 import dev.pastracker.android.collector.RemoteDeviceModel
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactField
 import dev.pastracker.android.ui.components.CompactPanel
 import dev.pastracker.android.ui.components.ControlShape
+import dev.pastracker.android.ui.components.PanelShape
+import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatTimestampShortJa
 import kotlinx.coroutines.Dispatchers
@@ -82,8 +84,8 @@ internal fun QrMatrixCard(
     val total = width + quiet * 2
     Box(
         modifier = modifier
-            .background(Color.White, RoundedCornerShape(12.dp))
-            .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(12.dp))
+            .background(Color.White, PanelShape)
+            .border(1.dp, LocalPastrackerColors.current.borderStrong, PanelShape)
             .padding(10.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -94,7 +96,7 @@ internal fun QrMatrixCard(
         ) {
             drawRect(Color.White)
             val cell = size.width / total.toFloat()
-            val dark = Color(0xFF090D16)
+            val dark = Color.Black
             for (y in 0 until width) {
                 val rowOff = y * width
                 for (x in 0 until width) {
@@ -153,7 +155,7 @@ private enum class PairingSheetMode {
     ReverseQrWait,
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun DevicePairingSection(
     context: Context,
@@ -468,7 +470,7 @@ internal fun DevicePairingSection(
             color = colors.textSecondary,
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (isConfigured) {
                 CompactAction(
                     label = if (inviteBusy) "発行中…" else "新端末を追加（QR表示）",
@@ -534,7 +536,7 @@ internal fun DevicePairingSection(
                 msg,
                 fontFamily = SansFont,
                 fontSize = 11.5.sp,
-                color = colors.stampText,
+                color = colors.textPrimary,
             )
         }
     }
@@ -596,7 +598,7 @@ internal fun DevicePairingSection(
                             )
                             Text(
                                 if (dev.os == "android") "Android" else "Windows",
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 10.sp,
                                 color = colors.textSecondary,
                             )
@@ -605,8 +607,8 @@ internal fun DevicePairingSection(
                                     "この端末",
                                     fontFamily = SansFont,
                                     fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.stampText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
                                 )
                             } else if (dev.archived) {
                                 Text(
@@ -619,7 +621,7 @@ internal fun DevicePairingSection(
                         }
                         Text(
                             "最終同期: ${formatTimestampShortJa(latestTs)} · 書込 ${dev.activeIngestTokens} / 同期 ${dev.activeAppSyncTokens}",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 10.5.sp,
                             color = colors.textMuted,
                         )
@@ -678,7 +680,8 @@ internal fun DevicePairingSection(
                 }
                 sheetMode = PairingSheetMode.None
             },
-            containerColor = colors.card,
+            shape = SheetShape,
+            containerColor = colors.popover,
         ) {
             Column(
                 modifier = Modifier
@@ -717,10 +720,10 @@ internal fun DevicePairingSection(
                                 Text("確認番号（相手画面と一致を確認）", fontFamily = SansFont, fontSize = 12.sp, color = colors.textSecondary)
                                 Text(
                                     incoming.confirmationCode,
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.stampText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
                                 )
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -743,7 +746,7 @@ internal fun DevicePairingSection(
                                     )
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 CompactAction(
                                     label = if (inviteDecisionBusy) "承認・暗号化送信中…" else "承認して同期を開始",
                                     highlighted = true,
@@ -831,13 +834,13 @@ internal fun DevicePairingSection(
                                     QrMatrixCard(inv.qrWidth, inv.qrModules)
                                     Text(
                                         remText,
-                                        fontFamily = MonoFont,
+                                        fontFamily = SansFont,
                                         fontSize = 11.5.sp,
-                                        color = if (inviteState == "claimed") colors.stampText else colors.textSecondary,
+                                        color = if (inviteState == "claimed") colors.textPrimary else colors.textSecondary,
                                     )
                                 }
                                 val canShare = inviteState == "waiting_scan" && remSec > 0L
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     CompactAction("コードをコピー", highlighted = true, enabled = canShare) {
                                         val cm = context.getSystemService(ClipboardManager::class.java)
                                         cm?.setPrimaryClip(ClipData.newPlainText("Pastracker Pairing Code", inv.pairingUri))
@@ -888,10 +891,10 @@ internal fun DevicePairingSection(
                                 Text("確認番号", fontFamily = SansFont, fontSize = 13.sp, color = colors.textSecondary)
                                 Text(
                                     wait.confirmationCode,
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.stampText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
                                 )
                             }
                             Text(
@@ -936,10 +939,10 @@ internal fun DevicePairingSection(
                                 Text("確認番号（相手画面と一致を確認）", fontFamily = SansFont, fontSize = 12.sp, color = colors.textSecondary)
                                 Text(
                                     req.confirmationCode,
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.stampText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
                                 )
                             }
 
@@ -964,7 +967,7 @@ internal fun DevicePairingSection(
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     CompactAction(
                                         label = if (approvalBusy) "承認・暗号化中…" else "承認して追加",
                                         highlighted = true,
@@ -998,7 +1001,7 @@ internal fun DevicePairingSection(
                                 }
                             } else {
                                 val done = approvalDone!!
-                                Text(done.message, fontFamily = SansFont, fontSize = 12.5.sp, color = colors.stampText)
+                                Text(done.message, fontFamily = SansFont, fontSize = 12.5.sp, color = colors.textPrimary)
                                 Text(
                                     "相手 PC で未入力の場合は次の Workers API URL を入力してください：",
                                     fontFamily = SansFont,
@@ -1007,11 +1010,11 @@ internal fun DevicePairingSection(
                                 )
                                 Text(
                                     done.baseUrl,
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 12.sp,
                                     color = colors.textPrimary,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     CompactAction("URL をコピー", outlined = true) {
                                         val cm = context.getSystemService(ClipboardManager::class.java)
                                         cm?.setPrimaryClip(ClipData.newPlainText("Pastracker API URL", done.baseUrl))
@@ -1032,24 +1035,18 @@ internal fun DevicePairingSection(
                             fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
                         )
-                        OutlinedTextField(
+                        CompactField(
                             value = deviceName,
                             onValueChange = { deviceName = it },
-                            modifier = Modifier.fillMaxWidth(),
                             label = { Text("このスマホの表示名") },
-                            shape = ControlShape,
-                            singleLine = true,
                         )
-                        OutlinedTextField(
+                        CompactField(
                             value = joinCodeInput,
                             onValueChange = { joinCodeInput = it },
-                            modifier = Modifier.fillMaxWidth(),
                             label = { Text("ペアリングコード (pastracker://pair?...)") },
                             visualTransformation = PasswordVisualTransformation(),
-                            shape = ControlShape,
-                            singleLine = true,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             CompactAction("クリップボードから貼付", outlined = true) {
                                 val cm = context.getSystemService(ClipboardManager::class.java)
                                 val txt = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
@@ -1074,13 +1071,10 @@ internal fun DevicePairingSection(
                             fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
                         )
-                        OutlinedTextField(
+                        CompactField(
                             value = endpointDraft,
                             onValueChange = onEndpointChanged,
-                            modifier = Modifier.fillMaxWidth(),
                             label = { Text("Cloudflare Workers API URL（この1項目のみ）") },
-                            shape = ControlShape,
-                            singleLine = true,
                         )
                         if (wait != null) {
                             Column(
@@ -1091,10 +1085,10 @@ internal fun DevicePairingSection(
                                 QrMatrixCard(wait.qrWidth, wait.qrModules)
                                 Text(
                                     "確認番号: ${wait.confirmationCode}",
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.stampText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
                                 )
                                 Text(
                                     "登録済み端末で QR を読み取って承認すると自動で設定が反映されます。",

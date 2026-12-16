@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,13 +30,10 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -67,12 +66,14 @@ import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.CompactSegments
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.OutlineIcon
+import dev.pastracker.android.ui.components.PanelShape
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.components.refreshCachedAppIcons
 import dev.pastracker.android.ui.theme.DarkPastrackerColors
 import dev.pastracker.android.ui.theme.LightPastrackerColors
+import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
+import dev.pastracker.android.ui.theme.PastrackerTheme
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.formatDurationShort
@@ -273,19 +274,9 @@ private fun PastrackerAndroidApp() {
         }
     }
 
-    val baseScheme = if (darkMode) darkColorScheme() else lightColorScheme()
-    MaterialTheme(
-        colorScheme = baseScheme.copy(
-            primary = colors.stampText,
-            onSurface = colors.textPrimary,
-            onSurfaceVariant = colors.textSecondary,
-            background = colors.canvas,
-            surface = colors.card,
-            outline = colors.borderStrong,
-        ),
-    ) {
-        CompositionLocalProvider(LocalPastrackerColors provides colors) {
-            Column(Modifier.fillMaxSize().background(colors.navigation).safeDrawingPadding()) {
+    PastrackerTheme(colors) {
+        Surface(color = colors.navigation, contentColor = colors.textPrimary) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Column(
                     Modifier.weight(1f).fillMaxWidth().background(colors.canvas),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -314,7 +305,7 @@ private fun PastrackerAndroidApp() {
                                 modifier = Modifier.weight(1f),
                                 color = colors.textPrimary,
                                 fontFamily = SansFont,
-                                fontSize = 18.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             CompactAction(
@@ -337,12 +328,13 @@ private fun PastrackerAndroidApp() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Column(Modifier.weight(1f)) {
+                            OutlineIcon(tab.icon, colors.stamp, Modifier.size(17.dp))
+                            Column(Modifier.weight(1f).padding(start = 3.dp)) {
                                 Text(
                                     text = tab.title,
                                     color = colors.textPrimary,
                                     fontFamily = SansFont,
-                                    fontSize = 17.sp,
+                                    fontSize = 15.sp,
                                     lineHeight = 20.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -360,28 +352,34 @@ private fun PastrackerAndroidApp() {
                             Row(
                                 modifier = Modifier
                                     .clip(PillShape)
-                                    .background(if (isPaused) colors.devAndroidSoft else colors.stampSoft)
+                                    .clickable(role = Role.Button, onClickLabel = "一時停止メニュー") { showPauseSheet = true }
+                                    .padding(vertical = 5.dp)
+                                    .then(
+                                        if (isPaused) Modifier.background(colors.devAndroidSoft, PillShape)
+                                        else Modifier.background(colors.chipFace, PillShape),
+                                    )
                                     .border(
                                         width = 1.dp,
-                                        color = if (isPaused) colors.devAndroid.copy(alpha = 0.5f) else colors.stamp.copy(alpha = 0.35f),
+                                        color = if (isPaused) colors.devAndroid.copy(alpha = 0.65f) else colors.borderStrong,
                                         shape = PillShape,
                                     )
-                                    .clickable(role = Role.Button) { showPauseSheet = true }
                                     .padding(horizontal = 9.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
+                                val dot = if (isPaused) colors.devAndroid else colors.statusLive
                                 Box(
-                                    Modifier
-                                        .size(6.dp)
-                                        .background(if (isPaused) colors.devAndroid else colors.statusLive, CircleShape),
+                                    Modifier.size(11.dp)
+                                        .background(dot.copy(alpha = 0.22f), CircleShape)
+                                        .padding(2.dp)
+                                        .background(dot, CircleShape),
                                 )
                                 Text(
                                     text = if (isPaused) "一時停止" else formatDurationCompact(headerActiveSec),
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isPaused) colors.devAndroidText else colors.stampText,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (isPaused) colors.statusWarn else colors.textPrimary,
                                     maxLines = 1,
                                 )
                             }
@@ -447,7 +445,7 @@ private fun PastrackerAndroidApp() {
                                 modifier = Modifier.weight(1f),
                                 fontFamily = SansFont,
                                 fontSize = 11.5.sp,
-                                color = if (failed) colors.statusDanger else colors.stampText,
+                                color = if (failed) colors.statusDanger else colors.textPrimary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -456,7 +454,7 @@ private fun PastrackerAndroidApp() {
                                 fontFamily = SansFont,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (failed) colors.statusDanger else colors.stampText,
+                                color = if (failed) colors.statusDanger else colors.textPrimary,
                                 modifier = Modifier.clickable { syncNotice = null },
                             )
                         }
@@ -600,6 +598,7 @@ private fun PastrackerAndroidApp() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeaderContextSubtitle(
     tab: MainTab,
@@ -611,40 +610,44 @@ private fun HeaderContextSubtitle(
     when (tab) {
         MainTab.Timeline -> {
             val s = timelineSummary ?: return
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            // Keep the total visible and omit the device breakdown if it cannot fit on one line.
+            FlowRow(
+                maxLines = 1,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "${if (s.mode == TimelineMode.WEEK) "週間 " else "稼働 "}${formatDurationCompact(s.totalSec)}",
-                    fontFamily = MonoFont,
                     fontSize = 11.sp,
                     color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                if (s.mode == TimelineMode.DAY && s.windowsSec > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Box(Modifier.size(5.dp).background(colors.devPc, CircleShape))
-                        Text(formatDurationCompact(s.windowsSec), fontFamily = MonoFont, fontSize = 10.5.sp, color = colors.textMuted)
-                    }
-                }
-                if (s.mode == TimelineMode.DAY && s.androidSec > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Box(Modifier.size(5.dp).background(colors.devAndroid, CircleShape))
-                        Text(formatDurationCompact(s.androidSec), fontFamily = MonoFont, fontSize = 10.5.sp, color = colors.textMuted)
+                if (s.mode == TimelineMode.DAY) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (s.windowsSec > 0) DeviceDuration(colors.devPc, s.windowsSec)
+                        if (s.androidSec > 0) DeviceDuration(colors.devAndroid, s.androidSec)
                     }
                 }
             }
         }
         MainTab.Apps -> {
             if (appsSummaryText.isNotEmpty()) {
-                Text(appsSummaryText, fontFamily = MonoFont, fontSize = 11.sp, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(appsSummaryText, fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         MainTab.History -> {
             if (historySummaryText.isNotEmpty()) {
-                Text(historySummaryText, fontFamily = MonoFont, fontSize = 11.sp, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(historySummaryText, fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+    }
+}
+
+@Composable
+private fun DeviceDuration(dot: Color, seconds: Int) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Box(Modifier.size(5.dp).background(dot, CircleShape))
+        Text(formatDurationCompact(seconds), fontSize = 10.5.sp, color = LocalPastrackerColors.current.textMuted, maxLines = 1)
     }
 }
 
@@ -656,7 +659,7 @@ private fun BottomTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
         Row(Modifier.widthIn(max = 760.dp).fillMaxWidth().height(IntrinsicSize.Min).selectableGroup()) {
             MainTab.entries.forEach { tab ->
                 val active = tab == selected
-                val tint = if (active) colors.stampText else colors.textSecondary
+                val tint = if (active) colors.textPrimary else colors.textMuted
                 Column(
                     Modifier
                         .weight(1f)
@@ -670,8 +673,9 @@ private fun BottomTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
                 ) {
                     Box(
                         Modifier
-                            .size(width = 40.dp, height = 24.dp)
-                            .background(if (active) colors.stampSoft else Color.Transparent, ControlShape),
+                            .size(width = 40.dp, height = 27.dp)
+                            .background(if (active) colors.elevated else Color.Transparent, PanelShape)
+                            .border(1.dp, if (active) colors.borderActive else Color.Transparent, PanelShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         OutlineIcon(tab.icon, tint)
@@ -707,7 +711,8 @@ private fun PauseMenuSheet(
     val colors = LocalPastrackerColors.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = colors.card,
+        shape = SheetShape,
+        containerColor = colors.popover,
         contentColor = colors.textPrimary,
     ) {
         Column(
@@ -736,7 +741,7 @@ private fun PauseMenuSheet(
                 }
                 Text(
                     text = formatDurationShort(activeSec),
-                    fontFamily = MonoFont,
+                    fontFamily = SansFont,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.textPrimary,
@@ -745,17 +750,16 @@ private fun PauseMenuSheet(
 
             if (isPaused) {
                 PauseOptionRow(
-                    label = "▶ 今すぐ記録を再開",
-                    tag = null,
-                    highlighted = true,
+                    label = "今すぐ記録を再開",
+                    primary = true,
                     onClick = onResume,
                 )
             } else {
                 Text("時間指定の一時停止", fontFamily = SansFont, fontSize = 11.5.sp, color = colors.textMuted)
-                PauseOptionRow("15分間 一時停止", null, false) { onTimedPause(15) }
-                PauseOptionRow("1時間 一時停止（自動再開）", "標準", true) { onTimedPause(60) }
-                PauseOptionRow("3時間 一時停止", null, false) { onTimedPause(180) }
-                PauseOptionRow("無期限で一時停止", null, false) { onTimedPause(null) }
+                PauseOptionRow("15分間 一時停止") { onTimedPause(15) }
+                PauseOptionRow("1時間 一時停止（自動再開）", tag = "標準") { onTimedPause(60) }
+                PauseOptionRow("3時間 一時停止") { onTimedPause(180) }
+                PauseOptionRow("無期限で一時停止") { onTimedPause(null) }
             }
 
             HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(top = 4.dp))
@@ -763,8 +767,8 @@ private fun PauseMenuSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("開始 ${startLabel ?: "--:--"}", fontFamily = MonoFont, fontSize = 11.sp, color = colors.textMuted)
-                Text("${"%02d".format(cutoffHour)}:00区切り", fontFamily = MonoFont, fontSize = 11.sp, color = colors.textMuted)
+                Text("開始 ${startLabel ?: "--:--"}", fontFamily = SansFont, fontSize = 11.sp, color = colors.textMuted)
+                Text("${"%02d".format(cutoffHour)}:00区切り", fontFamily = SansFont, fontSize = 11.sp, color = colors.textMuted)
             }
         }
     }
@@ -773,8 +777,8 @@ private fun PauseMenuSheet(
 @Composable
 private fun PauseOptionRow(
     label: String,
-    tag: String?,
-    highlighted: Boolean,
+    tag: String? = null,
+    primary: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPastrackerColors.current
@@ -782,8 +786,12 @@ private fun PauseOptionRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(ControlShape)
-            .background(if (highlighted) colors.stampSoft else colors.elevated)
-            .border(1.dp, if (highlighted) colors.stamp else colors.borderSubtle, ControlShape)
+            .background(when {
+                primary -> colors.stamp
+                tag != null -> colors.elevated
+                else -> Color.Transparent
+            })
+            .border(1.dp, if (tag != null) colors.borderStrong else Color.Transparent, ControlShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -792,19 +800,24 @@ private fun PauseOptionRow(
         Text(
             text = label,
             fontFamily = SansFont,
-            fontSize = 13.5.sp,
-            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (highlighted) colors.stampText else colors.textPrimary,
+            modifier = Modifier.weight(1f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = when {
+                primary -> colors.stampOn
+                tag != null -> colors.textPrimary
+                else -> colors.textSecondary
+            },
         )
         if (tag != null) {
             Text(
                 text = tag,
                 fontFamily = SansFont,
                 fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.stampText,
+                fontWeight = FontWeight.Medium,
+                color = colors.textMuted,
                 modifier = Modifier
-                    .background(colors.card, PillShape)
+                    .background(colors.well, PillShape)
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             )
         }

@@ -20,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -29,11 +28,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
+import dev.pastracker.android.ui.theme.PastrackerColors
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.formatDurationShort
 import kotlin.math.max
+
+private fun PastrackerColors.chartFill(top: Float, bottom: Float) = Brush.verticalGradient(
+    0f to chartLine.copy(alpha = if (isDark) 0.30f else 0.20f),
+    0.55f to chartLine.copy(alpha = if (isDark) 0.09f else 0.055f),
+    1f to chartLine.copy(alpha = 0f),
+    startY = top,
+    endY = bottom,
+)
 
 /**
  * Compact 14-day sparkline matching Windows `StockSparkline`.
@@ -42,7 +49,6 @@ import kotlin.math.max
 internal fun MiniSparkline(
     values: List<Int>,
     modifier: Modifier = Modifier.width(64.dp).height(22.dp),
-    accentColor: Color = LocalPastrackerColors.current.stamp,
 ) {
     val colors = LocalPastrackerColors.current
     Canvas(modifier) {
@@ -90,19 +96,15 @@ internal fun MiniSparkline(
 
         drawPath(
             path = areaPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(accentColor.copy(alpha = 0.28f), accentColor.copy(alpha = 0.02f)),
-                startY = padTop,
-                endY = baselineY,
-            ),
+            brush = colors.chartFill(padTop, baselineY),
         )
         drawPath(
             path = linePath,
-            color = accentColor,
+            color = colors.chartLine,
             style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
         drawCircle(
-            color = accentColor,
+            color = colors.chartBright,
             radius = 2.2.dp.toPx(),
             center = Offset(lastX, lastY),
         )
@@ -130,7 +132,7 @@ internal fun EntityTrendChart(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.elevated, ControlShape)
+            .background(colors.canvas, ControlShape)
             .border(1.dp, colors.borderSubtle, ControlShape)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -140,21 +142,13 @@ internal fun EntityTrendChart(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text(
-                    text = "利用時間の推移（${rangeDays}日間）",
-                    fontFamily = SansFont,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                )
-                Text(
-                    text = "合計 ${formatDurationShort(totalSec)} · 稼働 ${activeDays30d}日 · 平均 ${formatDurationCompact(avgDaily30dSec)}/日",
-                    fontFamily = MonoFont,
-                    fontSize = 10.sp,
-                    color = colors.textMuted,
-                )
-            }
+            Text(
+                text = "利用時間の推移",
+                modifier = Modifier.weight(1f),
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.textPrimary,
+            )
             CompactSegments(
                 options = listOf(7 to "7日", 14 to "14日", 30 to "30日"),
                 selected = rangeDays,
@@ -163,6 +157,12 @@ internal fun EntityTrendChart(
                 height = 26.dp,
             )
         }
+
+        Text(
+            text = "合計 ${formatDurationShort(totalSec)} · 稼働 ${activeDays30d}日 · 平均 ${formatDurationCompact(avgDaily30dSec)}/日",
+            fontSize = 11.sp,
+            color = colors.textSecondary,
+        )
 
         Canvas(
             modifier = Modifier
@@ -212,27 +212,23 @@ internal fun EntityTrendChart(
 
             drawPath(
                 path = areaPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(colors.stamp.copy(alpha = 0.28f), colors.stamp.copy(alpha = 0.02f)),
-                    startY = padTop,
-                    endY = bottomY,
-                ),
+                brush = colors.chartFill(padTop, bottomY),
             )
             drawPath(
                 path = linePath,
-                color = colors.stamp,
+                color = colors.chartLine,
                 style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
             )
-            drawCircle(color = colors.stamp, radius = 3.2.dp.toPx(), center = Offset(lastX, lastY))
+            drawCircle(color = colors.chartBright, radius = 3.2.dp.toPx(), center = Offset(lastX, lastY))
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("${rangeDays}日前", fontFamily = MonoFont, fontSize = 9.5.sp, color = colors.textMuted)
-            Text("最大 ${formatDurationCompact(maxSec)}", fontFamily = MonoFont, fontSize = 9.5.sp, color = colors.textMuted)
-            Text("今日", fontFamily = MonoFont, fontSize = 9.5.sp, color = colors.textMuted)
+            Text("${rangeDays}日前", fontFamily = SansFont, fontSize = 9.5.sp, color = colors.textMuted)
+            Text("最大 ${formatDurationCompact(maxSec)}", fontFamily = SansFont, fontSize = 9.5.sp, color = colors.textMuted)
+            Text("今日", fontFamily = SansFont, fontSize = 9.5.sp, color = colors.textMuted)
         }
     }
 }

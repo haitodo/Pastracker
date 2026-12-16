@@ -54,7 +54,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -66,11 +65,10 @@ import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
+import dev.pastracker.android.ui.theme.TabularStyle
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.formatStepDuration
-import dev.pastracker.android.ui.theme.mixColor
 import dev.pastracker.android.ui.theme.parseHexColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -368,7 +366,7 @@ internal fun TimelineDayCanvas(
                     fontFamily = SansFont,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
-                    color = colors.devAndroidText,
+                    color = colors.statusWarn,
                 )
                 CompactAction(
                     label = "再開",
@@ -515,7 +513,7 @@ internal fun TimelineDayCanvas(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // 4. Foreground current-time red line & clock pill (zero recomposition!)
+            // 4. Foreground current-time line & clock pill (zero recomposition!)
             if (data.isToday && data.asOfMs in visibleStartMs..visibleEndMs) {
                 DayNowLineOverlayCanvas(
                     nowMs = data.asOfMs,
@@ -555,18 +553,18 @@ private fun DayGridBackgroundCanvas(
     val halfDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
     val quarterDash = remember { PathEffect.dashPathEffect(floatArrayOf(2f, 6f), 0f) }
     val hourStyle = remember(colors) {
-        TextStyle(fontFamily = MonoFont, fontSize = 10.5.sp, color = colors.textMuted)
+        TabularStyle.copy(fontSize = 10.5.sp, color = colors.textMuted)
     }
     val subHourStyle = remember(colors) {
-        TextStyle(fontFamily = MonoFont, fontSize = 9.sp, color = colors.textMuted.copy(alpha = 0.7f))
+        TabularStyle.copy(fontSize = 9.sp, color = colors.textMuted.copy(alpha = 0.7f))
     }
     val nextDayStyle = remember(colors) {
-        TextStyle(fontFamily = SansFont, fontSize = 8.sp, color = colors.textMuted.copy(alpha = 0.75f))
+        TabularStyle.copy(fontSize = 8.sp, color = colors.textMuted.copy(alpha = 0.75f))
     }
-    val veilColor = if (colors.isDark) Color(0x06FFFFFF) else Color(0x080F172A)
-    val halfLineColor = if (colors.isDark) Color(0x14FFFFFF) else Color(0x160F172A)
-    val quarterLineColor = if (colors.isDark) Color(0x0FFFFFFF) else Color(0x110F172A)
-    val fiveLineColor = if (colors.isDark) Color(0x08FFFFFF) else Color(0x090F172A)
+    val veilColor = if (colors.isDark) Color(0x06FFFFFF) else Color(0x08171717)
+    val halfLineColor = if (colors.isDark) Color(0x14FFFFFF) else Color(0x16171717)
+    val quarterLineColor = if (colors.isDark) Color(0x0FFFFFFF) else Color(0x11171717)
+    val fiveLineColor = if (colors.isDark) Color(0x08FFFFFF) else Color(0x09171717)
 
     Canvas(modifier = modifier) {
         val liveDp = viewport.dpPerHour
@@ -775,7 +773,7 @@ private fun TimelineDayBlocksLayer(
                 for (i in shiftedTicks.indices) {
                     val t = shiftedTicks[i]
                     drawRoundRect(
-                        color = parseHexColor(t.colorHex, colors.stamp),
+                        color = colors.categoryAccent(parseHexColor(t.colorHex, colors.catOther)),
                         topLeft = Offset(t.xPx, t.yPx),
                         size = Size(tickW, tickH),
                         cornerRadius = corner,
@@ -912,12 +910,12 @@ private fun DayNowLineOverlayCanvas(
     modifier: Modifier = Modifier,
 ) {
     val textMeasurer = rememberTextMeasurer(cacheSize = 8)
-    val badgeTextStyle = remember {
-        TextStyle(
-            fontFamily = MonoFont,
+    val colors = LocalPastrackerColors.current
+    val badgeTextStyle = remember(colors) {
+        TabularStyle.copy(
             fontSize = 9.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = Color.White,
+            fontWeight = FontWeight.Medium,
+            color = colors.stampOn,
         )
     }
 
@@ -930,19 +928,18 @@ private fun DayNowLineOverlayCanvas(
         val cullMargin = 20.dp.toPx()
         if (nowY < -cullMargin || nowY > size.height + cullMargin) return@Canvas
 
-        val red = Color(0xFFEF4444)
         val gutterX = DAY_GUTTER_DP.toPx()
         val dotRadius = 3.5.dp.toPx()
         val lineStroke = 1.5.dp.toPx()
 
         drawLine(
-            color = red,
+            color = colors.stamp,
             start = Offset(gutterX + dotRadius, nowY),
             end = Offset(size.width, nowY),
             strokeWidth = lineStroke,
         )
         drawCircle(
-            color = red,
+            color = colors.stamp,
             radius = dotRadius,
             center = Offset(gutterX, nowY),
         )
@@ -955,7 +952,7 @@ private fun DayNowLineOverlayCanvas(
         val pillLeft = (gutterX - dotRadius - 3.dp.toPx() - pillW).coerceAtLeast(2.dp.toPx())
         val pillTop = nowY - pillH / 2f
         drawRoundRect(
-            color = red,
+            color = colors.stamp,
             topLeft = Offset(pillLeft, pillTop),
             size = Size(pillW, pillH),
             cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
@@ -985,13 +982,13 @@ private fun DayFloatingZoomBadge(
             val zoomPct = ((viewport.dpPerHour / DAY_DEFAULT_DP_PER_HOUR) * 100f).roundToInt()
             Text(
                 text = if (isFitMode && !viewport.isPinching) "全体表示" else "$zoomPct%",
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = colors.stampText,
+                color = colors.textPrimary,
                 modifier = Modifier
                     .background(colors.elevated.copy(alpha = 0.94f), PillShape)
-                    .border(1.dp, colors.stamp.copy(alpha = 0.6f), PillShape)
+                    .border(1.dp, colors.borderActive, PillShape)
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
         }
@@ -1010,8 +1007,8 @@ private fun DayBreakBlockCard(
     val colors = LocalPastrackerColors.current
     val blk = display.block
     val shape = RoundedCornerShape(7.dp)
-    val dashColor = if (isSelected) colors.borderStrong else colors.borderSubtle
-    val hatchColor = if (colors.isDark) Color(0x0DFFFFFF) else Color(0x0F0F172A)
+    val dashColor = if (isSelected) colors.textSecondary else colors.borderActive
+    val hatchColor = if (colors.isDark) Color(0x0DFFFFFF) else Color(0x0F171717)
     val borderDash = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
 
     Row(
@@ -1058,7 +1055,7 @@ private fun DayBreakBlockCard(
         if (heightDp >= 16f && !isNarrow) {
             Text(
                 text = formatDurationCompact(blk.durationSec),
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 10.sp,
                 color = colors.textMuted,
             )
@@ -1079,22 +1076,10 @@ private fun DayActivityBlockCard(
 ) {
     val colors = LocalPastrackerColors.current
     val blk = display.block
-    val catColor = parseHexColor(blk.categoryColor, colors.stamp)
+    val catColor = parseHexColor(blk.categoryColor, colors.catOther)
     val isMultiLine = heightDp >= 46f
     val isSpacious = heightDp >= 86f && !isNarrow
     val isMixedCategory = display.categoryBreakdown.size > 1
-    val shape = RoundedCornerShape(8.dp)
-
-    val bgTint = when {
-        isSelected -> if (colors.isDark) 0.16f else 0.19f
-        else -> if (colors.isDark) 0.07f else 0.10f
-    }
-    val borderTint = when {
-        isSelected -> 1.0f
-        else -> if (colors.isDark) 0.20f else 0.28f
-    }
-    val cardBg = mixColor(colors.card, catColor, bgTint)
-    val cardBorder = if (isSelected) catColor else mixColor(colors.borderSubtle, catColor, borderTint)
 
     val iconItems = remember(blk.items, isNarrow) {
         blk.items.take(if (isNarrow) 2 else 5)
@@ -1127,43 +1112,7 @@ private fun DayActivityBlockCard(
     Box(
         modifier = modifier
             .alpha(if (isMuted) 0.18f else 1f)
-            .clip(shape)
-            .background(cardBg)
-            .border(width = if (isSelected) 1.5.dp else 1.dp, color = cardBorder, shape = shape)
-            .drawBehind {
-                // Proportional multi-color inset left accent stripe (Windows `.tl-cal-event::before`)
-                val stripeW = 3.5.dp.toPx()
-                val stripeLeft = 4.5.dp.toPx()
-                val vPad = minOf(6.dp.toPx(), size.height * 0.14f)
-                val stripeH = (size.height - vPad * 2f).coerceAtLeast(4f)
-                val segs = display.categoryBreakdown.take(5)
-                if (segs.size <= 1) {
-                    drawRoundRect(
-                        color = catColor,
-                        topLeft = Offset(stripeLeft, vPad),
-                        size = Size(stripeW, stripeH),
-                        cornerRadius = CornerRadius(stripeW / 2f, stripeW / 2f),
-                    )
-                } else {
-                    val total = segs.sumOf { max(1, it.durationSec) }.toFloat()
-                    var yCursor = vPad
-                    segs.forEachIndexed { index, seg ->
-                        val frac = max(0.06f, max(1, seg.durationSec) / total)
-                        val segH = if (index == segs.lastIndex) {
-                            (vPad + stripeH - yCursor).coerceAtLeast(2f)
-                        } else {
-                            (stripeH * frac).coerceAtLeast(2f)
-                        }
-                        drawRoundRect(
-                            color = parseHexColor(seg.categoryColor, catColor),
-                            topLeft = Offset(stripeLeft, yCursor),
-                            size = Size(stripeW, segH),
-                            cornerRadius = CornerRadius(stripeW / 2f, stripeW / 2f),
-                        )
-                        yCursor += segH
-                    }
-                }
-            }
+            .activityBlock(colors, catColor, display.categoryBreakdown, isSelected, week = false)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(
                 start = 13.dp,
@@ -1220,7 +1169,7 @@ private fun DayActivityBlockCard(
                 } else if (isMultiLine && !isNarrow) {
                     Text(
                         text = "${blk.startLabel}–${blk.endLabel}",
-                        fontFamily = MonoFont,
+                        fontFamily = SansFont,
                         fontSize = 10.5.sp,
                         color = colors.textSecondary,
                         maxLines = 1,
@@ -1228,7 +1177,7 @@ private fun DayActivityBlockCard(
                     if (display.isConsolidated) {
                         Text(
                             text = "${display.sourceBlocks.size}統合",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 9.sp,
                             color = colors.textSecondary,
                             modifier = Modifier
@@ -1247,7 +1196,7 @@ private fun DayActivityBlockCard(
                 }
                 Text(
                     text = formatDurationCompact(blk.durationSec),
-                    fontFamily = MonoFont,
+                    fontFamily = SansFont,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.textPrimary,
@@ -1302,7 +1251,7 @@ private fun DayActivityBlockCard(
                             Modifier
                                 .weight(max(1, seg.durationSec).toFloat())
                                 .fillMaxHeight()
-                                .background(parseHexColor(seg.categoryColor, catColor), PillShape),
+                                .background(colors.categoryAccent(parseHexColor(seg.categoryColor, catColor)), PillShape),
                         )
                     }
                 }
@@ -1325,7 +1274,7 @@ private fun DayActivityBlockCard(
                         ) {
                             Text(
                                 text = st.startLabel,
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 9.5.sp,
                                 color = colors.textMuted,
                             )
@@ -1351,7 +1300,7 @@ private fun DayActivityBlockCard(
                             )
                             Text(
                                 text = formatStepDuration(st.durationSec),
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 9.5.sp,
                                 color = colors.textMuted,
                             )

@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
@@ -44,7 +42,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -56,10 +53,9 @@ import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.OutlineIcon
-import dev.pastracker.android.ui.components.PanelShape
 import dev.pastracker.android.ui.components.PillShape
+import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.formatStepDuration
@@ -115,7 +111,8 @@ internal fun TimelineBlockSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.card,
+        shape = SheetShape,
+        containerColor = colors.popover,
         contentColor = colors.textPrimary,
     ) {
         LazyColumn(
@@ -141,7 +138,7 @@ internal fun TimelineBlockSheet(
                                     val segs = display.categoryBreakdown.take(5)
                                     if (!isActivity || segs.size <= 1) {
                                         drawRoundRect(
-                                            color = catColor,
+                                            color = colors.categoryAccent(catColor),
                                             cornerRadius = CornerRadius(size.width / 2f, size.width / 2f),
                                         )
                                     } else {
@@ -151,7 +148,7 @@ internal fun TimelineBlockSheet(
                                             val h = if (idx == segs.lastIndex) (size.height - y).coerceAtLeast(2f)
                                             else (size.height * (max(1, seg.durationSec) / total)).coerceAtLeast(2f)
                                             drawRoundRect(
-                                                color = parseHexColor(seg.categoryColor, catColor),
+                                                color = colors.categoryAccent(parseHexColor(seg.categoryColor, catColor)),
                                                 topLeft = Offset(0f, y),
                                                 size = Size(size.width, h),
                                                 cornerRadius = CornerRadius(size.width / 2f, size.width / 2f),
@@ -174,7 +171,7 @@ internal fun TimelineBlockSheet(
                         if (display.isConsolidated) {
                             Text(
                                 text = "${display.sourceBlocks.size}統合",
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 10.sp,
                                 color = colors.textSecondary,
                                 modifier = Modifier
@@ -188,7 +185,7 @@ internal fun TimelineBlockSheet(
                                 text = "記録中",
                                 fontFamily = SansFont,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.Medium,
                                 color = colors.statusLive,
                                 modifier = Modifier
                                     .background(colors.statusLive.copy(alpha = 0.14f), PillShape)
@@ -203,16 +200,16 @@ internal fun TimelineBlockSheet(
                     ) {
                         Text(
                             text = "${blk.startLabel} – ${blk.endLabel}",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 12.5.sp,
                             color = colors.textSecondary,
                         )
                         Text("·", color = colors.textMuted)
                         Text(
                             text = formatDurationCompact(blk.durationSec),
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.Medium,
                             color = colors.textPrimary,
                         )
                         blk.devices.forEach { dev ->
@@ -246,7 +243,7 @@ internal fun TimelineBlockSheet(
                                         Modifier
                                             .weight(max(1, seg.durationSec).toFloat())
                                             .fillMaxHeight()
-                                            .background(parseHexColor(seg.categoryColor, catColor), PillShape),
+                                            .background(colors.categoryAccent(parseHexColor(seg.categoryColor, catColor)), PillShape),
                                     )
                                 }
                             }
@@ -261,10 +258,10 @@ internal fun TimelineBlockSheet(
                                     ) {
                                         Box(
                                             Modifier.size(7.dp)
-                                                .background(parseHexColor(seg.categoryColor, catColor), CircleShape),
+                                                .background(colors.categoryAccent(parseHexColor(seg.categoryColor, catColor)), CircleShape),
                                         )
                                         Text(seg.categoryName, fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary)
-                                        Text("${seg.sharePct}%", fontFamily = MonoFont, fontSize = 10.5.sp, color = colors.textMuted)
+                                        Text("${seg.sharePct}%", fontFamily = SansFont, fontSize = 10.5.sp, color = colors.textMuted)
                                     }
                                 }
                             }
@@ -304,7 +301,7 @@ internal fun TimelineBlockSheet(
                         )
                         Text(
                             text = "${blk.items.size}件 · 切替 ${blk.switchCount}回",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 11.sp,
                             color = colors.textMuted,
                         )
@@ -324,16 +321,16 @@ internal fun TimelineBlockSheet(
                         } else {
                             item.displayName
                         }
-                        val barColor = if (isFiltered) colors.stamp else parseHexColor(item.categoryColor, catColor)
+                        val barColor = if (isFiltered) colors.stamp else colors.categoryAccent(parseHexColor(item.categoryColor, catColor))
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(ControlShape)
-                                .background(if (isFiltered) colors.stampSoft.copy(alpha = 0.6f) else colors.elevated)
+                                .background(if (isFiltered) colors.elevated else colors.panel)
                                 .border(
                                     width = 1.dp,
-                                    color = if (isFiltered) colors.stamp else colors.borderSubtle,
+                                    color = if (isFiltered) colors.borderActive else colors.borderSubtle,
                                     shape = ControlShape,
                                 )
                                 .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
@@ -373,13 +370,13 @@ internal fun TimelineBlockSheet(
                                         )
                                         Text(
                                             text = "${max(1, item.sessionCount)}×",
-                                            fontFamily = MonoFont,
+                                            fontFamily = SansFont,
                                             fontSize = 10.5.sp,
                                             color = colors.textMuted,
                                         )
                                         Text(
                                             text = formatDurationCompact(item.durationSec),
-                                            fontFamily = MonoFont,
+                                            fontFamily = SansFont,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = colors.textPrimary,
@@ -446,17 +443,17 @@ internal fun TimelineBlockSheet(
                                             text = activeFilterItem.displayName,
                                             fontFamily = SansFont,
                                             fontSize = 10.5.sp,
-                                            color = colors.stampText,
+                                            color = colors.textPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        Text("×", fontSize = 11.sp, color = colors.stampText)
+                                        Text("×", fontSize = 11.sp, color = colors.textPrimary)
                                     }
                                 }
                             }
                             Text(
                                 text = "${filteredEntries.size}件",
-                                fontFamily = MonoFont,
+                                fontFamily = SansFont,
                                 fontSize = 11.sp,
                                 color = colors.textMuted,
                             )
@@ -511,7 +508,7 @@ private fun ChronologicalEntryRow(
         ) {
             Text(
                 text = entry.timeLabel,
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 11.sp,
                 color = colors.textMuted,
             )
@@ -533,7 +530,7 @@ private fun ChronologicalEntryRow(
             )
             Text(
                 text = entry.durationSec?.let(::formatStepDuration) ?: "訪問",
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 11.sp,
                 color = colors.textSecondary,
             )
@@ -560,9 +557,9 @@ private fun ChronologicalEntryRow(
                     if (url != null) {
                         Text(
                             text = if (copied) "URLをコピーしました" else url.removePrefix("https://").removePrefix("http://").removePrefix("www."),
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 10.5.sp,
-                            color = if (copied) colors.statusLive else colors.stampText,
+                            color = if (copied) colors.statusLive else colors.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.clickable {
@@ -587,7 +584,7 @@ private fun ChronologicalEntryRow(
                             }
                             .padding(horizontal = 7.dp, vertical = 4.dp),
                     ) {
-                        OutlineIcon(AppIcon.ExternalLink, colors.stampText, Modifier.size(13.dp))
+                        OutlineIcon(AppIcon.ExternalLink, colors.textPrimary, Modifier.size(13.dp))
                     }
                 }
             }

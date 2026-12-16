@@ -11,25 +11,28 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -39,12 +42,21 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
+import dev.pastracker.android.ui.theme.PastrackerColors
 import dev.pastracker.android.ui.theme.SansFont
 
 internal val PanelShape = RoundedCornerShape(10.dp)
 internal val ControlShape = RoundedCornerShape(7.dp)
-internal val PillShape = RoundedCornerShape(999.dp)
+internal val PillShape = RoundedCornerShape(50)
+internal val SheetShape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+
+internal fun Modifier.raisedPill(colors: PastrackerColors, selected: Boolean = false): Modifier =
+    shadow(1.dp, PillShape)
+        .background(colors.controlFace, PillShape)
+        .border(1.dp, if (selected) colors.borderActive else colors.borderStrong, PillShape)
+
+internal fun Modifier.segmentTrack(colors: PastrackerColors): Modifier =
+    background(colors.well, PillShape).border(1.dp, colors.borderSubtle, PillShape)
 
 @Composable
 internal fun CompactPanel(
@@ -55,7 +67,7 @@ internal fun CompactPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.card, PanelShape)
+            .background(colors.panel, PanelShape)
             .border(1.dp, colors.borderSubtle, PanelShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -64,7 +76,7 @@ internal fun CompactPanel(
             Text(
                 title,
                 fontFamily = SansFont,
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.textPrimary,
             )
@@ -89,29 +101,29 @@ internal fun CompactAction(
 ) {
     val colors = LocalPastrackerColors.current
     val foreground = when {
-        !enabled -> colors.textMuted.copy(alpha = 0.55f)
         danger -> colors.statusDanger
-        warning -> colors.devAndroidText
-        highlighted -> colors.stampText
+        warning -> colors.statusWarn
+        highlighted -> colors.stampOn
+        outlined -> colors.textPrimary
         else -> colors.textSecondary
     }
-    val background = when {
-        danger -> colors.statusDanger.copy(alpha = 0.14f)
-        warning -> colors.devAndroidSoft
-        highlighted -> colors.stampSoft
-        outlined -> colors.card
-        else -> Color.Transparent
-    }
-    val outline = when {
-        danger -> Modifier.border(1.dp, colors.statusDanger.copy(alpha = 0.45f), ControlShape)
-        outlined -> Modifier.border(1.dp, colors.borderStrong, ControlShape)
+    val face = when {
+        danger -> Modifier
+            .background(colors.statusDanger.copy(alpha = 0.08f), PillShape)
+            .border(1.dp, colors.statusDanger.copy(alpha = 0.45f), PillShape)
+        warning -> Modifier
+            .background(colors.devAndroidSoft, PillShape)
+            .border(1.dp, colors.devAndroid.copy(alpha = 0.5f), PillShape)
+        highlighted -> Modifier.background(colors.stamp, PillShape)
+        outlined -> Modifier.raisedPill(colors)
         else -> Modifier
     }
-    val minTouch = if (compactTouch) 36.dp else 44.dp
+    val minTouch = if (compactTouch) 36.dp else 48.dp
     Box(
         modifier
             .defaultMinSize(minWidth = minTouch, minHeight = minTouch)
-            .clip(ControlShape)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(PillShape)
             .semantics { if (label == null && description != null) contentDescription = description }
             .clickable(enabled = enabled, onClickLabel = description, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -119,9 +131,8 @@ internal fun CompactAction(
         Row(
             Modifier
                 .defaultMinSize(minWidth = 30.dp, minHeight = 30.dp)
-                .background(background, ControlShape)
-                .then(outline)
-                .padding(horizontal = if (label != null) 9.dp else 5.dp),
+                .then(face)
+                .padding(horizontal = if (label != null) 10.dp else 5.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
         ) {
@@ -151,13 +162,12 @@ internal fun <T> CompactSegments(
     dotColor: ((T) -> Color?)? = null,
 ) {
     val colors = LocalPastrackerColors.current
-    Box(modifier.heightIn(min = maxOf(height, 36.dp)), contentAlignment = Alignment.Center) {
+    val touchHeight = maxOf(height, 36.dp)
+    Box(modifier, contentAlignment = Alignment.Center) {
         Box(
-            Modifier
-                .fillMaxWidth()
-                .height(height)
-                .background(colors.well, ControlShape)
-                .border(1.dp, colors.borderSubtle, ControlShape),
+            Modifier.matchParentSize()
+                .padding(vertical = (touchHeight - height) / 2)
+                .segmentTrack(colors),
         )
         Row(Modifier.fillMaxWidth().selectableGroup()) {
             options.forEach { (value, label) ->
@@ -165,36 +175,100 @@ internal fun <T> CompactSegments(
                 Box(
                     Modifier
                         .weight(1f)
-                        .heightIn(min = maxOf(height, 36.dp))
-                        .clip(ControlShape)
+                        .clip(PillShape)
                         .selectable(active, role = Role.Tab) { onSelect(value) }
-                        .padding(horizontal = 2.dp),
+                        .padding(horizontal = 2.dp, vertical = (touchHeight - height) / 2 + 2.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .height(height - 6.dp)
-                            .background(if (active) colors.stampSoft else Color.Transparent, ControlShape)
-                            .padding(horizontal = 4.dp),
+                            .heightIn(min = height - 4.dp)
+                            .then(if (active) Modifier.raisedPill(colors, selected = true) else Modifier)
+                            .padding(horizontal = 2.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                     ) {
-                        val dot = dotColor?.invoke(value)
-                        if (dot != null) {
+                        dotColor?.invoke(value)?.let { dot ->
                             Box(Modifier.size(6.dp).background(dot, CircleShape))
                         }
                         Text(
                             label,
                             fontFamily = SansFont,
                             fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (active) colors.stampText else colors.textSecondary,
+                            fontWeight = FontWeight.Medium,
+                            color = if (active) colors.textPrimary else colors.textMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CompactFilterChip(
+    label: String,
+    active: Boolean,
+    dot: Color? = null,
+    detail: String? = null,
+    multiSelect: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = LocalPastrackerColors.current
+    val muted = multiSelect && !active
+    val selection = if (multiSelect) {
+        Modifier.toggleable(active, role = Role.Checkbox) { onClick() }
+    } else {
+        Modifier.selectable(active, role = Role.RadioButton, onClick = onClick)
+    }
+    Box(
+        modifier = Modifier.clip(PillShape).then(selection).heightIn(min = 36.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .then(
+                    if (active) Modifier.background(colors.chipFace, PillShape)
+                    else Modifier.background(colors.well, PillShape),
+                )
+                .border(
+                    1.dp,
+                    when {
+                        active && !multiSelect -> colors.borderActive
+                        active -> colors.borderStrong
+                        else -> colors.borderSubtle
+                    },
+                    PillShape,
+                )
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (dot != null) {
+                val accent = colors.categoryAccent(dot)
+                Box(
+                    Modifier.size(8.dp).then(
+                        if (muted) Modifier.border(1.dp, accent, CircleShape)
+                        else Modifier.background(accent, CircleShape),
+                    ),
+                )
+            }
+            Text(
+                label,
+                color = when {
+                    active -> colors.textPrimary
+                    muted -> colors.textMuted
+                    else -> colors.textSecondary
+                },
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            if (detail != null) {
+                Text(detail, color = if (muted) colors.textMuted else colors.textSecondary, fontSize = 10.5.sp)
             }
         }
     }
@@ -241,7 +315,7 @@ internal fun CompactListRow(
             Text(
                 value,
                 color = colors.textPrimary,
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -296,9 +370,10 @@ internal fun OutlineIcon(icon: AppIcon, tint: Color, modifier: Modifier = Modifi
 
         when (icon) {
             AppIcon.Timeline -> {
-                ring(12f, 12f, 9f)
-                line(12f, 7f, 12f, 12f)
-                line(12f, 12f, 16f, 14f)
+                box(3f, 4f, 18f, 16f)
+                line(3f, 9f, 21f, 9f)
+                line(8f, 2.5f, 8f, 5.5f)
+                line(16f, 2.5f, 16f, 5.5f)
             }
             AppIcon.Apps -> {
                 box(3f, 3f, 7f, 7f)
@@ -307,10 +382,9 @@ internal fun OutlineIcon(icon: AppIcon, tint: Color, modifier: Modifier = Modifi
                 box(14f, 14f, 7f, 7f)
             }
             AppIcon.Web -> {
-                box(3f, 4f, 18f, 16f)
-                line(3f, 9f, 21f, 9f)
-                line(7f, 14f, 16f, 14f)
-                line(7f, 17f, 12f, 17f)
+                ring(12f, 12f, 9f)
+                line(3f, 12f, 21f, 12f)
+                drawOval(tint, pt(8f, 3f), Size(8 * unit, 18 * unit), style = Stroke(stroke))
             }
             AppIcon.Settings -> {
                 // Gear / cog outline matching desktop settings icon
@@ -354,17 +428,17 @@ internal fun OutlineIcon(icon: AppIcon, tint: Color, modifier: Modifier = Modifi
                 line(18f, 6f, 6f, 18f)
             }
             AppIcon.Refresh -> {
-                drawArc(
-                    tint,
-                    startAngle = -35f,
-                    sweepAngle = 295f,
-                    useCenter = false,
-                    topLeft = pt(4.5f, 4.5f),
-                    size = Size(15 * unit, 15 * unit),
-                    style = Stroke(stroke, cap = StrokeCap.Round),
-                )
-                line(19.5f, 4.5f, 19.5f, 9.5f)
-                line(14.5f, 9.5f, 19.5f, 9.5f)
+                repeat(2) { index ->
+                    rotate(index * 180f) {
+                        drawArc(
+                            tint, startAngle = 210f, sweepAngle = 135f, useCenter = false,
+                            topLeft = pt(4f, 4f), size = Size(16 * unit, 16 * unit),
+                            style = Stroke(stroke, cap = StrokeCap.Round),
+                        )
+                        line(4f, 4f, 4f, 9f)
+                        line(4f, 9f, 9f, 9f)
+                    }
+                }
             }
             AppIcon.Pause -> {
                 line(9f, 6f, 9f, 18f)

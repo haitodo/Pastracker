@@ -129,7 +129,7 @@ internal fun AppEntityBadge(
     } else {
         val label = displayName.ifBlank { entityKey.orEmpty().substringAfterLast(':').removePrefix("www.") }
         val monogram = initialsFor(label)
-        val badgeBg = mixColor(Color(0xFF0F172A), brandColor, 0.84f)
+        val badgeBg = mixColor(Color(0xFF161616), brandColor, 0.84f)
         val fontSp = maxOf(7.5f, size.value * 0.42f).sp
         Box(
             Modifier
@@ -144,7 +144,7 @@ internal fun AppEntityBadge(
                 fontFamily = SansFont,
                 fontSize = fontSp,
                 lineHeight = fontSp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
         }

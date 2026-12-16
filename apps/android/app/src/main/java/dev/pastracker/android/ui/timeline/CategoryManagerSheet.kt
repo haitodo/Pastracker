@@ -17,9 +17,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -42,10 +40,11 @@ import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.core.NativeBridge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactField
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.PillShape
+import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.parseHexColor
 import kotlinx.coroutines.Dispatchers
@@ -107,7 +106,8 @@ internal fun CategoryManagerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.card,
+        shape = SheetShape,
+        containerColor = colors.popover,
         contentColor = colors.textPrimary,
     ) {
         LazyColumn(
@@ -141,8 +141,8 @@ internal fun CategoryManagerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(ControlShape)
-                        .background(if (isEditing) colors.stampSoft.copy(alpha = 0.5f) else colors.elevated)
-                        .border(1.dp, if (isEditing) colors.stamp else colors.borderSubtle, ControlShape)
+                        .background(if (isEditing) colors.stampSoft else colors.panel)
+                        .border(1.dp, if (isEditing) colors.borderActive else colors.borderSubtle, ControlShape)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -285,7 +285,7 @@ internal fun CategoryManagerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(ControlShape)
-                        .background(colors.elevated)
+                        .background(colors.panel)
                         .border(1.dp, colors.borderSubtle, ControlShape)
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -307,29 +307,23 @@ internal fun CategoryManagerSheet(
                                 text = "新規追加へ",
                                 fontFamily = SansFont,
                                 fontSize = 11.5.sp,
-                                color = colors.stampText,
+                                color = colors.textPrimary,
                                 modifier = Modifier.clickable { startNew() },
                             )
                         }
                     }
 
-                    OutlinedTextField(
+                    CompactField(
                         value = name,
                         onValueChange = { if (it.length <= 32) name = it },
                         label = { Text("カテゴリ名") },
                         placeholder = { Text("例：設計・執筆、ミーティング") },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = ControlShape,
-                        singleLine = true,
                     )
-                    OutlinedTextField(
+                    CompactField(
                         value = subtitle,
                         onValueChange = { if (it.length <= 64) subtitle = it },
                         label = { Text("説明（任意）") },
                         placeholder = { Text("例：仕様書・ドキュメント作成") },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = ControlShape,
-                        singleLine = true,
                     )
 
                     Text("カラー", fontFamily = SansFont, fontSize = 11.5.sp, color = colors.textSecondary)
@@ -354,13 +348,10 @@ internal fun CategoryManagerSheet(
                             )
                         }
                     }
-                    OutlinedTextField(
+                    CompactField(
                         value = colorHex,
                         onValueChange = { if (it.length <= 7) colorHex = it },
                         label = { Text("HEX カラー (#RRGGBB)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = ControlShape,
-                        singleLine = true,
                     )
 
                     error?.let {

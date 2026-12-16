@@ -9,19 +9,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +29,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,22 +42,20 @@ import androidx.compose.ui.unit.sp
 import dev.pastracker.android.ui.components.AppEntityBadge
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
+import dev.pastracker.android.ui.components.CompactFilterChip
 import dev.pastracker.android.ui.components.CompactPanel
+import dev.pastracker.android.ui.components.CompactSearch
 import dev.pastracker.android.ui.components.CompactSegments
 import dev.pastracker.android.ui.components.ControlShape
 import dev.pastracker.android.ui.components.MiniSparkline
-import dev.pastracker.android.ui.components.OutlineIcon
-import dev.pastracker.android.ui.components.PanelShape
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
-import dev.pastracker.android.ui.theme.MonoFont
 import dev.pastracker.android.ui.theme.SansFont
 import dev.pastracker.android.ui.theme.formatCategoryLabel
 import dev.pastracker.android.ui.theme.formatDurationCompact
 import dev.pastracker.android.ui.theme.formatDurationShort
 import dev.pastracker.android.ui.theme.formatEntityTypeLabel
 import dev.pastracker.android.ui.theme.parseHexColor
-import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -173,25 +172,14 @@ internal fun AndroidAppsScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.navigation)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .background(colors.chrome)
+                .padding(start = 10.dp, end = 10.dp, top = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            OutlinedTextField(
+            CompactSearch(
                 value = search,
                 onValueChange = { search = it },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("アプリやサイトを検索…", fontSize = 13.sp) },
-                leadingIcon = { OutlineIcon(AppIcon.Search, colors.textMuted, Modifier.size(16.dp)) },
-                trailingIcon = if (search.isNotEmpty()) {
-                    {
-                        CompactAction(icon = AppIcon.Close, description = "クリア", compactTouch = true) {
-                            search = ""
-                        }
-                    }
-                } else null,
-                shape = ControlShape,
-                singleLine = true,
+                placeholder = "アプリやサイトを検索…",
             )
 
             Row(
@@ -221,76 +209,30 @@ internal fun AndroidAppsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.navigation)
+                    .background(colors.chrome)
                     .horizontalScroll(rememberScrollState())
-                    .padding(start = 10.dp, end = 10.dp, bottom = 6.dp),
+                    .padding(start = 10.dp, end = 10.dp, bottom = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 categoryChips.forEach { chip ->
                     val active = catFilter == chip.id
-                    val dotColor = chip.colorHex?.let { parseHexColor(it, colors.stamp) }
-                    Row(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (active) colors.stampSoft else colors.card)
-                            .border(1.dp, if (active) colors.stamp else colors.borderSubtle, PillShape)
-                            .clickable(role = Role.RadioButton) {
-                                catFilter = if (chip.id != "all" && catFilter == chip.id) "all" else chip.id
-                            }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    CompactFilterChip(
+                        label = chip.label,
+                        active = active,
+                        dot = chip.colorHex?.let { parseHexColor(it, colors.catOther) },
+                        detail = if (chip.sec > 0) formatDurationCompact(chip.sec) else null,
                     ) {
-                        if (dotColor != null) {
-                            Box(Modifier.size(7.dp).background(dotColor, CircleShape))
-                        }
-                        Text(
-                            text = chip.label,
-                            fontFamily = SansFont,
-                            fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (active) colors.stampText else colors.textPrimary,
-                        )
-                        if (chip.sec > 0) {
-                            Text(
-                                text = formatDurationCompact(chip.sec),
-                                fontFamily = MonoFont,
-                                fontSize = 10.sp,
-                                color = if (active) colors.stampText else colors.textMuted,
-                            )
-                        }
+                        catFilter = if (active) "all" else chip.id
                     }
                 }
                 if (hasActiveFilter) {
-                    Text(
-                        text = "リセット",
-                        fontFamily = SansFont,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.stampText,
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .clickable {
-                                catFilter = "all"
-                                search = ""
-                            }
-                            .padding(horizontal = 7.dp, vertical = 4.dp),
-                    )
+                    CompactAction("リセット", compactTouch = true) {
+                        catFilter = "all"
+                        search = ""
+                    }
                 }
-                Row(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(colors.well)
-                        .border(1.dp, colors.borderSubtle, PillShape)
-                        .clickable(role = Role.Button, onClick = onOpenCategoryManager)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    OutlineIcon(AppIcon.Sliders, colors.textSecondary, Modifier.size(12.dp))
-                    Text("カテゴリ編集", fontFamily = SansFont, fontSize = 11.sp, color = colors.textSecondary)
-                }
+                CompactAction("カテゴリ編集", icon = AppIcon.Sliders, outlined = true, compactTouch = true, onClick = onOpenCategoryManager)
             }
         }
         HorizontalDivider(color = colors.borderSubtle)
@@ -321,7 +263,7 @@ internal fun AndroidAppsScreen(
 
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(bottom = 12.dp),
         ) {
             items(filtered, key = { it.optString("key") }) { entity ->
                 val key = entity.optString("key")
@@ -352,19 +294,19 @@ internal fun AndroidAppsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.card)
+                        .background(colors.canvas)
                         .clickable(role = Role.Button) { onSelectEntity(key) },
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = if (rank > 0) "$rank" else "·",
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 11.sp,
                             color = colors.textMuted,
                             modifier = Modifier.width(20.dp),
@@ -373,7 +315,7 @@ internal fun AndroidAppsScreen(
                             entityKey = key,
                             brandColor = brandColor,
                             displayName = name,
-                            size = 26.dp,
+                            size = 24.dp,
                         )
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
@@ -390,66 +332,39 @@ internal fun AndroidAppsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                if (isBrowser && groupedSiteCount > 0) {
-                                    SmallTag("ブラウザ", colors.stampSoft, colors.stampText)
-                                }
                                 if (hasAndroid) {
-                                    SmallTag("Android", colors.devAndroidSoft, colors.devAndroidText)
+                                    SmallTag("Android", colors.devAndroidSoft, colors.statusWarn)
                                 }
                             }
-                            Text(
-                                text = metaText,
-                                fontFamily = SansFont,
-                                fontSize = 11.sp,
-                                color = colors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Box(
-                                    Modifier
-                                        .weight(1f)
-                                        .height(4.dp)
-                                        .clip(PillShape)
-                                        .background(colors.well),
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth(barFrac)
-                                            .fillMaxHeight()
-                                            .background(colors.stamp, PillShape),
-                                    )
+                                if (isBrowser && groupedSiteCount > 0) {
+                                    SmallTag("ブラウザ", colors.stampSoft, colors.textPrimary)
                                 }
                                 Text(
-                                    text = "${sharePct}% · ${visits}回",
-                                    fontFamily = MonoFont,
-                                    fontSize = 10.sp,
-                                    color = colors.textMuted,
+                                    text = metaText,
+                                    fontSize = 11.sp,
+                                    color = colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            UsageMeter(barFrac, sharePct, durSec)
                         }
 
                         Column(
                             horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = formatDurationShort(durSec),
-                                fontFamily = MonoFont,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                            )
                             if (sparkValues.size >= 2) {
                                 MiniSparkline(values = sparkValues)
                             }
+                            Text("${visits}回", fontSize = 11.sp, color = colors.textSecondary)
                         }
                     }
-                    HorizontalDivider(color = colors.borderSubtle)
+                    HorizontalDivider(color = colors.borderHairline)
                 }
             }
         }
@@ -457,12 +372,51 @@ internal fun AndroidAppsScreen(
 }
 
 @Composable
-private fun SmallTag(text: String, bg: androidx.compose.ui.graphics.Color, fg: androidx.compose.ui.graphics.Color) {
+private fun UsageMeter(fraction: Float, sharePct: Int, durationSec: Int) {
+    val colors = LocalPastrackerColors.current
+    val ink = if (colors.isDark) Color.White else Color(0xFF171717)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 23.dp)
+            .clip(ControlShape)
+            .background(ink.copy(alpha = if (colors.isDark) 0.03f else 0.024f))
+            .border(1.dp, ink.copy(alpha = 0.07f), ControlShape)
+            .drawWithCache {
+                val fillWidth = size.width * fraction
+                val gradient = Brush.horizontalGradient(
+                    listOf(
+                        ink.copy(alpha = if (colors.isDark) 0.075f else 0.055f),
+                        ink.copy(alpha = if (colors.isDark) 0.145f else 0.115f),
+                    ),
+                    endX = fillWidth,
+                )
+                onDrawBehind {
+                    drawRect(gradient, size = Size(fillWidth, size.height))
+                    drawLine(ink.copy(alpha = 0.23f), Offset(fillWidth, 0f), Offset(fillWidth, size.height), 1.dp.toPx())
+                }
+            }
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("$sharePct%", fontSize = 10.5.sp, color = colors.textSecondary)
+        Text(
+            formatDurationShort(durationSec),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.textPrimary,
+        )
+    }
+}
+
+@Composable
+private fun SmallTag(text: String, bg: Color, fg: Color) {
     Text(
         text = text,
         fontFamily = SansFont,
         fontSize = 9.5.sp,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Medium,
         color = fg,
         modifier = Modifier
             .background(bg, PillShape)
