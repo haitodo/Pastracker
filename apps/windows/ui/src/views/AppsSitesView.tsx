@@ -1,3 +1,4 @@
+import { categoryAccent } from "../categoryAccent";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { EntityIcon } from "../components/EntityIcon";
 import { CloseIcon, SearchIcon, SlidersIcon } from "../components/NavIcons";
@@ -212,25 +213,21 @@ export function AppsSitesView({
 
       {/* Row 2: Unified Category Filter Strip */}
       <div className="tab-filterbar" role="toolbar" aria-label="カテゴリ">
-        <div className="filterbar-chips">
+        <div className="filterbar-chips is-single-select">
           {categoryChips.map((chip) => {
             const active = catFilter === chip.id;
             return (
               <button
                 key={chip.id}
                 type="button"
-                className={["filter-chip", active && "active", chip.color && "has-color"]
-                  .filter(Boolean)
-                  .join(" ")}
-                style={chip.color ? ({ "--chip-color": chip.color } as CSSProperties) : undefined}
+                className={active ? "filter-chip active" : "filter-chip"}
+                style={chip.color ? ({ "--chip-color": categoryAccent(chip.color) } as CSSProperties) : undefined}
                 aria-pressed={active}
                 onClick={() =>
                   setCatFilter((cur) => (chip.id !== "all" && cur === chip.id ? "all" : chip.id))
                 }
               >
-                {chip.color && (
-                  <span className="filter-chip-dot" style={{ background: chip.color }} />
-                )}
+                {chip.color && <span className="filter-chip-dot" />}
                 <span>{chip.label}</span>
                 {chip.sec > 0 && (
                   <span className="filter-chip-meta tabular">

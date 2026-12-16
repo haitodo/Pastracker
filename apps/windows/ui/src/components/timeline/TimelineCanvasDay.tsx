@@ -1,3 +1,4 @@
+import { categoryAccent } from "../../categoryAccent";
 import {
   useCallback,
   useEffect,
@@ -468,11 +469,13 @@ export function TimelineCanvasDay({
           {/* Adaptive Hour / 30m / 15m / 5m Hairline Grid */}
           {gridMarks.map((mark) => {
             const top = mark.offsetPx + STAGE_TOP_PAD;
+            // Leave room for the current-time badge without interrupting grid lines.
+            const showLabel = mark.label && (nowOffsetY === null || Math.abs(mark.offsetPx - nowOffsetY) >= 18);
             if (mark.level === "hour") {
               return (
                 <div key={mark.key} className="tl-hour-line" style={{ top }}>
                   <span className="tl-hour-label tabular">
-                    {mark.label && (
+                    {showLabel && (
                       <>
                         {mark.isNextDay && <em className="tl-next-prefix">翌</em>}
                         {mark.label}
@@ -489,7 +492,7 @@ export function TimelineCanvasDay({
                 className={`tl-sub-line is-${mark.level}`}
                 style={{ top }}
               >
-                {mark.label && (
+                {showLabel && (
                   <span className="tl-sub-hour-label tabular">{mark.label}</span>
                 )}
               </div>
@@ -533,15 +536,18 @@ export function TimelineCanvasDay({
                   <button
                     key={block.id}
                     type="button"
+                    aria-label={`${block.title} ${block.start_label} – ${block.end_label}（${formatDurationCompact(block.duration_sec)}）`}
                     className={`tl-cal-break ${isSelected ? "selected" : ""}`}
                     style={{ top, height, left: leftStyle, width: widthStyle }}
                     onClick={() => handleBlockClick(block)}
                     onMouseEnter={() => setHovered(isSelected ? null : pos)}
                     onMouseLeave={() => setHovered((p) => (p?.block.id === block.id ? null : p))}
                   >
-                    <span className="tl-break-label">
-                      {block.kind === "idle" ? "Ⅱ" : "–"} {block.title}
-                    </span>
+                    {height >= 14 && (
+                      <span className="tl-break-label">
+                        {block.kind === "idle" ? "Ⅱ" : "–"} {block.title}
+                      </span>
+                    )}
                     {height >= 16 && !isNarrow && (
                       <span className="tl-break-meta tabular">
                         {formatDurationCompact(block.duration_sec)}
@@ -583,7 +589,7 @@ export function TimelineCanvasDay({
                   {isShifted && (
                     <span
                       className="tl-time-anchor-tick"
-                      style={{ top: trueTop - top, background: block.category_color }}
+                      style={{ top: trueTop - top, background: categoryAccent(block.category_color) }}
                       aria-hidden="true"
                     />
                   )}
@@ -679,7 +685,7 @@ export function TimelineCanvasDay({
                               className="tl-cal-mix-seg"
                               style={{
                                 flexGrow: Math.max(1, seg.duration_sec),
-                                background: seg.category_color,
+                                background: categoryAccent(seg.category_color),
                               }}
                             />
                           ))}

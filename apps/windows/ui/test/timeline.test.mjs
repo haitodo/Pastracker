@@ -221,10 +221,14 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
   assert.equal(atStandard[0].sourceBlocks.length, 5);
   assert.equal(atStandard[0].categoryBreakdown.length, 4);
   assert.equal(atStandard[0].items[0].display_name, "VS Code");
-  assert.match(
-    buildAccentStripeBackground(atStandard[0].categoryBreakdown, "#4154B3"),
-    /^linear-gradient\(to bottom,/,
-  );
+  const stripe = buildAccentStripeBackground(atStandard[0].categoryBreakdown, "#4154B3");
+  assert.match(stripe, /^linear-gradient\(to bottom,/);
+  // Display correction applies to each segment independently; the tint and saved color stay unchanged.
+  const workAccent = buildAccentStripeBackground([], "#4154B3");
+  assert.notEqual(workAccent, "#4154B3");
+  assert.equal(atStandard[0].category_color, "#4154B3");
+  assert.ok(stripe.includes(`${workAccent} 0.0% 40.0%`));
+  assert.ok(stripe.includes(`${buildAccentStripeBackground([], "#0D9488")} 40.0% 60.0%`));
   assert.equal(atStandard[1].kind, "idle");
   assert.equal(atStandard[2].isConsolidated, false);
   assert.equal(atStandard[2].block_key, "b6");
@@ -321,6 +325,7 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
   assert.match(weekHtml, /class="tl-week-block-title">VS Code</);
   assert.match(weekHtml, /class="tl-week-block-extra tabular">\+3</);
   assert.match(weekHtml, /--blk-stripe:linear-gradient\(to bottom,/);
+  assert.ok(weekHtml.includes(`--blk-color:#4154B3;--blk-stripe:${stripe}`));
   assert.match(weekHtml, /class="tl-week-block-title">YouTube</);
 
   // When zoomed in on Week view, taller consolidated blocks reveal secondary app icons inline
@@ -383,6 +388,10 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
     onSelectBlock: () => {},
   }));
   assert.match(dayHighZoomHtml, /class="tl-cal-inline-steps"/);
+  // At 11:00 the time badge replaces only the colliding gutter label.
+  assert.match(dayHighZoomHtml, /class="tl-now-pill tabular">11:00</);
+  assert.doesNotMatch(dayHighZoomHtml, /class="tl-hour-label tabular">11:00</);
+  assert.match(dayHighZoomHtml, /class="tl-hour-label tabular">10:00</);
   assert.match(dayHighZoomHtml, /Task 12/);
   assert.doesNotMatch(dayHighZoomHtml, /件の切替/);
   assert.doesNotMatch(dayHighZoomHtml, /tl-gutter-zoom-hit|tl-cal-zoom-btn|ダブルクリックで展開/);

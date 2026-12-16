@@ -1,3 +1,4 @@
+import { categoryAccent } from "../../categoryAccent";
 import type {
   TimelineBlock,
   TimelineBlockEntityItem,
@@ -714,7 +715,7 @@ export function buildAccentStripeBackground(
   fallbackColor: string,
 ): string {
   if (!breakdown || breakdown.length <= 1) {
-    return breakdown?.[0]?.category_color || fallbackColor;
+    return categoryAccent(breakdown?.[0]?.category_color || fallbackColor);
   }
   const visible = breakdown.slice(0, 5);
   const total = visible.reduce((sum, seg) => sum + Math.max(1, seg.duration_sec), 0);
@@ -724,7 +725,7 @@ export function buildAccentStripeBackground(
     const seg = visible[i];
     const pct = i === visible.length - 1 ? 100 - cursor : Math.max(5, (seg.duration_sec / total) * 100);
     const nextCursor = Math.min(100, cursor + pct);
-    stops.push(`${seg.category_color} ${cursor.toFixed(1)}% ${nextCursor.toFixed(1)}%`);
+    stops.push(`${categoryAccent(seg.category_color)} ${cursor.toFixed(1)}% ${nextCursor.toFixed(1)}%`);
     cursor = nextCursor;
   }
   return `linear-gradient(to bottom, ${stops.join(", ")})`;

@@ -21,7 +21,7 @@ const SYNC_ARG: &str = "--sync-child";
 use crate::commands::AppState;
 use crate::icon_extractor::IconCache;
 
-const DARK_CANVAS: tauri::window::Color = tauri::window::Color(0, 0, 0, 255);
+const DARK_CANVAS: tauri::window::Color = tauri::window::Color(16, 16, 16, 255);
 
 fn resolve_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")

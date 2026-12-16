@@ -1,3 +1,4 @@
+import { categoryAccent } from "../categoryAccent";
 import { useState, type CSSProperties } from "react";
 import { EntityIcon } from "./EntityIcon";
 import {
@@ -178,7 +179,7 @@ export function SiteGroupedBreakdown({
                             {!isUnknown && (
                               <span
                                 className="site-cat-dot"
-                                style={{ background: g.category_color }}
+                                style={{ background: categoryAccent(g.category_color) }}
                                 title={g.category_name}
                                 aria-label={`カテゴリ: ${g.category_name}`}
                               />

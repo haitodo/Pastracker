@@ -1,3 +1,4 @@
+import { categoryAccent } from "../../categoryAccent";
 import {
   useMemo,
   useRef,
@@ -109,7 +110,7 @@ export function TimelineMinimapBar({
           id: b.id,
           leftPct,
           widthPct,
-          color: isActivity ? b.category_color : "var(--text-muted)",
+          color: isActivity ? categoryAccent(b.category_color) : "var(--text-muted)",
           isActivity,
           isMuted,
         };

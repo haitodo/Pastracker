@@ -1,4 +1,5 @@
 import {
+  type CSSProperties,
   useCallback,
   useEffect,
   useMemo,
@@ -6,6 +7,7 @@ import {
   useState,
 } from "react";
 import { getTimelineDayView, getWeekTimelineView } from "../api";
+import { categoryAccent } from "../categoryAccent";
 import { refreshWhileVisible } from "../liveRefresh";
 import { currentLogicalDate, shiftIsoDate } from "../dates";
 import {
@@ -520,11 +522,12 @@ export function ActivityTimelinePanel({
                 key={cat.id}
                 type="button"
                 className={`filter-chip ${muted ? "muted" : "active"}`}
+                style={{ "--chip-color": categoryAccent(cat.color_hex) } as CSSProperties}
                 aria-pressed={!muted}
                 onClick={() => toggleMuteCategory(cat.id)}
                 title={muted ? `${cat.name} を強調表示に戻す` : `${cat.name} を薄く表示する`}
               >
-                <span className="filter-chip-dot" style={{ background: cat.color_hex }} />
+                <span className="filter-chip-dot" />
                 <span>{cat.name}</span>
                 {dur > 0 && (
                   <span className="filter-chip-meta tabular">{formatDurationCompact(dur)}</span>
@@ -538,6 +541,7 @@ export function ActivityTimelinePanel({
             aria-pressed={showIdle}
             onClick={() => setShowIdle((v) => !v)}
           >
+            <span className="filter-chip-dot idle" />
             <span>離席・中断</span>
           </button>
           {hasActiveFilter && (

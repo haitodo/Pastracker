@@ -1,3 +1,4 @@
+import { categoryAccent } from "../../categoryAccent";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   copyTextToClipboard,
@@ -241,7 +242,7 @@ export function TimelineBlockInspector({
                   className="tl-cal-mix-seg"
                   style={{
                     flexGrow: Math.max(1, seg.duration_sec),
-                    background: seg.category_color,
+                    background: categoryAccent(seg.category_color),
                   }}
                 />
               ))}
@@ -249,7 +250,7 @@ export function TimelineBlockInspector({
             <div className="tl-insp-cat-chips tabular">
               {categoryBreakdown.slice(0, 5).map((seg) => (
                 <span key={seg.category_id} className="tl-insp-cat-chip">
-                  <span className="tl-cat-dot" style={{ background: seg.category_color }} />
+                  <span className="tl-cat-dot" style={{ background: categoryAccent(seg.category_color) }} />
                   <span>{seg.category_name}</span>
                   <span className="tl-muted-xs">{seg.share_pct}%</span>
                 </span>
@@ -337,7 +338,7 @@ export function TimelineBlockInspector({
                                 width: `${barPct}%`,
                                 background: isFiltered
                                   ? "var(--stamp)"
-                                  : item.category_color || block.category_color,
+                                  : categoryAccent(item.category_color || block.category_color),
                               }}
                             />
                           </div>

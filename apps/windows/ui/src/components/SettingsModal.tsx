@@ -729,7 +729,7 @@ export function SettingsModal({
             {section === "general" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-cyan" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <PaletteIcon />
                   </div>
                   <div>
@@ -752,13 +752,13 @@ export function SettingsModal({
                       aria-pressed={theme === "dark"}
                       onClick={() => onChangeTheme("dark")}
                     >
-                      <div className="theme-preview-canvas dark-preview">
+                      <div className="theme-preview-canvas" data-theme="dark">
                         <div className="theme-preview-rail" />
                         <div className="theme-preview-body">
                           <span className="theme-preview-title">Obsidian</span>
                           <div className="theme-preview-bars">
-                            <span style={{ width: "62%", background: "#29b6f6" }} />
-                            <span style={{ width: "38%", background: "#a78bfa" }} />
+                            <span />
+                            <span />
                           </div>
                         </div>
                       </div>
@@ -774,13 +774,13 @@ export function SettingsModal({
                       aria-pressed={theme === "light"}
                       onClick={() => onChangeTheme("light")}
                     >
-                      <div className="theme-preview-canvas light-preview">
+                      <div className="theme-preview-canvas" data-theme="light">
                         <div className="theme-preview-rail" />
                         <div className="theme-preview-body">
                           <span className="theme-preview-title">Daylight</span>
                           <div className="theme-preview-bars">
-                            <span style={{ width: "62%", background: "#0284c7" }} />
-                            <span style={{ width: "38%", background: "#7c3aed" }} />
+                            <span />
+                            <span />
                           </div>
                         </div>
                       </div>
@@ -884,7 +884,7 @@ export function SettingsModal({
             {section === "layout" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-violet" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <LayoutPaneIcon />
                   </div>
                   <div style={{ flex: 1, minWidth: 0 }}>
@@ -932,7 +932,7 @@ export function SettingsModal({
             {section === "shortcuts" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-slate" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <KeyboardIcon />
                   </div>
                   <div>
@@ -958,7 +958,7 @@ export function SettingsModal({
             {section === "browser" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-pink" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <GlobeIcon />
                   </div>
                   <div>
@@ -980,7 +980,7 @@ export function SettingsModal({
             {section === "collector" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-emerald" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <ActivityPulseIcon />
                   </div>
                   <div>
@@ -1150,7 +1150,7 @@ export function SettingsModal({
             {section === "sync" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-sky" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <CloudSyncIcon />
                   </div>
                   <div>
@@ -1403,7 +1403,7 @@ export function SettingsModal({
             {section === "cloudflare" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-amber" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <GaugeIcon />
                   </div>
                   <div>
@@ -1422,7 +1422,7 @@ export function SettingsModal({
             {section === "storage" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-indigo" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <DatabaseIcon />
                   </div>
                   <div>
@@ -1441,7 +1441,7 @@ export function SettingsModal({
             {section === "privacy" && (
               <div className="settings-pane">
                 <div className="settings-pane-header">
-                  <div className="settings-pane-icon tone-teal" aria-hidden="true">
+                  <div className="settings-pane-icon" aria-hidden="true">
                     <ShieldCheckIcon />
                   </div>
                   <div>

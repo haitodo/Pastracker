@@ -1,4 +1,5 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { categoryAccent } from "../categoryAccent";
+import { useState, type ReactNode } from "react";
 import { refreshNativeAppIcon, supportsNativeAppIcon } from "../iconCache";
 import { EntityIcon } from "./EntityIcon";
 import { CheckIcon } from "./NavIcons";
@@ -169,7 +170,7 @@ export function DetailInspector({
           categoryId: c.id,
           key: c.id,
           label: c.name,
-          color: c.color_hex,
+          color: categoryAccent(c.color_hex),
         }))
       : LEGACY_CAT_OPTIONS;
 
@@ -284,7 +285,6 @@ export function DetailInspector({
                   role="radio"
                   aria-checked={isActive}
                   className={`cat-pick-pill ${isActive ? "active" : ""}`}
-                  style={{ "--cat-color": c.color } as CSSProperties}
                   onClick={() =>
                     onUpdate({
                       category: c.id,

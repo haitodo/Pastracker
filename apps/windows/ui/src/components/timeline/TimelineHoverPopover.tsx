@@ -1,3 +1,4 @@
+import { categoryAccent } from "../../categoryAccent";
 import type { CSSProperties } from "react";
 import {
   formatDuration,
@@ -33,7 +34,7 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
         <div className="tl-pop-title-group">
           <span
             className="tl-cat-dot"
-            style={{ background: isActivity ? block.category_color : "var(--text-muted)" }}
+            style={{ background: isActivity ? categoryAccent(block.category_color) : "var(--text-muted)" }}
           />
           <strong className="tl-pop-heading">
             {isActivity ? block.category_name : block.title}
@@ -60,7 +61,7 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
                 className="tl-cal-mix-seg"
                 style={{
                   flexGrow: Math.max(1, seg.duration_sec),
-                  background: seg.category_color,
+                  background: categoryAccent(seg.category_color),
                 }}
               />
             ))}
@@ -68,7 +69,7 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
           <div className="tl-pop-cat-legend tabular">
             {breakdown.slice(0, 3).map((seg) => (
               <span key={seg.category_id} className="tl-pop-cat-chip">
-                <span className="tl-cat-dot" style={{ background: seg.category_color }} />
+                <span className="tl-cat-dot" style={{ background: categoryAccent(seg.category_color) }} />
                 {seg.category_name} {seg.share_pct}%
               </span>
             ))}
@@ -103,7 +104,7 @@ export function TimelineHoverPopover({ block, dayPrefix, style }: Props) {
                     className="tl-pop-fill"
                     style={{
                       width: `${barWidth}%`,
-                      background: item.category_color || block.category_color,
+                      background: categoryAccent(item.category_color || block.category_color),
                     }}
                   />
                 </span>
