@@ -1,5 +1,5 @@
 # PowerShell 7. Run against a release build, with no existing history or cloud endpoint.
-# -TestWindow briefly displays the dashboard twice. Only this test's processes are measured.
+# -TestWindow reopens the dashboard in maximized and normal states. Only this test's processes are measured.
 [CmdletBinding()]
 param(
     [string]$Exe,
@@ -33,6 +33,8 @@ public static class PastrackerTestWindow {
     public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll")]
+    public static extern bool IsZoomed(IntPtr hwnd);
 }
 '@
 }
@@ -82,6 +84,21 @@ function Wait-Dashboard {
     throw 'Dashboard did not open'
 }
 
+function Open-DashboardFromTray {
+    # Simulate the left click sent to tray::CALLBACK (WM_APP + 2, WM_LBUTTONUP).
+    if (![PastrackerTestWindow]::PostMessageW($hwnd, 0x8002, 1, 0x0202)) { throw 'Tray click failed' }
+    Wait-Dashboard
+}
+
+function Assert-DashboardMaximized([Diagnostics.Process]$Ui, [bool]$Expected) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.Elapsed.TotalSeconds -lt 5 -and !$Ui.HasExited) {
+        if ([PastrackerTestWindow]::IsZoomed($Ui.MainWindowHandle) -eq $Expected) { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Expected dashboard maximized state to be $Expected"
+}
+
 $hwnd = [IntPtr]::Zero
 try {
     $env:LOCALAPPDATA = $root
@@ -105,13 +122,23 @@ try {
         $web = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Where-Object { $_.CommandLine -like "*$root*" })
         if (!$web.Count) { throw 'No WebView2 found for the test profile' }
+        Assert-DashboardMaximized $first $false
+        # WM_SYSCOMMAND, SC_MAXIMIZE
+        [void][PastrackerTestWindow]::PostMessageW($first.MainWindowHandle, 0x0112, 0xF030, 0)
+        Assert-DashboardMaximized $first $true
         if (!$first.CloseMainWindow() -or !$first.WaitForExit(10000)) { throw 'Dashboard did not exit' }
         Start-Sleep -Seconds 5
         if (@(Get-ResidentChildren).Count -or @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Where-Object { $_.CommandLine -like "*$root*" }).Count) { throw 'UI or WebView2 remained after close' }
         Measure-ResidentProcess 'After close'
-        Invoke-AnotherLaunch
-        $second = Wait-Dashboard
+        $second = Open-DashboardFromTray
+        Assert-DashboardMaximized $second $true
+        # WM_SYSCOMMAND, SC_RESTORE
+        [void][PastrackerTestWindow]::PostMessageW($second.MainWindowHandle, 0x0112, 0xF120, 0)
+        Assert-DashboardMaximized $second $false
+        if (!$second.CloseMainWindow() -or !$second.WaitForExit(10000)) { throw 'Restored dashboard did not exit' }
+        $third = Open-DashboardFromTray
+        Assert-DashboardMaximized $third $false
     }
 } finally {
     $env:LOCALAPPDATA = $original
@@ -124,7 +151,7 @@ try {
             throw 'Test resident failed to stop gracefully'
         }
     }
-    if ($second -and !$second.WaitForExit(10000)) { throw 'Dashboard outlived resident' }
+    if ($third -and !$third.WaitForExit(10000)) { throw 'Dashboard outlived resident' }
     # WebView's profile files may still be in use briefly after its parent exits.
     for ($i = 0; $i -lt 40; $i++) {
         $remaining = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |

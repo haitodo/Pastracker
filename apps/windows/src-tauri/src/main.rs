@@ -21,6 +21,7 @@ const SYNC_ARG: &str = "--sync-child";
 use crate::commands::AppState;
 
 const DARK_CANVAS: tauri::window::Color = tauri::window::Color(16, 16, 16, 255);
+const KV_WINDOW_MAXIMIZED: &str = "windows_main_window_maximized";
 
 fn resolve_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -36,12 +37,12 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let names_pending = !APP_NAMES.is_completed();
     let live = state.collector.activity_snapshot();
-    let boot_script = if let Ok(store) = state.store.lock() {
+    let (boot_script, start_maximized) = if let Ok(store) = state.store.lock() {
         let now_ms = now_utc_ms();
         let tz = parse_tz("Asia/Tokyo");
         let cutoff = store.day_cutoff_hour().unwrap_or_default();
         let date = logical_date_for_utc(now_ms, tz, cutoff);
-        compute_timeline_day_view(
+        let boot_script = compute_timeline_day_view(
             &store,
             date,
             tz,
@@ -58,9 +59,11 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
                 "window.__PASTRACKER_BOOT__ = {json}; window.__PASTRACKER_BOOT_CUTOFF__ = {cutoff}; window.__PASTRACKER_NAMES_PENDING__ = {names_pending};"
             )
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+        let maximized = store.get_kv(KV_WINDOW_MAXIMIZED).ok().flatten().as_deref() == Some("1");
+        (boot_script, maximized)
     } else {
-        String::new()
+        (String::new(), false)
     };
 
     let udf_dir = resolve_data_dir().join("WebView2UDF");
@@ -71,6 +74,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         .decorations(false)
         .shadow(true)
         .center()
+        .maximized(start_maximized)
         .theme(Some(tauri::Theme::Dark))
         .background_color(DARK_CANVAS)
         .data_directory(udf_dir)
@@ -94,6 +98,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.initialization_script(&boot_script);
     }
 
+    // Closing the dashboard exits this process. Save before the native window is destroyed.
     let window = builder.build()?;
     let main = window.clone();
     let minimized = std::sync::atomic::AtomicBool::new(false);
@@ -105,6 +110,13 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             if minimized.swap(hidden, std::sync::atomic::Ordering::Relaxed) && !hidden {
                 main.state::<AppState>().collector.dashboard_shown();
             }
+        }
+        if matches!(event, WindowEvent::CloseRequested { .. })
+            && let Ok(maximized) = main.is_maximized()
+            && maximized != start_maximized
+            && let Ok(store) = main.state::<AppState>().store.lock()
+        {
+            let _ = store.set_kv(KV_WINDOW_MAXIMIZED, if maximized { "1" } else { "0" });
         }
     });
     Ok(())
