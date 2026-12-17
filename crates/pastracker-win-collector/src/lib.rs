@@ -78,52 +78,13 @@ pub struct CloudSyncResult {
     pub latest_batch_seq: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CloudHotCounts {
-    #[serde(default)]
-    pub app_session: usize,
-    #[serde(default)]
-    pub web_session: usize,
-    #[serde(default)]
-    pub web_visit: usize,
-    #[serde(default)]
-    pub device_state: usize,
-    #[serde(default)]
-    pub collection_gap: usize,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CloudArchiveStatus {
-    #[serde(default)]
-    pub r2_enabled: bool,
-    #[serde(default)]
-    pub hot_retention_days: u32,
-    #[serde(default)]
-    pub d1_size_bytes: u64,
-    #[serde(default)]
-    pub d1_hot_counts: CloudHotCounts,
-    #[serde(default)]
-    pub r2_active_manifests: usize,
-    #[serde(default)]
-    pub r2_total_records: usize,
-    #[serde(default)]
-    pub r2_compressed_bytes: u64,
-    pub r2_oldest_ym: Option<String>,
-    pub r2_newest_ym: Option<String>,
-    #[serde(default)]
-    pub r2_oldest_day: Option<String>,
-    #[serde(default)]
-    pub r2_newest_day: Option<String>,
-    #[serde(default)]
-    pub r2_hard_cap_bytes: u64,
-    #[serde(default)]
-    pub r2_cap_reached: bool,
-    #[serde(default)]
-    pub r2_cap_reason: Option<String>,
-}
+pub use pastracker_core::cf_analytics::{
+    CloudStorageHotCounts as CloudHotCounts, CloudStorageSummary as CloudArchiveStatus,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloudArchiveRunResult {
+    pub deferred_reason: Option<String>,
     #[serde(default)]
     pub r2_enabled: bool,
     #[serde(default)]
@@ -243,17 +204,17 @@ fn execute_cloud_sync(
         ingest_token.is_some(),
         result.is_ok(),
     );
-    let result = result?;
-    if let Some(Err(e)) = icons {
-        return Err(format!("履歴は同期しましたが、アイコンを保存できませんでした（{e}）"));
-    }
-
-    // Keep diagnostics off the resident worker and outside the sync transaction.
+    // Also refresh after a deferred upload. Receiving and monitoring remain
+    // independent from the daily write budget.
     let now_ms = now_utc_ms();
     if should_refresh_usage_cache(store, now_ms, CF_USAGE_BG_SYNC_TTL_MS) {
         let _ = refresh_cloudflare_usage_internal(store, false);
     }
 
+    let result = result?;
+    if let Some(Err(e)) = icons {
+        return Err(format!("履歴は同期しましたが、アイコンを保存できませんでした（{e}）"));
+    }
     Ok(result)
 }
 
@@ -392,7 +353,7 @@ fn refresh_cloudflare_usage_internal(
     if let Some(w) = billable_warning {
         report.warnings.push(w);
     }
-    save_cached_usage_report(store, &report, now_ms);
+    save_cached_usage_report(store, &mut report, now_ms);
     Ok(report)
 }
 
@@ -533,7 +494,13 @@ impl WindowsCloud {
                 resp.status, resp.body
             ));
         }
-        serde_json::from_str(&resp.body).map_err(|e| format!("parse archive status: {e}"))
+        let mut summary: CloudArchiveStatus = serde_json::from_str(&resp.body)
+            .map_err(|e| format!("parse archive status: {e}"))?;
+        summary.measured_at.get_or_insert_with(now_utc_ms);
+        if let Ok(store) = LocalStore::open(&self.db_path) {
+            pastracker_core::cf_analytics::save_cached_cloud_storage(&store, &summary);
+        }
+        Ok(summary)
     }
 
     pub fn run_cloud_archive(

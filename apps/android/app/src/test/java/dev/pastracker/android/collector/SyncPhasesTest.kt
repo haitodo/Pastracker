@@ -8,6 +8,16 @@ import org.junit.Test
 
 class SyncPhasesTest {
     @Test
+    fun quotaHoldKeepsPullAvailableWithoutRetryingTheWholeJob() {
+        val result = runSyncPhases("write", "read", { throw WriteDeferred() },
+            { throw WriteDeferred() }, { pulledRecords = 3 })
+        assertTrue(result.deferred)
+        assertFalse(result.ok)
+        assertEquals(3, result.pulledRecords)
+        assertTrue(result.message.contains("書き込み保護"))
+    }
+
+    @Test
     fun failedUploadsDoNotBlockWindowsActivity() {
         val result = runSyncPhases(
             "write", "read",

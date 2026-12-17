@@ -148,6 +148,7 @@ export function App() {
   const [healthAlerts, setHealthAlerts] = useState<RemoteHealthAlert[]>([]);
   const [dismissedAlertKeys, setDismissedAlertKeys] = useState<string[]>([]);
   const [quickSyncing, setQuickSyncing] = useState(false);
+  const [quotaRevision, setQuotaRevision] = useState(0);
   const [syncNotice, setSyncNotice] = useState<{ message: string; failed: boolean } | null>(null);
 
   // Per-menu right sidebar widths & configurable defaults (timeline / apps / history)
@@ -432,6 +433,7 @@ export function App() {
       const next = await getLastPullAt();
       if (lastPull !== undefined && next && next !== lastPull) {
         refreshSyncedAppIcons();
+        setQuotaRevision(v => v + 1);
         void latestRefresh.current();
       }
       lastPull = next;
@@ -640,6 +642,9 @@ export function App() {
         onTimedPause={(mins) => void handleTimedPause(mins)}
         onResume={() => void handleResume()}
         quickSyncing={quickSyncing}
+        quotaRevision={quotaRevision}
+        settingsOpen={settingsState.open}
+        onQuotaSettings={() => openSettings("cloudflare")}
         hasHealthAlert={visibleAlerts.length > 0}
         onQuickSync={() => void handleQuickSync()}
       />

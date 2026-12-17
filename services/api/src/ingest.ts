@@ -24,6 +24,7 @@ import {
   orBloom256,
   sha256Hex,
 } from "./types";
+import { reserveWrites, type WriteReservation } from "./write_budget";
 
 const TOUCH_THROTTLE_MS = 3_600_000; // Only rewrite last_seen_at / last_used_at once per hour
 const MAX_APP_ICONS_PER_BATCH = 24;
@@ -121,6 +122,7 @@ interface BatchCommitResult {
   icons_accepted_count: number;
   rejected: Array<{ record_id: string; code: string; message: string }>;
   next_sync_after_ms: number;
+  batch_records?: number;
 }
 
 function validateAppIcons(
@@ -254,99 +256,74 @@ async function processSingleSourceBatch(
       ? hexToBytes(body.browser_tag, 8)
       : null;
 
-  let targetSourceNo = auth.sourceNo!;
-  if (isDelegated) {
-    if (body.source_id.length < 8 || (body.source_type && body.source_type !== "browser_ext")) {
-      return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
-    }
-    const authSrc = await env.DB.prepare(
-      `SELECT s.source_no, s.device_id, s.source_type, d.os
-       FROM sources s JOIN devices d ON d.device_id = s.device_id
-       WHERE s.source_no = ?1`,
-    )
-      .bind(auth.sourceNo)
-      .first<{ source_no: number; device_id: string; source_type: string; os: string }>();
-
-    if (!authSrc || authSrc.source_type !== "windows_os") {
-      return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
-    }
-
-    const reqName =
-      typeof body.source_name === "string" && body.source_name.trim()
-        ? body.source_name.trim().slice(0, 120)
-        : "browser_ext";
-
-    let childSrc = await env.DB.prepare(
-      `SELECT source_no, device_id, source_type FROM sources WHERE source_id = ?1`,
-    )
-      .bind(body.source_id)
-      .first<{ source_no: number; device_id: string; source_type: string }>();
-
-    if (!childSrc) {
-      await env.DB.prepare(
-        `INSERT INTO sources (source_id, device_id, source_type, name, browser_tag, created_at)
-         VALUES (?1, ?2, 'browser_ext', ?3, ?4, ?5)
-         ON CONFLICT(source_id) DO NOTHING`,
-      )
-        .bind(body.source_id, authSrc.device_id, reqName, reqBrowserTagBlob, nowMs)
-        .run();
-
-      childSrc = await env.DB.prepare(
-        `SELECT source_no, device_id, source_type FROM sources WHERE source_id = ?1`,
-      )
-        .bind(body.source_id)
-        .first<{ source_no: number; device_id: string; source_type: string }>();
-    }
-
-    if (
-      !childSrc ||
-      childSrc.device_id !== authSrc.device_id ||
-      childSrc.source_type !== "browser_ext"
-    ) {
-      return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
-    }
-    targetSourceNo = childSrc.source_no;
+  if (isDelegated && (body.source_id.length < 8 || (body.source_type && body.source_type !== "browser_ext"))) {
+    return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
   }
-
   const batchIdBlob = encodeIdBlob(body.batch_id);
-  const [sourceRes, existingBatchRes] = await env.DB.batch([
-    env.DB.prepare(
-      `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, s.created_at, s.archived_at,
-              d.os, d.last_seen_at AS device_last_seen_at,
-              EXISTS(SELECT 1 FROM health_alerts ha WHERE ha.source_no = s.source_no AND ha.resolved_at IS NULL) AS has_open_alert,
-              EXISTS(
-                SELECT 1 FROM health_alerts ha
-                JOIN sources peer ON peer.source_no = ha.source_no
-                WHERE ha.resolved_at IS NULL
-                  AND ha.alert_key LIKE 'browser_cross_mismatch:%'
-                  AND s.source_type = 'browser_ext'
-                  AND peer.device_id = s.device_id
-                  AND peer.source_type = 'browser_ext'
-                  AND peer.browser_tag = COALESCE(s.browser_tag, ?2)
-              ) AS has_open_browser_alert
-       FROM sources s JOIN devices d ON d.device_id = s.device_id
-       WHERE s.source_no = ?1`,
-    ).bind(targetSourceNo, reqBrowserTagBlob),
+  const sourceQuery = env.DB.prepare(
+    `SELECT s.source_no, s.device_id, s.source_type, s.browser_tag, s.created_at, s.archived_at,
+            d.os, d.last_seen_at AS device_last_seen_at,
+            EXISTS(SELECT 1 FROM health_alerts ha WHERE ha.source_no = s.source_no AND ha.resolved_at IS NULL) AS has_open_alert,
+            EXISTS(
+              SELECT 1 FROM health_alerts ha
+              JOIN sources peer ON peer.source_no = ha.source_no
+              WHERE ha.resolved_at IS NULL
+                AND ha.alert_key LIKE 'browser_cross_mismatch:%'
+                AND s.source_type = 'browser_ext'
+                AND peer.device_id = s.device_id
+                AND peer.source_type = 'browser_ext'
+                AND peer.browser_tag = COALESCE(s.browser_tag, ?2)
+            ) AS has_open_browser_alert
+     FROM sources s JOIN devices d ON d.device_id = s.device_id
+     WHERE s.${isDelegated ? "source_id" : "source_no"} = ?1`,
+  ).bind(isDelegated ? body.source_id : auth.sourceNo, reqBrowserTagBlob);
+  const [sourceRes, existingBatchRes, parentRes] = await env.DB.batch([
+    sourceQuery,
     env.DB.prepare(
       `SELECT payload_hash, committed_at, accepted_count, rejected_count
        FROM ingest_batches WHERE batch_id = ?1`,
     ).bind(batchIdBlob),
+    ...(isDelegated ? [env.DB.prepare(
+      "SELECT device_id, source_type FROM sources WHERE source_no=?1",
+    ).bind(auth.sourceNo)] : []),
   ]);
 
-  const sourceMeta = sourceRes.results[0] as
-    | {
-        source_no: number;
-        device_id: string;
-        source_type: string;
-        browser_tag: unknown;
-        created_at: number;
-        archived_at: number | null;
-        os: string;
-        device_last_seen_at: number;
-        has_open_alert: number;
-        has_open_browser_alert: number;
-      }
-    | undefined;
+  type SourceMeta = {
+    source_no: number;
+    device_id: string;
+    source_type: string;
+    browser_tag: unknown;
+    created_at: number;
+    archived_at: number | null;
+    os: string;
+    device_last_seen_at: number;
+    has_open_alert: number;
+    has_open_browser_alert: number;
+  };
+  let sourceMeta = sourceRes.results[0] as SourceMeta | undefined | null;
+  if (isDelegated) {
+    const parent = parentRes.results[0] as {device_id: string; source_type: string} | undefined;
+    if (parent?.source_type !== "windows_os") {
+      return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
+    }
+    if (!sourceMeta) {
+      const sourceBudget = await reserveWrites(env, nowMs, 3, "logs");
+      if (sourceBudget instanceof Response) return sourceBudget;
+      const name = typeof body.source_name === "string" && body.source_name.trim()
+        ? body.source_name.trim().slice(0, 120) : "browser_ext";
+      const created = await env.DB.prepare(
+        `INSERT INTO sources (source_id, device_id, source_type, name, browser_tag, created_at)
+         VALUES (?1, ?2, 'browser_ext', ?3, ?4, ?5)
+         ON CONFLICT(source_id) DO NOTHING`,
+      ).bind(body.source_id, parent.device_id, name, reqBrowserTagBlob, nowMs).run();
+      sourceBudget.count([created]);
+      await sourceBudget.settle();
+      sourceMeta = await sourceQuery.first<SourceMeta>();
+    }
+    if (!sourceMeta || sourceMeta.device_id !== parent.device_id || sourceMeta.source_type !== "browser_ext") {
+      return jsonResponse({ error: "SOURCE_MISMATCH" }, 403);
+    }
+  }
   if (!sourceMeta) {
     return jsonResponse({ error: "UNKNOWN_SOURCE" }, 404);
   }
@@ -415,6 +392,14 @@ async function processSingleSourceBatch(
   let acceptedCount = 0;
   let detectedBrowserTagBlob: Uint8Array | null = reqBrowserTagBlob;
 
+  const tagCache = new Map<string, Uint8Array>();
+  function tag(value: string, width: number) {
+    const cached = tagCache.get(value);
+    if (cached) return cached.length === width ? cached : null;
+    const bytes = hexToBytes(value, width);
+    if (bytes) tagCache.set(value, bytes);
+    return bytes;
+  }
   const batchAppMetaByTag = new Map<string, { blob: Uint8Array; priority: number }>();
   const batchTitleCipherByTag = new Map<string, Uint8Array>();
   const batchUrlCipherByTag = new Map<string, Uint8Array>();
@@ -442,7 +427,7 @@ async function processSingleSourceBatch(
     }
 
     if (r.kind === "app_session") {
-      const appTagBlob = typeof r.app_tag === "string" ? hexToBytes(r.app_tag, 16) : null;
+      const appTagBlob = typeof r.app_tag === "string" ? tag(r.app_tag, 16) : null;
       const rawEncAppMeta =
         typeof r.enc_app_meta === "string" && r.enc_app_meta.length > 0
           ? base64UrlToBytes(r.enc_app_meta)
@@ -466,7 +451,7 @@ async function processSingleSourceBatch(
         continue;
       }
 
-      const appTagHex = bytesToHex(appTagBlob);
+      const appTagHex = r.app_tag!.trim().toLowerCase();
       let encAppMetaBlob = rawEncAppMeta;
       let priority = encAppMetaBlob && r.name_priority === 1 ? 1 : 0;
       if (encAppMetaBlob) {
@@ -482,7 +467,7 @@ async function processSingleSourceBatch(
         }
       }
 
-      const btagBlob = typeof r.browser_tag === "string" ? hexToBytes(r.browser_tag, 8) : null;
+      const btagBlob = typeof r.browser_tag === "string" ? tag(r.browser_tag, 8) : null;
       let titleTagHex: string | null = null;
       let titleTagBlob: Uint8Array | null = null;
       let encTitleBlob: Uint8Array | null = null;
@@ -490,8 +475,8 @@ async function processSingleSourceBatch(
       let titlePbitsBlob: Uint8Array | null = null;
 
       if (r.title_tag) {
-        const tt = hexToBytes(r.title_tag, 16);
-        const ttHex = tt ? bytesToHex(tt) : null;
+        const tt = tag(r.title_tag, 16);
+        const ttHex = tt ? r.title_tag.trim().toLowerCase() : null;
         const ct =
           typeof r.enc_window_title === "string" && r.enc_window_title.length > 0
             ? base64UrlToBytes(r.enc_window_title)
@@ -546,9 +531,9 @@ async function processSingleSourceBatch(
         is_continued: prev ? Math.min(prev.is_continued, cont) : cont,
       });
     } else if (r.kind === "web_session") {
-      const urlTagBlob = typeof r.url_tag === "string" ? hexToBytes(r.url_tag, 16) : null;
-      const urlTagHexPre = urlTagBlob ? bytesToHex(urlTagBlob) : null;
-      const domainTagBlob = typeof r.domain_tag === "string" ? hexToBytes(r.domain_tag, 16) : null;
+      const urlTagBlob = typeof r.url_tag === "string" ? tag(r.url_tag, 16) : null;
+      const urlTagHexPre = urlTagBlob ? r.url_tag!.trim().toLowerCase() : null;
+      const domainTagBlob = typeof r.domain_tag === "string" ? tag(r.domain_tag, 16) : null;
       const encUrlBlob =
         typeof r.enc_url === "string" && r.enc_url.length > 0
           ? base64UrlToBytes(r.enc_url)
@@ -583,7 +568,7 @@ async function processSingleSourceBatch(
 
       batchUrlCipherByTag.set(urlTagHexPre, encUrlBlob);
       if (!detectedBrowserTagBlob && typeof r.browser_tag === "string") {
-        detectedBrowserTagBlob = hexToBytes(r.browser_tag, 8);
+        detectedBrowserTagBlob = tag(r.browser_tag, 8);
       }
 
       minTs = Math.min(minTs, r.start_at);
@@ -612,9 +597,9 @@ async function processSingleSourceBatch(
         is_continued: prev ? Math.min(prev.is_continued, cont) : cont,
       });
     } else if (r.kind === "web_visit") {
-      const urlTagBlob = typeof r.url_tag === "string" ? hexToBytes(r.url_tag, 16) : null;
-      const urlTagHexPre = urlTagBlob ? bytesToHex(urlTagBlob) : null;
-      const domainTagBlob = typeof r.domain_tag === "string" ? hexToBytes(r.domain_tag, 16) : null;
+      const urlTagBlob = typeof r.url_tag === "string" ? tag(r.url_tag, 16) : null;
+      const urlTagHexPre = urlTagBlob ? r.url_tag!.trim().toLowerCase() : null;
+      const domainTagBlob = typeof r.domain_tag === "string" ? tag(r.domain_tag, 16) : null;
       const encUrlBlob =
         typeof r.enc_url === "string" && r.enc_url.length > 0
           ? base64UrlToBytes(r.enc_url)
@@ -796,14 +781,45 @@ async function processSingleSourceBatch(
   const validGaps = Array.from(validGapMap.values());
 
   // Step 2: Zero-knowledge dictionary resolution with 7-day lazy `last_seen_day` touch
-  const appIdMap = await resolveAppIds(env.DB, validAppSessions, nowMs);
-  const titleIdMap = await resolveAppTitleIds(env.DB, validAppSessions, appIdMap);
-  const pageInfoMap = await resolvePageIds(env.DB, validWebSessions, validWebVisits);
+  // Include dictionary, index and source updates in the upper estimate. Already
+  // committed batches above can still be acknowledged with no write budget.
+  const lookup = (sql: string, tags: Set<string>) => chunkArray([...tags], 90).map(tags =>
+    env.DB.prepare(sql + " IN (" + tags.map(() => "unhex(?)").join(",") + ")").bind(...tags));
+  const apps = lookup("SELECT app_id, app_tag, enc_ingest_meta, name_priority, browser_tag FROM apps WHERE app_tag",
+    new Set(validAppSessions.map(r => r.app_tag_hex)));
+  const bfColumns = "(bf0|bf1|bf2|bf3|bf4|bf5|bf6|bf7) AS has_bf, pbits, last_seen_day";
+  const titles = lookup(`SELECT title_id, title_tag, ${bfColumns} FROM app_titles WHERE title_tag`,
+    new Set(validAppSessions.flatMap(r => r.title_tag_hex ? [r.title_tag_hex] : [])));
+  const pages = lookup(`SELECT page_id, url_tag, enc_title, ${bfColumns} FROM web_pages WHERE url_tag`,
+    new Set([...validWebSessions, ...validWebVisits].map(r => r.url_tag_hex)));
+  const budget = await reserveWrites(env, nowMs,
+    16 + acceptedCount * 10 + validAppIcons.length * 4 + (body.coverage?.length ?? 0),
+    acceptedCount || !validAppIcons.length ? "logs" : "optional", [...apps, ...titles, ...pages]);
+  if (budget instanceof Response) return budget;
+  const rows = budget.lookupResults;
+  const appIdMap = await resolveAppIds(env.DB, validAppSessions, nowMs, budget, rows.slice(0, apps.length));
+  const titleIdMap = await resolveAppTitleIds(env.DB, validAppSessions, appIdMap, budget,
+    rows.slice(apps.length, apps.length + titles.length));
+  const pageInfoMap = await resolvePageIds(env.DB, validWebSessions, validWebVisits, budget,
+    rows.slice(apps.length + titles.length));
+  // Missing RETURNING rows must fail before the batch can be committed.
+  for (const r of validAppSessions) {
+    if (!appIdMap.has(r.app_tag_hex) || (r.title_tag_hex && r.enc_window_title_blob && !titleIdMap.has(r.title_tag_hex))) {
+      throw new Error("Incomplete app dictionary");
+    }
+  }
   const iconStartSeq =
     validAppIcons.length > 0 ? await allocateMetaSequenceBlock(env.DB, validAppIcons.length) : 0;
 
   // Step 3: Single atomic db.batch() commit respecting 100-bind-parameter limit
   const batchStmts: D1PreparedStatement[] = [];
+  // A dictionary GC between resolution and commit could invalidate a page
+  // or title ID. Abort the entire batch and let the client retry resolution.
+  if (validAppSessions.length || validWebVisits.length || validWebSessions.length) {
+    batchStmts.push(env.DB.prepare(
+      "UPDATE quota_state SET archive_revision=-1 WHERE id=1 AND gc_revision<>?1",
+    ).bind(budget.gcRevision));
+  }
 
   for (let i = 0; i < validAppIcons.length; i++) {
     const ic = validAppIcons[i]!;
@@ -1102,7 +1118,7 @@ async function processSingleSourceBatch(
     }
   }
 
-  if (nowMs - (sourceMeta.device_last_seen_at ?? 0) >= TOUCH_THROTTLE_MS) {
+  if (budget.before < 70_000 && nowMs - (sourceMeta.device_last_seen_at ?? 0) >= TOUCH_THROTTLE_MS) {
     batchStmts.push(
       env.DB.prepare(
         `UPDATE devices SET last_seen_at = MAX(last_seen_at, ?2) WHERE device_id = ?1`,
@@ -1111,7 +1127,7 @@ async function processSingleSourceBatch(
   }
 
   if (
-    allowCredentialTouch &&
+    budget.before < 70_000 && allowCredentialTouch &&
     (auth.lastUsedAt === null || nowMs - auth.lastUsedAt >= TOUCH_THROTTLE_MS)
   ) {
     batchStmts.push(
@@ -1150,15 +1166,16 @@ async function processSingleSourceBatch(
   const written = commitResults.slice(visitStart, visitEnd)
     .reduce((n, res) => n + res.meta.changes, 0);
   const skipped = Math.max(0, validWebVisits.length - written);
-  if (sizeAfter > 0 || skipped > 0) {
-    await env.DB.prepare(
+  const storageUpdate = sizeAfter > 0 || skipped > 0
+    ? env.DB.prepare(
       `UPDATE cloud_storage_state SET d1_size_bytes = COALESCE(NULLIF(?1,0), d1_size_bytes),
        hot_web_visits=MAX(0,hot_web_visits-?2) WHERE id = 1`,
     )
       .bind(sizeAfter, skipped)
-      .run();
-  }
+    : undefined;
 
+  budget.count(commitResults);
+  await budget.settle(Number(validAppIcons.length > 0), storageUpdate);
   const nextSyncAfterMs =
     body.sync_mode === "backfill" ? Number(env.BACKFILL_PACE_MS ?? "10000") : 0;
 
@@ -1170,13 +1187,29 @@ async function processSingleSourceBatch(
     icons_accepted_count: validAppIcons.length,
     rejected,
     next_sync_after_ms: nextSyncAfterMs,
+    batch_records: budget.batchRecords,
   };
+}
+
+// One statement per group (5, 13 or 14 parameters per row). D1 allows
+// 100 bound parameters per statement, including inside a batch.
+function dictionaryStatements(db: D1Database, sql: string, rows: unknown[][], binary: number[]) {
+  const width = rows[0].length;
+  // D1 serializes each BLOB as a JSON number array. Transfer large fields as
+  // packed hex strings and decode in SQLite. Bind values, never interpolate data.
+  const group = "(" + rows[0].map((_,i) => binary.includes(i) ? "unhex(?)" : "?").join(",") + ")";
+  return chunkArray(rows, Math.floor(100 / width)).map(chunk => {
+    const binds = chunk.flat().map(v => v instanceof Uint8Array ? bytesToHex(v) : v);
+    return db.prepare(sql.replace("%rows%", Array(chunk.length).fill(group).join(","))).bind(...binds);
+  });
 }
 
 async function resolveAppIds(
   db: D1Database,
   sessions: ValidatedAppSession[],
   nowMs: number,
+  budget: WriteReservation,
+  selectRes: D1Result<unknown>[],
 ): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   if (sessions.length === 0) return map;
@@ -1203,16 +1236,6 @@ async function resolveAppIds(
   }
   const entries = Array.from(unique.entries());
 
-  const selectStmts = chunkArray(entries, 90).map((chunk) => {
-    const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-    return db
-      .prepare(
-        `SELECT app_id, app_tag, enc_ingest_meta, name_priority, browser_tag
-         FROM apps WHERE app_tag IN (${ph})`,
-      )
-      .bind(...chunk.map(([, v]) => v.tagBlob));
-  });
-  const selectResults = await db.batch(selectStmts);
   const existingInfo = new Map<
     string,
     {
@@ -1223,7 +1246,7 @@ async function resolveAppIds(
     }
   >();
 
-  for (const res of selectResults) {
+  for (const res of selectRes) {
     for (const row of res.results as Array<{
       app_id: number;
       app_tag: unknown;
@@ -1244,8 +1267,7 @@ async function resolveAppIds(
     }
   }
 
-  const upsertStmts: D1PreparedStatement[] = [];
-  const needResolve: Uint8Array[] = [];
+  const upserts: unknown[][] = [];
   for (const [hex, info] of entries) {
     const ex = existingInfo.get(hex);
     const shouldUpsert =
@@ -1259,44 +1281,31 @@ async function resolveAppIds(
         !bytesEqual(info.encMetaBlob, ex.encMeta));
 
     if (shouldUpsert) {
-      upsertStmts.push(
-        db
-          .prepare(
-            `INSERT INTO apps (app_tag, browser_tag, enc_ingest_meta, name_priority, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(app_tag) DO UPDATE SET
-               enc_ingest_meta = CASE
-                 WHEN apps.enc_ingest_meta IS NULL OR excluded.name_priority >= apps.name_priority
-                 THEN COALESCE(excluded.enc_ingest_meta, apps.enc_ingest_meta)
-                 ELSE apps.enc_ingest_meta
-               END,
-               name_priority = MAX(apps.name_priority, excluded.name_priority),
-               browser_tag = COALESCE(excluded.browser_tag, apps.browser_tag),
-               updated_at = CASE
-                 WHEN apps.enc_user_meta IS NULL THEN MAX(apps.updated_at, excluded.updated_at)
-                 ELSE apps.updated_at
-               END`,
-          )
-          .bind(info.tagBlob, info.browserTagBlob, info.encMetaBlob, info.priority, nowMs),
-      );
-      if (!ex) needResolve.push(info.tagBlob);
+      upserts.push([info.tagBlob, info.browserTagBlob, info.encMetaBlob, info.priority, nowMs]);
     }
   }
 
-  if (upsertStmts.length > 0) {
-    for (const chunk of chunkArray(needResolve, 90)) {
-      const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-      upsertStmts.push(
-        db.prepare(`SELECT app_id, app_tag FROM apps WHERE app_tag IN (${ph})`).bind(...chunk),
-      );
-    }
-    const resList = await db.batch(upsertStmts);
+  if (upserts.length > 0) {
+    const upsertStmts = dictionaryStatements(db, `INSERT INTO apps (app_tag, browser_tag, enc_ingest_meta, name_priority, updated_at)
+    VALUES %rows%
+    ON CONFLICT(app_tag) DO UPDATE SET
+      enc_ingest_meta = CASE
+        WHEN apps.enc_ingest_meta IS NULL OR excluded.name_priority >= apps.name_priority
+        THEN COALESCE(excluded.enc_ingest_meta, apps.enc_ingest_meta)
+        ELSE apps.enc_ingest_meta
+      END,
+      name_priority = MAX(apps.name_priority, excluded.name_priority),
+      browser_tag = COALESCE(excluded.browser_tag, apps.browser_tag),
+      updated_at = CASE
+        WHEN apps.enc_user_meta IS NULL THEN MAX(apps.updated_at, excluded.updated_at)
+        ELSE apps.updated_at
+      END
+    RETURNING app_id AS id, lower(hex(app_tag)) AS tag`, upserts, [0, 1, 2]);
+    const resList = await db.batch<{id:number; tag:string}>(upsertStmts);
+    budget.count(resList);
     for (const res of resList) {
-      for (const row of res.results as Array<{ app_id?: number; app_tag?: unknown }>) {
-        const tb = blobToBytes(row.app_tag);
-        if (row.app_id && tb) {
-          map.set(bytesToHex(tb), row.app_id);
-        }
+      for (const {id, tag} of res.results) {
+        map.set(tag, id);
       }
     }
   }
@@ -1308,6 +1317,8 @@ async function resolveAppTitleIds(
   db: D1Database,
   sessions: ValidatedAppSession[],
   appIdMap: Map<string, number>,
+  budget: WriteReservation,
+  selectRes: D1Result<unknown>[],
 ): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   const unique = new Map<
@@ -1344,16 +1355,6 @@ async function resolveAppTitleIds(
   if (unique.size === 0) return map;
 
   const entries = Array.from(unique.entries());
-  const selectStmts = chunkArray(entries, 90).map((chunk) => {
-    const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-    return db
-      .prepare(
-        `SELECT title_id, title_tag, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day
-         FROM app_titles WHERE title_tag IN (${ph})`,
-      )
-      .bind(...chunk.map(([, v]) => v.tagBlob));
-  });
-  const selectRes = await db.batch(selectStmts);
   const existing = new Map<
     string,
     { id: number; hasBf: boolean; pbits: Uint8Array | null; lastSeenDay: number }
@@ -1362,14 +1363,7 @@ async function resolveAppTitleIds(
     for (const row of res.results as Array<{
       title_id: number;
       title_tag: unknown;
-      bf0: number;
-      bf1: number;
-      bf2: number;
-      bf3: number;
-      bf4: number;
-      bf5: number;
-      bf6: number;
-      bf7: number;
+      has_bf: number;
       pbits?: unknown;
       last_seen_day?: number;
     }>) {
@@ -1377,16 +1371,7 @@ async function resolveAppTitleIds(
       if (!tb) continue;
       const hex = bytesToHex(tb);
       map.set(hex, row.title_id);
-      const anyBf =
-        ((row.bf0 ?? 0) |
-          (row.bf1 ?? 0) |
-          (row.bf2 ?? 0) |
-          (row.bf3 ?? 0) |
-          (row.bf4 ?? 0) |
-          (row.bf5 ?? 0) |
-          (row.bf6 ?? 0) |
-          (row.bf7 ?? 0)) !==
-        0;
+      const anyBf = Boolean(row.has_bf);
       existing.set(hex, {
         id: row.title_id,
         hasBf: anyBf,
@@ -1396,65 +1381,37 @@ async function resolveAppTitleIds(
     }
   }
 
-  const upsertStmts: D1PreparedStatement[] = [];
-  const needResolve: Uint8Array[] = [];
+  const upserts: unknown[][] = [];
   for (const [hex, info] of entries) {
     const ex = existing.get(hex);
     const dayStale = ex ? info.maxDay - ex.lastSeenDay >= LAZY_DICT_TOUCH_DAYS : true;
     if (!ex || (!ex.hasBf && info.hasNewBf) || (!ex.pbits && info.pbitsBlob) || dayStale) {
       const mergedPbits = mergePbitsBlobs(ex?.pbits ?? null, info.pbitsBlob);
-      upsertStmts.push(
-        db
-          .prepare(
-            `INSERT INTO app_titles
-               (title_tag, app_id, enc_title, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(title_tag) DO UPDATE SET
-               bf0 = (app_titles.bf0 | excluded.bf0),
-               bf1 = (app_titles.bf1 | excluded.bf1),
-               bf2 = (app_titles.bf2 | excluded.bf2),
-               bf3 = (app_titles.bf3 | excluded.bf3),
-               bf4 = (app_titles.bf4 | excluded.bf4),
-               bf5 = (app_titles.bf5 | excluded.bf5),
-               bf6 = (app_titles.bf6 | excluded.bf6),
-               bf7 = (app_titles.bf7 | excluded.bf7),
-               pbits = COALESCE(excluded.pbits, app_titles.pbits),
-               last_seen_day = MAX(app_titles.last_seen_day, excluded.last_seen_day)`,
-          )
-          .bind(
-            info.tagBlob,
-            info.appId,
-            info.encTitleBlob,
-            info.bf[0],
-            info.bf[1],
-            info.bf[2],
-            info.bf[3],
-            info.bf[4],
-            info.bf[5],
-            info.bf[6],
-            info.bf[7],
-            mergedPbits,
-            info.maxDay,
-          ),
-      );
-      if (!ex) needResolve.push(info.tagBlob);
+      upserts.push([info.tagBlob, info.appId, info.encTitleBlob, ...info.bf, mergedPbits, info.maxDay]);
     }
   }
 
-  if (upsertStmts.length > 0) {
-    for (const chunk of chunkArray(needResolve, 90)) {
-      const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-      upsertStmts.push(
-        db
-          .prepare(`SELECT title_id, title_tag FROM app_titles WHERE title_tag IN (${ph})`)
-          .bind(...chunk),
-      );
-    }
-    const resList = await db.batch(upsertStmts);
+  if (upserts.length > 0) {
+    const upsertStmts = dictionaryStatements(db, `INSERT INTO app_titles
+      (title_tag, app_id, enc_title, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day)
+    VALUES %rows%
+    ON CONFLICT(title_tag) DO UPDATE SET
+      bf0 = (app_titles.bf0 | excluded.bf0),
+      bf1 = (app_titles.bf1 | excluded.bf1),
+      bf2 = (app_titles.bf2 | excluded.bf2),
+      bf3 = (app_titles.bf3 | excluded.bf3),
+      bf4 = (app_titles.bf4 | excluded.bf4),
+      bf5 = (app_titles.bf5 | excluded.bf5),
+      bf6 = (app_titles.bf6 | excluded.bf6),
+      bf7 = (app_titles.bf7 | excluded.bf7),
+      pbits = COALESCE(excluded.pbits, app_titles.pbits),
+      last_seen_day = MAX(app_titles.last_seen_day, excluded.last_seen_day)
+    RETURNING title_id AS id, lower(hex(title_tag)) AS tag`, upserts, [0, 2, 11]);
+    const resList = await db.batch<{id:number; tag:string}>(upsertStmts);
+    budget.count(resList);
     for (const res of resList) {
-      for (const row of res.results as Array<{ title_id?: number; title_tag?: unknown }>) {
-        const tb = blobToBytes(row.title_tag);
-        if (row.title_id && tb) map.set(bytesToHex(tb), row.title_id);
+      for (const {id, tag} of res.results) {
+        map.set(tag, id);
       }
     }
   }
@@ -1466,6 +1423,8 @@ async function resolvePageIds(
   db: D1Database,
   sessions: ValidatedWebSession[],
   visits: ValidatedWebVisit[],
+  budget: WriteReservation,
+  selectRes: D1Result<unknown>[],
 ): Promise<Map<string, { id: number; encTitle: Uint8Array | null }>> {
   const map = new Map<string, { id: number; encTitle: Uint8Array | null }>();
   const unique = new Map<
@@ -1515,16 +1474,6 @@ async function resolvePageIds(
   if (unique.size === 0) return map;
 
   const entries = Array.from(unique.entries());
-  const selectStmts = chunkArray(entries, 90).map((chunk) => {
-    const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-    return db
-      .prepare(
-        `SELECT page_id, url_tag, enc_title, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day
-         FROM web_pages WHERE url_tag IN (${ph})`,
-      )
-      .bind(...chunk.map(([, v]) => v.urlTagBlob));
-  });
-  const selectRes = await db.batch(selectStmts);
   const existing = new Map<
     string,
     {
@@ -1541,14 +1490,7 @@ async function resolvePageIds(
       page_id: number;
       url_tag: unknown;
       enc_title: unknown;
-      bf0: number;
-      bf1: number;
-      bf2: number;
-      bf3: number;
-      bf4: number;
-      bf5: number;
-      bf6: number;
-      bf7: number;
+      has_bf: number;
       pbits: unknown;
       last_seen_day?: number;
     }>) {
@@ -1557,16 +1499,7 @@ async function resolvePageIds(
       const hex = bytesToHex(tb);
       const encTitle = blobToBytes(row.enc_title);
       map.set(hex, { id: row.page_id, encTitle });
-      const anyBf =
-        ((row.bf0 ?? 0) |
-          (row.bf1 ?? 0) |
-          (row.bf2 ?? 0) |
-          (row.bf3 ?? 0) |
-          (row.bf4 ?? 0) |
-          (row.bf5 ?? 0) |
-          (row.bf6 ?? 0) |
-          (row.bf7 ?? 0)) !==
-        0;
+      const anyBf = Boolean(row.has_bf);
       existing.set(hex, {
         id: row.page_id,
         encTitle,
@@ -1577,8 +1510,7 @@ async function resolvePageIds(
     }
   }
 
-  const upsertStmts: D1PreparedStatement[] = [];
-  const needResolve: Uint8Array[] = [];
+  const upserts: unknown[][] = [];
   for (const [hex, info] of entries) {
     const ex = existing.get(hex);
     const titleChanged =
@@ -1592,69 +1524,32 @@ async function resolvePageIds(
       if (ex) {
         map.set(hex, { id: ex.id, encTitle: nextEncTitle });
       }
-      upsertStmts.push(
-        db
-          .prepare(
-            `INSERT INTO web_pages
-               (url_tag, domain_tag, enc_url, enc_title, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT(url_tag) DO UPDATE SET
-               enc_title = COALESCE(excluded.enc_title, web_pages.enc_title),
-               bf0 = (web_pages.bf0 | excluded.bf0),
-               bf1 = (web_pages.bf1 | excluded.bf1),
-               bf2 = (web_pages.bf2 | excluded.bf2),
-               bf3 = (web_pages.bf3 | excluded.bf3),
-               bf4 = (web_pages.bf4 | excluded.bf4),
-               bf5 = (web_pages.bf5 | excluded.bf5),
-               bf6 = (web_pages.bf6 | excluded.bf6),
-               bf7 = (web_pages.bf7 | excluded.bf7),
-               pbits = COALESCE(excluded.pbits, web_pages.pbits),
-               last_seen_day = MAX(web_pages.last_seen_day, excluded.last_seen_day)`,
-          )
-          .bind(
-            info.urlTagBlob,
-            info.domainTagBlob,
-            info.encUrlBlob,
-            info.encTitleBlob,
-            info.bf[0],
-            info.bf[1],
-            info.bf[2],
-            info.bf[3],
-            info.bf[4],
-            info.bf[5],
-            info.bf[6],
-            info.bf[7],
-            mergedPbits,
-            info.maxDay,
-          ),
-      );
-      if (!ex) needResolve.push(info.urlTagBlob);
+      upserts.push([info.urlTagBlob, info.domainTagBlob, info.encUrlBlob, info.encTitleBlob, ...info.bf, mergedPbits, info.maxDay]);
     }
   }
 
-  if (upsertStmts.length > 0) {
-    for (const chunk of chunkArray(needResolve, 90)) {
-      const ph = chunk.map((_, i) => `?${i + 1}`).join(",");
-      upsertStmts.push(
-        db
-          .prepare(`SELECT page_id, url_tag, enc_title FROM web_pages WHERE url_tag IN (${ph})`)
-          .bind(...chunk),
-      );
-    }
-    const resList = await db.batch(upsertStmts);
+  if (upserts.length > 0) {
+    const upsertStmts = dictionaryStatements(db, `INSERT INTO web_pages
+      (url_tag, domain_tag, enc_url, enc_title, bf0, bf1, bf2, bf3, bf4, bf5, bf6, bf7, pbits, last_seen_day)
+    VALUES %rows%
+    ON CONFLICT(url_tag) DO UPDATE SET
+      enc_title = COALESCE(excluded.enc_title, web_pages.enc_title),
+      bf0 = (web_pages.bf0 | excluded.bf0),
+      bf1 = (web_pages.bf1 | excluded.bf1),
+      bf2 = (web_pages.bf2 | excluded.bf2),
+      bf3 = (web_pages.bf3 | excluded.bf3),
+      bf4 = (web_pages.bf4 | excluded.bf4),
+      bf5 = (web_pages.bf5 | excluded.bf5),
+      bf6 = (web_pages.bf6 | excluded.bf6),
+      bf7 = (web_pages.bf7 | excluded.bf7),
+      pbits = COALESCE(excluded.pbits, web_pages.pbits),
+      last_seen_day = MAX(web_pages.last_seen_day, excluded.last_seen_day)
+    RETURNING page_id AS id, lower(hex(url_tag)) AS tag`, upserts, [0, 1, 2, 3, 12]);
+    const resList = await db.batch<{id:number; tag:string}>(upsertStmts);
+    budget.count(resList);
     for (const res of resList) {
-      for (const row of res.results as Array<{
-        page_id?: number;
-        url_tag?: unknown;
-        enc_title?: unknown;
-      }>) {
-        const tb = blobToBytes(row.url_tag);
-        if (row.page_id && tb) {
-          map.set(bytesToHex(tb), {
-            id: row.page_id,
-            encTitle: blobToBytes(row.enc_title),
-          });
-        }
+      for (const {id, tag} of res.results) {
+        map.set(tag, {id, encTitle: map.get(tag)?.encTitle ?? unique.get(tag)?.encTitleBlob ?? null});
       }
     }
   }

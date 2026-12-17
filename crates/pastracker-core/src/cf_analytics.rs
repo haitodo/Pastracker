@@ -4,6 +4,9 @@
 //! using a read-only `Account Analytics: Read` API Token stored in OS secure storage (Windows DPAPI /
 //! Android Keystore), consuming **zero** D1 rows, **zero** R2 Class A/B ops, and **zero** Worker invocations.
 
+mod overview;
+pub use overview::QuotaOverview;
+
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
@@ -77,7 +80,27 @@ pub struct CloudStorageHotCounts {
 /// Zero-scan storage ledger returned by Worker `GET /v1/sync/pull?include_storage=1`
 /// or `GET /v1/admin/archive/status`. Serves as both supplement and zero-token fallback.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CloudStorageSummary {
+    pub measured_at: Option<i64>,
+    pub d1_limit_at: Option<i64>,
+    pub d1_daily_growth_bytes: u64,
+    pub write_budget_used: Option<u64>,
+    pub write_retry_at: Option<i64>,
+    pub archive_last_success: Option<i64>,
+    pub archive_last_failure: Option<i64>,
+    pub archive_last_failure_reason: Option<String>,
+    pub archive_error: Option<String>,
+    pub archive_checked_at: Option<i64>,
+    pub archive_pending_days: Option<u64>,
+    pub analytics_at: Option<i64>,
+    pub analytics_failed: bool,
+    pub batch_records: Option<usize>,
+    pub cpu_profile: Option<CpuProfile>,
+    pub archive_cursor: Option<String>,
+    pub r2_guarded_bytes: u64,
+    pub r2_guarded_puts: u64,
+    pub r2_put_cap: u64,
     #[serde(default)]
     pub r2_enabled: bool,
     #[serde(default)]
@@ -132,10 +155,29 @@ pub struct CloudflareQuotaMetric {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpuWindow {
+    pub requests: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub exceeded: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpuProfile {
+    pub http: Option<CpuWindow>,
+    pub cron: Option<CpuWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CfWorkersCpuMetric {
     pub script_name: Option<String>,
     pub cpu_p50_ms: f64,
     pub cpu_p99_ms: f64,
+    #[serde(default)]
+    pub cpu_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub profile: Option<CpuProfile>,
     pub cpu_limit_ms: f64,
     pub errors_today: u64,
     pub subrequests_today: u64,
@@ -174,6 +216,10 @@ pub struct CfQuotaAlert {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudflareUsageReport {
+    #[serde(default)]
+    pub overview: QuotaOverview,
+    #[serde(default)]
+    recent_writes_per_hour: Option<f64>,
     pub source: String, // "graphql" | "worker_ledger_only" | "unconfigured"
     pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,11 +377,19 @@ const GRAPHQL_QUERY: &str = r#"query PastrackerFreeTierUsage(
   $historyStartDate: Date!,
   $monthStartDate: Date!,
   $todayStartDt: Time!,
+  $sinceDt: Time!,
   $monthStartDt: Time!,
   $nowDt: Time!
 ) {
   viewer {
     accounts(filter: { accountTag: $accountTag }) {
+      d1Today: d1AnalyticsAdaptiveGroups(
+        limit: 1000,
+        filter: { date_geq: $todayDate, date_leq: $todayDate }
+      ) {
+        dimensions { date databaseId }
+        sum { rowsRead rowsWritten }
+      }
       d1Daily: d1AnalyticsAdaptiveGroups(
         limit: 1000,
         filter: { date_geq: $historyStartDate, date_leq: $todayDate }
@@ -364,13 +418,21 @@ const GRAPHQL_QUERY: &str = r#"query PastrackerFreeTierUsage(
         dimensions { date bucketName }
         max { payloadSize metadataSize objectCount }
       }
+      cpuWindow: workersInvocationsAdaptive(limit: 500, filter: { datetime_geq: $sinceDt, datetime_leq: $nowDt }) {
+        dimensions { scriptName eventType }
+        sum { requests }
+        quantiles { cpuTimeP50 cpuTimeP95 cpuTimeP99 }
+      }
+      cpuStatus: workersInvocationsAdaptive(limit: 500, filter: { datetime_geq: $sinceDt, datetime_leq: $nowDt }) {
+        dimensions { scriptName eventType status }
+        sum { requests }
+      }
       workersToday: workersInvocationsAdaptive(
         limit: 200,
         filter: { datetime_geq: $todayStartDt, datetime_leq: $nowDt }
       ) {
         dimensions { scriptName }
         sum { requests errors subrequests }
-        quantiles { cpuTimeP50 cpuTimeP99 }
       }
     }
   }
@@ -402,6 +464,7 @@ pub fn build_graphql_usage_request_body(account_id: &str, now_ms: i64) -> Result
             "historyStartDate": history_start_str,
             "monthStartDate": month_start_str,
             "todayStartDt": today_start_dt,
+            "sinceDt": (dt - Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             "monthStartDt": month_start_dt,
             "nowDt": now_dt,
         }
@@ -548,8 +611,10 @@ struct GqlViewer {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlAccount {
-    #[serde(default, deserialize_with = "null_as_default")]
-    d1_daily: Vec<GqlD1DailyRow>,
+    #[serde(default)]
+    d1_today: Option<Vec<GqlD1DailyRow>>,
+    #[serde(default)]
+    d1_daily: Option<Vec<GqlD1DailyRow>>,
     #[serde(default, deserialize_with = "null_as_default")]
     d1_storage: Vec<GqlD1StorageRow>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -558,6 +623,10 @@ struct GqlAccount {
     r2_storage_month: Vec<GqlR2StorageRow>,
     #[serde(default, deserialize_with = "null_as_default")]
     workers_today: Vec<GqlWorkersRow>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cpu_window: Vec<GqlWorkersRow>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cpu_status: Vec<GqlWorkersRow>,
 }
 
 #[derive(Deserialize, Default)]
@@ -663,6 +732,10 @@ struct GqlWorkersRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GqlWorkersDims {
+    #[serde(default)]
+    event_type: String,
+    #[serde(default)]
+    status: String,
     #[serde(default, deserialize_with = "null_as_default")]
     script_name: String,
 }
@@ -683,6 +756,8 @@ struct GqlWorkersQuantiles {
     /// Note: Cloudflare GraphQL returns `cpuTimeP50` / `cpuTimeP99` in **microseconds (µs)**!
     #[serde(default)]
     cpu_time_p50: Option<f64>,
+    #[serde(default)]
+    cpu_time_p95: Option<f64>,
     #[serde(default)]
     cpu_time_p99: Option<f64>,
 }
@@ -815,7 +890,19 @@ pub fn parse_graphql_usage_response(
     let mut d1_today_pst_read = 0u64;
     let mut d1_today_pst_write = 0u64;
 
-    for r in &acct.d1_daily {
+    // Adaptive sampling over 30 days can substantially undercount today's
+    // writes. Replace today's history rows with the dedicated UTC-day sample.
+    let today_rows = acct.d1_today.as_deref().filter(|rows| {
+        !rows.is_empty() && rows.len() < 1000 && rows.iter().all(|r| {
+            r.dimensions.date == today_str
+                && r.sum.rows_read.is_some()
+                && r.sum.rows_written.is_some()
+        })
+    });
+    let history_rows = acct.d1_daily.iter().flatten().filter(|r| {
+        today_rows.is_none() || r.dimensions.date != today_str
+    });
+    for r in history_rows.chain(today_rows.unwrap_or_default()) {
         let rr = r.sum.rows_read.unwrap_or(0);
         let rw = r.sum.rows_written.unwrap_or(0);
         let db_matches = match target_db_id.as_deref() {
@@ -865,11 +952,8 @@ pub fn parse_graphql_usage_response(
     let mut acct_d1_storage_bytes: u64 = latest_d1_by_db.values().map(|(_, sz)| *sz).sum();
     let mut pst_d1_storage_bytes: u64 = match target_db_id.as_deref() {
         Some(tid) => latest_d1_by_db.get(tid).map(|(_, sz)| *sz).unwrap_or(0),
-        None => latest_d1_by_db
-            .values()
-            .map(|(_, sz)| *sz)
-            .max()
-            .unwrap_or(0),
+        None if latest_d1_by_db.len() == 1 => latest_d1_by_db.values().next().unwrap().1,
+        None => 0,
     };
     if let Some(ref cs) = cloud_storage {
         if pst_d1_storage_bytes == 0 && cs.d1_size_bytes > 0 {
@@ -1241,15 +1325,57 @@ pub fn parse_graphql_usage_response(
         });
     }
 
-    // Workers CPU time P50 / P99 (µs -> ms!)
+    // Missing analytics are not zero usage.
+    if acct.d1_daily.is_none() && today_rows.is_none() {
+        metrics.retain(|m| m.id != "d1_rows_written" && m.id != "d1_rows_read");
+        warnings.push("D1 の日次使用量を取得できませんでした".into());
+    }
+
+    // Daily request counts reset at UTC midnight. CPU percentiles use the
+    // same rolling 24 h as the Worker, split by invocation type.
+    let window = |event: &str| -> Option<CpuWindow> {
+        let matches = |r: &&GqlWorkersRow| r.dimensions.script_name == target_script
+            && r.dimensions.event_type == event;
+        let row = acct.cpu_window.iter().find(matches)?;
+        let exceeded = acct.cpu_status.iter().filter(matches).filter(|r| {
+            let status = r.dimensions.status.to_ascii_lowercase().replace('_', "");
+            status.contains("exceededcpu") || status.contains("cpuexceeded")
+        }).map(|r| r.sum.requests.unwrap_or(0)).sum();
+        Some(CpuWindow {
+            requests: row.sum.requests?,
+            p50_ms: row.quantiles.cpu_time_p50? / 1000.0,
+            p95_ms: row.quantiles.cpu_time_p95? / 1000.0,
+            p99_ms: row.quantiles.cpu_time_p99? / 1000.0,
+            exceeded,
+        })
+    };
+    let http = window("fetch");
+    let cron = window("cron");
+    let sample = http.as_ref().or(cron.as_ref());
+    let cpu_p95_ms = sample.map(|w| w.p95_ms);
+    if let Some(w) = sample {
+        cpu_p50_us = w.p50_ms * 1000.0;
+        cpu_p99_us = w.p99_ms * 1000.0;
+    }
+    let profile = sample.is_some().then_some(CpuProfile { http, cron });
     let cpu_p50_ms = round3(cpu_p50_us / 1000.0);
     let cpu_p99_ms = round3(cpu_p99_us / 1000.0);
     let cpu_pct = (cpu_p99_ms / WORKERS_FREE_CPU_LIMIT_MS) * 100.0;
-    let cpu_status = quota_status_for_pct(cpu_pct).to_string();
+    let cpu_status = if let Some(p) = &profile {
+        if [&p.http,&p.cron].into_iter().flatten().any(|w| w.exceeded > 0) {
+            "critical"
+        } else if cpu_p95_ms.is_some_and(|n| n >= 8.5) {
+            "warning"
+        } else if cpu_pct >= 85.0 {
+            "notice"
+        } else { "ok" }
+    } else { quota_status_for_pct(cpu_pct) }.to_string();
     let workers_cpu = Some(CfWorkersCpuMetric {
         script_name: matched_script_name,
         cpu_p50_ms,
         cpu_p99_ms,
+        cpu_p95_ms,
+        profile,
         cpu_limit_ms: WORKERS_FREE_CPU_LIMIT_MS,
         errors_today: workers_errors,
         subrequests_today: workers_subreqs,
@@ -1315,6 +1441,8 @@ pub fn parse_graphql_usage_response(
     }
 
     Ok(CloudflareUsageReport {
+        overview: QuotaOverview::default(),
+        recent_writes_per_hour: None,
         source: "graphql".to_string(),
         configured: true,
         account_id_masked: mask_account_id(&config.account_id),
@@ -1330,7 +1458,7 @@ pub fn parse_graphql_usage_response(
         cloud_storage,
         alerts,
         warnings,
-    })
+    }.with_overview(now_ms))
 }
 
 /// Fallback report when GraphQL Analytics API token is not yet configured, using the zero-scan
@@ -1409,6 +1537,8 @@ pub fn build_fallback_usage_report(
     }
 
     CloudflareUsageReport {
+        overview: QuotaOverview::default(),
+        recent_writes_per_hour: None,
         source: if cloud_storage.is_some() {
             "worker_ledger_only"
         } else {
@@ -1429,7 +1559,7 @@ pub fn build_fallback_usage_report(
         cloud_storage,
         alerts,
         warnings: warning.into_iter().collect(),
-    }
+    }.with_overview(now_ms)
 }
 
 // ---------- LocalStore Persistence Helpers ----------
@@ -1484,6 +1614,11 @@ pub fn save_monitor_config(
     } else {
         validate_account_id(account_id)?
     };
+    // A changed account or resource selection must not reuse the old snapshot.
+    for key in [KV_CF_USAGE_SNAPSHOT_JSON, KV_CF_USAGE_FETCHED_AT,
+                KV_CF_BILLABLE_SNAPSHOT_JSON, KV_CF_BILLABLE_FETCHED_AT] {
+        store.set_kv(key, "").map_err(|e| e.to_string())?;
+    }
     store
         .set_kv(KV_CF_ACCOUNT_ID, &clean_acct)
         .map_err(|e| e.to_string())?;
@@ -1552,6 +1687,9 @@ pub fn load_cached_usage_report(
     now_ms: i64,
 ) -> CloudflareUsageReport {
     let cloud_storage = load_cached_cloud_storage(store);
+    if !config.has_api_token || config.account_id.is_empty() {
+        return build_fallback_usage_report(config, now_ms, cloud_storage, None);
+    }
     if let Some(json) = store.get_kv(KV_CF_USAGE_SNAPSHOT_JSON).ok().flatten() {
         if let Ok(mut rep) = serde_json::from_str::<CloudflareUsageReport>(&json) {
             rep.is_cached = true;
@@ -1560,13 +1698,18 @@ pub fn load_cached_usage_report(
             if cloud_storage.is_some() {
                 rep.cloud_storage = cloud_storage;
             }
-            return rep;
+            return rep.with_overview(now_ms);
         }
     }
     build_fallback_usage_report(config, now_ms, cloud_storage, None)
 }
 
-pub fn save_cached_usage_report(store: &LocalStore, report: &CloudflareUsageReport, now_ms: i64) {
+pub fn save_cached_usage_report(store: &LocalStore, report: &mut CloudflareUsageReport, now_ms: i64) {
+    if let Some(prev) = store.get_kv(KV_CF_USAGE_SNAPSHOT_JSON).ok().flatten()
+        .and_then(|json| serde_json::from_str::<CloudflareUsageReport>(&json).ok())
+    {
+        report.apply_recent_pace(&prev, now_ms);
+    }
     if let Ok(json) = serde_json::to_string(report) {
         let _ = store.set_kv(KV_CF_USAGE_SNAPSHOT_JSON, &json);
         let _ = store.set_kv(KV_CF_USAGE_FETCHED_AT, &now_ms.to_string());
@@ -1580,7 +1723,7 @@ pub fn should_refresh_usage_cache(store: &LocalStore, now_ms: i64, ttl_ms: i64) 
         .flatten()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    now_ms.saturating_sub(last) >= ttl_ms
+    last.div_euclid(86_400_000) != now_ms.div_euclid(86_400_000) || now_ms.saturating_sub(last) >= ttl_ms
 }
 
 #[cfg(test)]
@@ -1707,6 +1850,30 @@ mod tests {
         assert_eq!(cpu.status, "ok");
         assert_eq!(report.overall_status, "warning");
         assert!(report.alerts.len() >= 2);
+    }
+
+    #[test]
+    fn prefers_current_d1_sample_without_counting_today_twice() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 7, 0, 0).unwrap().timestamp_millis();
+        let cfg = CloudflareMonitorConfig {
+            d1_database_id: Some("p".into()),
+            ..Default::default()
+        };
+        let row = |day: &str, db: &str, writes: u64| serde_json::json!({
+            "dimensions": {"date": day, "databaseId": db},
+            "sum": {"rowsRead": writes * 2, "rowsWritten": writes}
+        });
+        let response = serde_json::json!({"data":{"viewer":{"accounts":[{
+            "d1Daily": [row("2026-12-16", "p", 900), row("2026-12-17", "p", 550)],
+            "d1Today": [row("2026-12-17", "p", 1700), row("2026-12-17", "other", 87)]
+        }]}}});
+        let report = parse_graphql_usage_response(&response.to_string(), &cfg, now, None, None).unwrap();
+        let metric = |id: &str| report.metrics.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(metric("d1_rows_written").account_used, 1787);
+        assert_eq!(metric("d1_rows_written").pastracker_used, 1700);
+        assert_eq!(metric("d1_rows_read").account_used, 3574);
+        assert_eq!(report.daily_history_30d[28].d1_rows_written, 900);
+        assert_eq!(report.daily_history_30d[29].d1_rows_written, 1787);
     }
 
     #[test]

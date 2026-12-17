@@ -9,6 +9,66 @@ use pastracker_core::timeline_blocks::compute_timeline_day_view;
 use pastracker_core::{E2eeKeyring, LocalStore};
 
 #[test]
+fn windows_sends_one_source_at_a_time_under_cpu_pressure() {
+    let key = E2eeKeyring::from_secret("split-sources").unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    for (age, hint, sources) in [(300_001, 20, 1), (0, 10, 1), (0, 5, 1), (0, 20, 2)] {
+        let db = LocalStore::open_in_memory().unwrap();
+        db.set_kv("cpu_batch", &format!("[{},{hint}]", now - age)).unwrap();
+        db.enqueue_and_cache("desktop", "windows", None, &IngestRecord::DeviceState {
+            record_id: "screen".into(), state_kind: "display".into(), state: "on".into(),
+            start_at: now - 1000, end_at: now, quality: 0, is_continued: 0,
+        }).unwrap();
+        db.enqueue_and_cache("browser", "windows", Some("edge"), &IngestRecord::WebVisit {
+            record_id: "visit".into(), url: "https://example.org/".into(),
+            domain: "example.org".into(), title: None, visited_at: now,
+            origin_kind: 0, origin_visit_id: None,
+        }).unwrap();
+        let mut sent = Vec::new();
+        while let Some(req) = SansIoSync::prepare_multi_ingest_batch(
+            &db, &key, "desktop", "windows", "normal", vec![],
+        ).unwrap() {
+            assert_eq!(req.items.len(), sources);
+            for item in req.items {
+                sent.push(item.source_id);
+                db.finalize_committed_batch(&item.batch_id, &[], now).unwrap();
+            }
+        }
+        assert_eq!(sent, ["desktop", "browser"]);
+    }
+}
+
+#[test]
+fn partial_pull_is_resumable_and_a_failed_page_does_not_advance_it() {
+    let db = LocalStore::open_in_memory().unwrap();
+    let key = E2eeKeyring::from_secret("partial-page").unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let apply = |page: serde_json::Value| {
+        SansIoSync::apply_pull_delta_detailed(&db, &key, &page.to_string(), now)
+    };
+    let url = || SansIoSync::build_pull_url(&db, "https://example.com", None).unwrap();
+
+    let first = apply(serde_json::json!({
+        "latest_batch_seq": 41, "latest_meta_seq": 8, "has_more_batches": true,
+        "pull_cursor": "42-0-1700000000000-abcd", "records": []
+    })).unwrap();
+    assert!(first.has_more_batches);
+    let resume = url();
+    assert!(resume.contains("since_batch_seq=41&since_meta_seq=8"));
+    assert!(resume.contains("&cursor=42-0-1700000000000-abcd"));
+
+    assert!(apply(serde_json::json!({
+        "latest_batch_seq": 42, "records": [{"record":{"kind":"invalid"}}]
+    })).is_err());
+    assert_eq!(url(), resume);
+    apply(serde_json::json!({
+        "latest_batch_seq": 42, "latest_meta_seq": 9, "records": []
+    })).unwrap();
+    assert!(!url().contains("&cursor="));
+    assert!(url().contains("since_batch_seq=42&since_meta_seq=9"));
+}
+
+#[test]
 fn both_timelines_show_local_and_remote_activity_after_resuming_from_a_cursor() {
     let pc = LocalStore::open_in_memory().unwrap();
     let phone = LocalStore::open_in_memory().unwrap();
@@ -234,6 +294,7 @@ fn manual_category_survives_a_newer_remote_preset() {
         .unwrap();
 
     let delta = SyncPullDelta {
+        pull_cursor: None,
         latest_batch_seq: 7,
         has_more_batches: false,
         latest_meta_seq: 5,
@@ -260,7 +321,7 @@ fn manual_category_survives_a_newer_remote_preset() {
     assert_eq!(zenn.category_id, "cat_study");
 
     let url = SansIoSync::build_pull_url(&store, "https://example.com", None).unwrap();
-    assert_eq!(url, "https://example.com/v1/sync/pull?since_batch_seq=7&since_meta_seq=5");
+    assert_eq!(url, "https://example.com/v1/sync/pull?since_batch_seq=7&since_meta_seq=5&paged=1&page_records=5");
 }
 
 #[test]
@@ -604,6 +665,7 @@ fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
     // Windows pulls the encrypted icon delta (icon-only app row without user/ingest meta)
     let icon_item = &parsed.app_icons[0];
     let pull_delta = SyncPullDelta {
+        pull_cursor: None,
         latest_batch_seq: 1,
         has_more_batches: false,
         latest_meta_seq: 1,
@@ -652,6 +714,7 @@ fn android_app_icons_sync_e2ee_idempotently_and_survive_older_servers() {
     let push_body: serde_json::Value = serde_json::from_str(&meta_push.body_json).unwrap();
     let pushed_app = &push_body["apps_meta"][0];
     let pull_v2 = SyncPullDelta {
+        pull_cursor: None,
         latest_batch_seq: 1,
         has_more_batches: false,
         latest_meta_seq: 2,

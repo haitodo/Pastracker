@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauriRuntime } from "../api";
+import { QuotaIndicator } from "./QuotaIndicator";
 import {
   formatDuration,
   formatDurationCompact,
@@ -32,6 +33,9 @@ export interface TitleBarProps {
   onTimedPause: (minutes: number | null) => void;
   onResume: () => void;
   quickSyncing: boolean;
+  quotaRevision: number;
+  settingsOpen: boolean;
+  onQuotaSettings: () => void;
   hasHealthAlert: boolean;
   onQuickSync: () => void;
 }
@@ -58,6 +62,9 @@ export function TitleBar({
   onTimedPause,
   onResume,
   quickSyncing,
+  quotaRevision,
+  settingsOpen,
+  onQuotaSettings,
   hasHealthAlert,
   onQuickSync,
 }: TitleBarProps) {
@@ -266,6 +273,13 @@ export function TitleBar({
               </div>
             )}
           </div>
+
+          <QuotaIndicator
+            revision={quotaRevision}
+            syncing={quickSyncing}
+            settingsOpen={settingsOpen}
+            onSettings={onQuotaSettings}
+          />
 
           <button
             type="button"

@@ -11,7 +11,11 @@ export interface Env {
   R2_FREE_HARD_CAP_BYTES?: string;
   /** Hard monthly R2 Put cap (default 900,000 = 90% of 1M Class A Free Tier). */
   R2_FREE_MONTHLY_PUT_CAP?: string;
-  /** Auto-shrink D1 hot retention days when D1 exceeds this byte threshold (default 425 MB). */
+  /** Optional read-only account analytics credentials, held only by the Worker. */
+  CF_ACCOUNT_ID?: string;
+  CF_ANALYTICS_TOKEN?: string;
+  CF_WORKER_SCRIPT_NAME?: string;
+  /** First early-archive threshold (default 400 MB). */
   D1_AUTO_SHRINK_BYTES?: string;
 }
 
@@ -69,7 +73,7 @@ export const MAX_INTERVAL_MS = 86_400_000;
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const PARTITION_BF_BYTES = 4096; // 32,768 bits (4 KB)
 export const PARTITION_BF_MASK = 0x7fff;
-export const MIN_PARTITION_BF_BITS = 6554; // 20% minimum density applied once per daily partition
+export const MIN_PARTITION_BF_BITS = 6554; // 20% minimum density applied once per archive segment
 export const LAZY_DICT_TOUCH_DAYS = 7;
 export const MAX_ENC_ICON_META_BYTES = 24 * 1024;
 
@@ -201,10 +205,23 @@ export function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// Use the native codecs on recent workerd builds. Retain the fallback for
+// older runtimes and for D1 adapters that hand back a Buffer subclass.
+type Codec = Uint8Array & {
+  toHex?(): string;
+  toBase64?(opts: {alphabet: "base64url"; omitPadding: boolean}): string;
+};
+const codecs = Uint8Array as typeof Uint8Array & {
+  fromHex?(text: string): Uint8Array;
+  fromBase64?(text: string, opts: {alphabet: "base64url"}): Uint8Array;
+};
+const hexPairs = Array.from({length:256}, (_, i) => i.toString(16).padStart(2, "0"));
+
 export function bytesToHex(bytes: Uint8Array): string {
+  if ((bytes as Codec).toHex) return (bytes as Codec).toHex!();
   let out = "";
   for (const b of bytes) {
-    out += b.toString(16).padStart(2, "0");
+    out += hexPairs[b];
   }
   return out;
 }
@@ -214,14 +231,16 @@ export function hexToBytes(hex: string, expectedBytes?: number): Uint8Array | nu
   if (clean.length === 0 || clean.length % 2 !== 0) return null;
   if (expectedBytes !== undefined && clean.length !== expectedBytes * 2) return null;
   if (!/^[0-9a-f]+$/.test(clean)) return null;
+  if (codecs.fromHex) return codecs.fromHex(clean);
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    out[i] = (hexNibble(clean.charCodeAt(i*2)) << 4) | hexNibble(clean.charCodeAt(i*2+1));
   }
   return out;
 }
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
+  if ((bytes as Codec).toBase64) return (bytes as Codec).toBase64!({alphabet:"base64url", omitPadding:true});
   let bin = "";
   for (let i = 0; i < bytes.length; i++) {
     bin += String.fromCharCode(bytes[i]!);
@@ -233,6 +252,10 @@ export function base64UrlToBytes(b64: string): Uint8Array | null {
   const trimmed = b64.trim();
   if (!trimmed) return null;
   if (!/^[A-Za-z0-9\-_]+={0,2}$/.test(trimmed)) return null;
+  if (codecs.fromBase64) {
+    try { return codecs.fromBase64(trimmed, {alphabet:"base64url"}); }
+    catch { return null; }
+  }
   const std = trimmed.replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - (std.length % 4)) % 4;
   try {
@@ -305,6 +328,7 @@ export function bloom256Contains(haystack: readonly number[], needle: readonly n
 export function mergePbitsBlobs(a: Uint8Array | null, b: Uint8Array | null): Uint8Array | null {
   if (!a || a.length < 2) return b && b.length >= 2 ? b : null;
   if (!b || b.length < 2) return a;
+  if (a === b || bytesEqual(a, b)) return a;
   const set = new Set<number>();
   for (let i = 0; i + 1 < a.length; i += 2) {
     set.add((a[i]! | (a[i + 1]! << 8)) & PARTITION_BF_MASK);
@@ -344,30 +368,31 @@ export function popcountBytes(bytes: Uint8Array): number {
 }
 
 /**
- * Pad a 4 KB (32,768-bit) partition Bloom Filter ONCE per daily archive partition
+ * Pad a 4 KB (32,768-bit) partition Bloom Filter once per archive segment
  * (instead of padding 48 bits on every single URL row, which saturated 2 KB filters to 100%).
  */
-export async function padPartitionBfOnce(
+export function padPartitionBfOnce(
   partitionBf: Uint8Array,
-  partitionKey: string,
   minBits = MIN_PARTITION_BF_BITS,
-): Promise<void> {
+): void {
   const mask = (partitionBf.byteLength << 3) - 1;
   let setBits = popcountBytes(partitionBf);
-  let ctr = 0;
-  while (setBits < minBits && ctr < 512) {
-    const digest = await sha256Bytes(`psta-part-bf:${partitionKey}:${ctr}`);
-    for (let i = 0; i + 1 < digest.byteLength && setBits < minBits; i += 2) {
-      const bit = (digest[i]! | (digest[i + 1]! << 8)) & mask;
-      const byteIdx = bit >> 3;
-      const bitMask = 1 << (bit & 7);
-      if ((partitionBf[byteIdx]! & bitMask) === 0) {
-        partitionBf[byteIdx]! |= bitMask;
-        setBits++;
+  if (setBits >= minBits) return;
+  // Dummy bits are not used to derive lookup keys. Fill them in one random
+  // block instead of hundreds of asynchronous digest calls per segment.
+  const noise = new Uint16Array(8192);
+  for (let pass = 0; pass < 4 && setBits < minBits; pass++) {
+    crypto.getRandomValues(noise);
+    for (const value of noise) {
+      const bit = value & mask;
+      const flag = 1 << (bit & 7);
+      if (!(partitionBf[bit >> 3] & flag)) {
+        partitionBf[bit >> 3] |= flag;
+        if (++setBits >= minBits) return;
       }
     }
-    ctr++;
   }
+  if (setBits < minBits) throw new Error("archive filter padding incomplete");
 }
 
 export function partitionBfContainsAll(partitionBf: Uint8Array, queryPbits: readonly number[]): boolean {

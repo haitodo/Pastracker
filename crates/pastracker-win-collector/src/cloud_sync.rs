@@ -18,6 +18,22 @@ struct Session<'a> {
     keyring: &'a E2eeKeyring,
     send: &'a mut SendRequest<'a>,
     result: CloudSyncResult,
+    account_writes: u64,
+}
+
+// This also works when the Worker has no optional Analytics secret.
+// A stored account value expires at the UTC reset, even when offline.
+fn cached_writes(store: &LocalStore) -> u64 {
+    use pastracker_core::cf_analytics::{CloudflareUsageReport, KV_CF_USAGE_SNAPSHOT_JSON};
+    let now = now_utc_ms();
+    store
+        .get_kv(KV_CF_USAGE_SNAPSHOT_JSON)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<CloudflareUsageReport>(&raw).ok())
+        .filter(|r| now < r.next_daily_reset_at && r.fetched_at.is_some_and(|at| at <= now))
+        .and_then(|r| r.overview.writes)
+        .unwrap_or(0)
 }
 
 pub(super) fn sync(
@@ -36,6 +52,7 @@ pub(super) fn sync(
         keyring,
         send,
         result: CloudSyncResult::default(),
+        account_writes: cached_writes(store),
     };
     let mut errors = Vec::new();
     if let Some(token) = ingest_token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -92,6 +109,7 @@ pub(super) fn upload_records(
         keyring,
         send,
         result: CloudSyncResult::default(),
+        account_writes: cached_writes(store),
     }
     .push_records(&format!("Bearer {token}"), suspending)
 }
@@ -110,8 +128,37 @@ fn checked_body(resp: HttpResponse) -> Result<String, String> {
 }
 
 impl Session<'_> {
-    fn post(&mut self, path: &str, auth: &str, body: &str) -> Result<HttpResponse, String> {
-        (self.send)(
+    fn post(
+        &mut self,
+        path: &str,
+        auth: &str,
+        body: &str,
+        logs: bool,
+    ) -> Result<HttpResponse, String> {
+        // Keep the deferral endpoint-scoped. Optional metadata throttling must
+        // never delay history, and GET /sync/pull always remains independent.
+        let key = if logs {
+            "quota_retry_logs"
+        } else {
+            "quota_retry_metadata"
+        };
+        let now = now_utc_ms();
+        let hold = "D1の書き込み保護中です。未送信分は端末に保持して再送します";
+        if self.account_writes >= if logs { 100_000 } else { 85_000 } {
+            return Err(hold.into());
+        }
+        if let Some((target, until)) = self
+            .store
+            .get_kv(key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<(String, i64)>(&raw).ok())
+            && target == self.base_url
+            && now < until
+        {
+            return Err(hold.into());
+        }
+        let resp = (self.send)(
             "POST",
             &format!("{}{path}", self.base_url),
             &[
@@ -119,7 +166,19 @@ impl Session<'_> {
                 ("Authorization", auth),
             ],
             Some(body),
-        )
+        )?;
+        if resp.status == 429
+            && let Ok(reply) = serde_json::from_str::<serde_json::Value>(&resp.body)
+            && reply["error"] == "D1_WRITE_BUDGET"
+            && let Some(until) = reply["retry_at"].as_i64()
+            && (now..=now + 86_400_000).contains(&until)
+        {
+            let _ = self
+                .store
+                .set_kv(key, &serde_json::json!([self.base_url, until]).to_string());
+            return Err(hold.into());
+        }
+        Ok(resp)
     }
 
     // The original Worker routes unknown paths through app authentication,
@@ -155,8 +214,10 @@ impl Session<'_> {
             "normal"
         };
         let mut legacy = false;
+        let mut retried_cpu = false;
+        let mut check_heartbeat = false;
         let mut rejected = 0;
-        for page in 0..20 {
+        for page in 0..80 {
             let now = now_utc_ms();
             let coverage = || {
                 vec![CoverageUpdate {
@@ -167,18 +228,35 @@ impl Session<'_> {
             };
 
             if !legacy {
-                let Some(prepared) = SansIoSync::prepare_multi_ingest_batch(
+                // A small page may have deferred a coverage-only browser heartbeat.
+                // Check once after draining records, even on a busy Windows host.
+                let final_check = check_heartbeat
+                    && !store.has_pending_at_least(1).map_err(|e| e.to_string())?;
+                let Some(prepared) = SansIoSync::prepare_multi_ingest_batch_with_opts(
                     store,
                     self.keyring,
                     self.source_id,
                     "windows",
                     mode,
-                    if page == 0 { coverage() } else { Vec::new() },
+                    if page == 0 || final_check { coverage() } else { Vec::new() },
+                    suspending,
                 )?
                 else {
                     break;
                 };
-                let resp = self.post("/v2/ingest", auth, &prepared.body_json)?;
+                check_heartbeat = prepared.total_records > 0
+                    && prepared.items.iter().all(|b| b.record_count > 0);
+                let resp = self.post("/v2/ingest", auth, &prepared.body_json, true)?;
+                if !suspending && !retried_cpu && resp.status >= 500 && resp.body.contains("1102") {
+                    retried_cpu = true;
+                    for item in &prepared.items {
+                        let data = serde_json::json!({"batch_id":item.batch_id}).to_string();
+                        let reply = self.post("/v1/ingest/check", auth, &data, true)
+                            .and_then(checked_body).unwrap_or_default();
+                        pastracker_core::sync::cpu_retry(store, &item.batch_id, &reply);
+                    }
+                    continue;
+                }
                 if !suspending
                     && page == 0
                     && matches!(resp.status, 401 | 404 | 405)
@@ -213,7 +291,7 @@ impl Session<'_> {
                 else {
                     break;
                 };
-                let resp = self.post("/v1/ingest", auth, &req.body_json)?;
+                let resp = self.post("/v1/ingest", auth, &req.body_json, true)?;
                 let ack = SansIoSync::apply_ingest_ack(
                     store,
                     &req.batch_id,
@@ -227,13 +305,13 @@ impl Session<'_> {
 
             // One multi-source request at most. Leave any backlog (including
             // unacknowledged batches on a legacy Worker) for the wake sync.
-            if suspending {
+            if suspending || self.account_writes >= 95_000 {
                 break;
             }
             if mode == "backfill" {
                 thread::sleep(Duration::from_millis(250));
             }
-            if page == 19 {
+            if page == 79 {
                 let (pending, _, _) = store.queue_counts().map_err(|e| e.to_string())?;
                 if pending > 0 {
                     return Err(format!("送信待ちが残っています。残り {pending}件"));
@@ -258,7 +336,7 @@ impl Session<'_> {
             else {
                 break;
             };
-            let resp = self.post("/v1/ingest", auth, &req.body_json)?;
+            let resp = self.post("/v1/ingest", auth, &req.body_json, false)?;
             let marked = SansIoSync::apply_icon_ingest_ack(
                 self.store,
                 &req.batch_id,
@@ -277,7 +355,7 @@ impl Session<'_> {
             let Some(req) = SansIoSync::prepare_meta_push(self.store, self.keyring)? else {
                 break;
             };
-            let resp = self.post("/v1/sync/push-meta", auth, &req.body_json)?;
+            let resp = self.post("/v1/sync/push-meta", auth, &req.body_json, false)?;
             let (_, marked) = SansIoSync::apply_meta_push_ack_with_icons(
                 self.store,
                 &req.mutation_keys,
@@ -286,7 +364,7 @@ impl Session<'_> {
             )?;
             self.result.pushed_meta += req.mutation_keys.len();
             // No icons left, or an older server did not acknowledge this page.
-            if marked == 0 {
+            if marked == 0 && req.mutation_keys.is_empty() {
                 break;
             }
         }
@@ -294,7 +372,7 @@ impl Session<'_> {
     }
 
     fn pull(&mut self, auth: &str) -> Result<(), String> {
-        for page in 0..10 {
+        for page in 0..80 {
             let now = now_utc_ms();
             let url = SansIoSync::build_pull_url_with_opts(
                 self.store,
@@ -346,6 +424,111 @@ mod tests {
             quality: 0,
             is_continued: 0,
         }
+    }
+
+    #[test]
+    fn cpu_retry_splits_only_after_confirmation_and_preserves_uncertain_ids() {
+        for confirmed in [true, false] {
+            let store = LocalStore::open_in_memory().unwrap();
+            let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+            let now = now_utc_ms();
+            for i in 0..28 {
+                store.enqueue_and_cache("desktop", "windows", None, &app(&format!("app{i}"), now+i)).unwrap();
+            }
+            let mut attempts = Vec::new();
+            let mut failed_id = Value::Null;
+            let mut checked = false;
+            upload_records(&store, "desktop", "https://test", "write", &keys, false,
+                &mut |_, url, _, body| {
+                    let req: Value = serde_json::from_str(body.unwrap()).unwrap();
+                    if url.ends_with("/check") {
+                        assert_eq!(req["batch_id"], failed_id);
+                        checked = true;
+                        if confirmed {
+                            return response(200, json!({"uncommitted_batch":failed_id}));
+                        }
+                        return response(503, json!({"error":"temporary"}));
+                    }
+                    let item = &req["batches"][0];
+                    let id = &item["batch_id"];
+                    let n = item["records"].as_array().unwrap().len();
+                    attempts.push(n);
+                    if attempts.len() == 2 {
+                        failed_id = id.clone();
+                        return response(503, json!({"code":1102}));
+                    }
+                    if attempts.len() == 3 {
+                        assert!(checked);
+                        assert_eq!(id != &failed_id, confirmed);
+                    }
+                    let status = if id == &failed_id { "already_committed" } else { "committed" };
+                    response(200, json!({"results":[{"batch_id":id,"status":status,
+                        "committed_at":now,"accepted_count":n,"rejected":[],"batch_records":20}]}))
+                },
+            ).unwrap();
+            if confirmed {
+                assert_eq!(attempts, [5, 20, 5, 5, 5, 5, 3]);
+            } else {
+                assert_eq!(attempts, [5, 20, 20, 3]);
+            }
+            assert_eq!(store.queue_counts().unwrap().0, 0);
+        }
+    }
+
+    #[test]
+    fn budget_deferral_keeps_inflight_batches_and_does_not_block_pulls() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store
+            .enqueue_and_cache("desktop", "windows", None, &app("windows", now))
+            .unwrap();
+        let mut post_count = 0;
+        let mut pulls = 0;
+        let mut batch_id = None;
+        for attempt in 0..3 {
+            if attempt == 2 {
+                store.set_kv("quota_retry_logs", "").unwrap();
+            }
+            let res = sync(
+                &store,
+                "desktop",
+                "https://test",
+                Some("write"),
+                Some("read"),
+                &keys,
+                &mut |method, _, _, body| {
+                    if method == "GET" {
+                        pulls += 1;
+                        return response(200, json!({"latest_batch_seq":7,"records":[]}));
+                    }
+                    post_count += 1;
+                    let req: Value = serde_json::from_str(body.unwrap()).unwrap();
+                    let id = req["batches"][0]["batch_id"].clone();
+                    if attempt == 0 {
+                        batch_id = Some(id);
+                        return response(
+                            429,
+                            json!({"error":"D1_WRITE_BUDGET","retry_at":now+60000}),
+                        );
+                    }
+                    assert_eq!(Some(id.clone()), batch_id);
+                    response(
+                        200,
+                        json!({"results":[{"batch_id":id,"status":"committed",
+                        "committed_at":now,"accepted_count":1,"rejected":[]}]}),
+                    )
+                },
+            );
+            if attempt < 2 {
+                assert!(res.unwrap_err().contains("書き込み保護"));
+                assert_eq!(store.queue_counts().unwrap().0, 1);
+            } else {
+                assert_eq!(res.unwrap().pushed_records, 1);
+                assert_eq!(store.queue_counts().unwrap().0, 0);
+            }
+        }
+        assert_eq!((post_count, pulls), (2, 3));
     }
 
     #[test]
@@ -466,10 +649,10 @@ mod tests {
             .unwrap();
             let remaining = store.list_unsynced_app_icons(None, 64).unwrap().len();
             if acknowledge {
-                assert_eq!(sizes, [12, 12, 3]);
+                assert_eq!(sizes, [3; 9]);
                 assert_eq!(remaining, 0);
             } else {
-                assert_eq!(sizes, [12]);
+                assert_eq!(sizes, [3]);
                 assert_eq!(remaining, 27);
             }
         }
@@ -499,6 +682,8 @@ mod tests {
                 },
             )
             .unwrap();
+        // Simulate two IDs already assigned by a warm client before fallback.
+        store.set_kv("cpu_batch", &format!("[{now},20]")).unwrap();
         let mut pending = SansIoSync::prepare_multi_ingest_batch(
             &store,
             &keys,
@@ -511,6 +696,12 @@ mod tests {
         .unwrap()
         .items;
         assert_eq!(pending.len(), 2);
+        store.set_kv("cpu_batch", "").unwrap();
+        let retry = SansIoSync::prepare_multi_ingest_batch(
+            &store, &keys, "desktop", "windows", "normal", vec![],
+        ).unwrap().unwrap();
+        assert_eq!(retry.items.len(), 1);
+        assert!(pending.iter().any(|b| b.batch_id == retry.items[0].batch_id));
         let mut probes = 0;
         let result = sync(
             &store,

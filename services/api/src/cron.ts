@@ -1,3 +1,6 @@
+import { refreshAccountUsage } from "./account_usage";
+import { loadStorageLedger, resolveD1AutoShrinkBytes } from "./quota_guard";
+import { quotaState, writesToday } from "./write_budget";
 import { archiveColdPartitions } from "./r2_archive";
 import { type Env, blobToBytes, bytesToHex } from "./types";
 
@@ -31,6 +34,35 @@ interface ActiveSourceRow {
   os: string;
 }
 
+export function archiveSchedule(projectedBytes: number, firstThreshold: number) {
+  if (projectedBytes >= 450_000_000) return { interval: 1, days: 2 };
+  if (projectedBytes >= firstThreshold) return { interval: 3, days: 2 };
+  return { interval: 6, days: 1 };
+}
+
+// Separate CPU budgets for analytics, health checks and archive work.
+// Idle ticks use one indexed read. A backlog gets one verified segment per tick.
+export async function runScheduledMaintenance(env: Env, now: number, scheduledAt = now) {
+  const clock = new Date(scheduledAt);
+  const hour = clock.getUTCHours(), minute = clock.getUTCMinutes();
+  if (minute === 0) return refreshAccountUsage(env, now);
+  const q = await quotaState(env.DB);
+  const written = writesToday(q, now);
+  if (written >= 99_000) return;
+  if (minute === 5 && hour % 6 === 0 && written < 85_000) {
+    await runHealthCheckCron(env, now, false);
+    return;
+  }
+  const resume = (q.archive_cursor || q.pending_days) && !q.last_error;
+  if (minute !== 10 && !resume) return;
+  const ledger = await loadStorageLedger(env.DB);
+  const projected = ledger.d1_size_bytes + q.growth_per_day * 2;
+  const plan = archiveSchedule(projected, resolveD1AutoShrinkBytes(env));
+  if (resume || hour % plan.interval === 0) {
+    await archiveColdPartitions(env, now, undefined, 1);
+  }
+}
+
 /**
  * Zero-Knowledge Scheduled Maintenance & Silent Collection Failure Detector:
  *   1. Rule A: Android 17 stale > 36h
@@ -41,11 +73,12 @@ interface ActiveSourceRow {
  *   3. Rule C: Windows PC stale > 72h
  *   4. Auto-resolves previously fired alerts once the source (or browser group) recovers
  *   5. Auto-archives long-inactive superseded `browser_ext` sources (>30d behind an active sibling)
- *   6. Incremental UTC-daily `PSTA v1` binary archival (bounded to <= 2 days per tick, < 3 ms CPU)
+ *   6. Optional incremental UTC-daily archival for standalone callers.
  */
 export async function runHealthCheckCron(
   env: Env,
   nowMs = Date.now(),
+  archive = true,
 ): Promise<DetectedHealthIssue[]> {
   const sourcesRes = await env.DB.prepare(
     `SELECT s.source_no, s.source_id, s.device_id, s.source_type, s.name, s.browser_tag,
@@ -233,7 +266,7 @@ export async function runHealthCheckCron(
   }
 
   // Incremental micro-chunked archival (at most 2 UTC days per Cron invocation)
-  await archiveColdPartitions(env, nowMs, undefined, 2);
+  if (archive) await archiveColdPartitions(env, nowMs, undefined, 2);
 
   return issues;
 }

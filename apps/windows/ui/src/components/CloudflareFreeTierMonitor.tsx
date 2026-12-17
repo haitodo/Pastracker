@@ -529,7 +529,8 @@ export function CloudflareFreeTierMonitor({
           ? ` / 辞書GC ${(res.gc_deleted_pages ?? 0) + (res.gc_deleted_titles ?? 0)}件`
           : "";
       setMsg(
-        `R2 PSTA v1 日次アーカイブ完了: ${res.archived_partitions}日分 (${res.archived_records}件) 移管${gcInfo}`,
+        res.deferred_reason ?? res.r2_cap_reason ?? (!res.r2_enabled ? "R2 未設定" :
+          `R2 に ${res.archived_partitions}ファイル（${res.archived_records}件）を退避しました${gcInfo}`),
       );
     } catch (e) {
       setMsg(`アーカイブエラー: ${String(e)}`);
@@ -559,6 +560,7 @@ export function CloudflareFreeTierMonitor({
   };
 
   const storage = archiveOverride ?? report?.cloud_storage ?? null;
+  const cpuProfile = report?.workers_cpu?.profile ?? storage?.cpu_profile;
   const isConfigured = Boolean(config?.account_id && config?.has_api_token);
   const showQuota = mode === "all" || mode === "quota";
   const showStorage = mode === "all" || mode === "storage";
@@ -671,16 +673,30 @@ export function CloudflareFreeTierMonitor({
           )}
 
           {/* Workers CPU P50/P99 + Billable Usage ($0.00) KPI Strip */}
-          {(report?.workers_cpu || report?.billable) && (
+          {(cpuProfile || report?.workers_cpu || report?.billable) && (
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: report?.workers_cpu && report?.billable ? "1fr 1fr" : "1fr",
+                gridTemplateColumns: (cpuProfile || report?.workers_cpu) && report?.billable ? "1fr 1fr" : "1fr",
                 gap: 8,
                 marginBottom: 10,
               }}
             >
-              {report?.workers_cpu && (
+              {cpuProfile ? (
+                <div className="inspector-kpi-box settings-kpi-tile">
+                  <div className="kicker">Workers CPU・直近24時間（上限10 ms/回）</div>
+                  {(["http", "cron"] as const).map(kind => {
+                    const sample = cpuProfile[kind];
+                    return sample && (
+                      <div key={kind} className="tabular" style={{fontSize: 12, marginTop: 5}}>
+                        {kind === "http" ? "HTTP" : "定期実行"} {sample.requests}回・超過エラー {sample.exceeded}件
+                        <div>P50 {sample.p50_ms.toFixed(1)} / P95 {sample.p95_ms.toFixed(1)} / P99 {sample.p99_ms.toFixed(1)} ms</div>
+                      </div>
+                    );
+                  })}
+                  {storage?.batch_records && <div className="kicker">履歴送信の目安　最大{storage.batch_records}件/回</div>}
+                </div>
+              ) : report?.workers_cpu && (
                 <div className="inspector-kpi-box settings-kpi-tile">
                   <div className="kicker">
                     Workers CPU 時間 (上限 {report.workers_cpu.cpu_limit_ms.toFixed(1)} ms/req)
@@ -917,9 +933,8 @@ export function CloudflareFreeTierMonitor({
               <div>
                 <h3 className="settings-card-title">D1 ホット層 / R2 PSTA v1 日次コールドアーカイブ</h3>
                 <p className="settings-description" style={{ marginBottom: 0 }}>
-                  直近90日分（容量逼迫時は自動短縮）を D1 に保持し、経過分は辞書重複排除バイナリ{" "}
-                  <code>PSTA v1</code>（1日あたり約170KB・CPU 2ms未満・R2 9.0GB課金防止ハードブレーキ付き）で
-                  R2 に自動移管します。
+                  D1 の保持期間は通常90日で、容量と増加ペースに応じて最短3日まで短縮します。
+                  古い履歴は日ごとに R2 へ退避し、保存内容の検証後に D1 から削除します。
                 </p>
               </div>
             </div>
@@ -946,7 +961,7 @@ export function CloudflareFreeTierMonitor({
                   </div>
                   <div className="tabular" style={{ fontSize: 12, marginTop: 4 }}>
                     {storage.r2_enabled
-                      ? `${storage.r2_active_manifests}日分 · ${storage.r2_total_records.toLocaleString("ja-JP")}件 (${formatBytes(storage.r2_compressed_bytes)})`
+                      ? `${storage.r2_active_manifests}ファイル · ${storage.r2_total_records.toLocaleString("ja-JP")}件 (${formatBytes(storage.r2_compressed_bytes)})`
                       : "R2 バケット未バインド"}
                   </div>
                 </div>
@@ -968,7 +983,7 @@ export function CloudflareFreeTierMonitor({
                 disabled={archiveBusy}
                 onClick={() => void handleRunArchive()}
               >
-                {archiveBusy ? "処理中..." : "R2 日次アーカイブを実行"}
+                {archiveBusy ? "処理中..." : "R2 への退避を実行"}
               </button>
             </div>
 

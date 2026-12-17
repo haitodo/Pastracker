@@ -4,7 +4,8 @@ import {
   type EncryptedAppTitleSearchItem,
   coalesceEncryptedAppTitleItems,
   findMatchingColdManifests,
-  getArchiveStatus,
+  archiveStatusFromResults,
+  archiveStatusQueries,
   queryArchivedPstaPartitions,
 } from "./r2_archive";
 import {
@@ -22,6 +23,25 @@ import {
   hexToBytes,
   jsonResponse,
 } from "./types";
+import { reserveWrites } from "./write_budget";
+
+// D1 would serialize these large BLOBs as number arrays. SQLite hex(NULL)
+// is empty, which is also the missing-value marker for optional ciphertext.
+function unpack(value: unknown): Uint8Array | null {
+  return typeof value === "string" ? hexToBytes(value) : blobToBytes(value);
+}
+
+// Conservative JSON envelope + Base64URL lengths. A single oversized item
+// must make progress, so it gets its own page.
+function wireEstimate(row: Record<string, unknown>) {
+  let bytes = 768;
+  for (const [key, value] of Object.entries(row)) {
+    if (typeof value === "string") bytes += value.length * (key.startsWith("enc_") ? 1 : 3);
+    else if (Array.isArray(value)) bytes += 2 * value.length;
+    else if (value && typeof value === "object") bytes += 2 * (blobToBytes(value)?.length ?? 0);
+  }
+  return bytes;
+}
 
 /**
  * Zero-knowledge pinpoint delta pull (`GET /v1/sync/pull` & `GET /v2/sync/pull`):
@@ -49,33 +69,79 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
   }
   const sinceMetaSeq = Number(u.searchParams.get("since_meta_seq") ?? "0");
 
-  const batchRows = await env.DB.prepare(
-    `SELECT b.batch_seq, b.source_no, b.min_ts, b.max_ts, s.source_id, s.browser_tag, d.os
-     FROM ingest_batches b
-     JOIN sources s ON s.source_no = b.source_no
-     JOIN devices d ON d.device_id = s.device_id
-     WHERE b.batch_seq > ?1 AND (?2 <= 0 OR b.max_ts >= ?2)
-     ORDER BY b.batch_seq ASC
-     LIMIT 101`,
-  )
-    .bind(sinceBatchSeq, minTsFilter)
-    .all<{
-      batch_seq: number;
-      source_no: number;
-      min_ts: number;
-      max_ts: number;
-      source_id: string;
-      browser_tag: unknown;
-      os: string;
-    }>();
+  type BatchWindow = {
+    batch_seq: number;
+    source_no: number;
+    min_ts: number;
+    max_ts: number;
+    source_id: string;
+    browser_tag: unknown;
+    os: string;
+  };
+  const paged = u.searchParams.get("paged") === "1";
+  const limit = paged ? " LIMIT 5" : "";
+  const now = Date.now();
+  // Even on an empty sync, metadata, coverage and quota checks used to
+  // require separate D1 calls. Read all fixed queries in a single batch.
+  const [windows, appsMetaRes, domainsMetaRes, categoriesMetaRes, alertsRes, ...extra] =
+    await env.DB.batch([
+      env.DB.prepare(
+        `SELECT b.batch_seq, b.source_no, b.min_ts, b.max_ts, s.source_id, s.browser_tag, d.os
+         FROM ingest_batches b
+         JOIN sources s ON s.source_no = b.source_no
+         JOIN devices d ON d.device_id = s.device_id
+         WHERE b.batch_seq > ?1 AND (?2 <= 0 OR b.max_ts >= ?2)
+         ORDER BY b.batch_seq ASC
+         LIMIT 101`,
+      ).bind(sinceBatchSeq, minTsFilter),
+      env.DB.prepare(
+        `SELECT app_tag, browser_tag, enc_ingest_meta, enc_user_meta, name_priority, enc_name_meta, name_updated_at,
+                hex(enc_icon_meta) AS enc_icon_meta, icon_updated_at, category_source, updated_at, meta_seq
+         FROM apps WHERE meta_seq > ?1 ORDER BY meta_seq ASC${limit}`,
+      ).bind(sinceMetaSeq),
+      env.DB.prepare(
+        `SELECT domain_tag, enc_user_meta, category_source, updated_at, meta_seq
+         FROM domains WHERE meta_seq > ?1 ORDER BY meta_seq ASC${limit}`,
+      ).bind(sinceMetaSeq),
+      env.DB.prepare(
+        `SELECT category_id, enc_meta, is_deleted, updated_at, meta_seq
+         FROM categories WHERE meta_seq > ?1 ORDER BY meta_seq ASC${limit}`,
+      ).bind(sinceMetaSeq),
+      env.DB.prepare(
+        `SELECT ha.alert_key, s.source_id, s.name AS source_name, ha.severity, ha.first_fired_at, ha.last_notified_at
+         FROM health_alerts ha
+         JOIN sources s ON s.source_no = ha.source_no
+         WHERE ha.resolved_at IS NULL`,
+      ),
+      ...(includeStorage ? archiveStatusQueries(env, now) : []),
+      ...(minTsFilter > 0 ? [env.DB.prepare(
+        "SELECT COALESCE(MAX(batch_seq), 0) AS max_seq FROM ingest_batches",
+      )] : []),
+    ]);
+  const batchRows = windows as D1Result<BatchWindow>;
 
-  const hasMoreBatches = batchRows.results.length > 100;
-  const pageBatches = hasMoreBatches ? batchRows.results.slice(0, 100) : batchRows.results;
+  // Older clients cannot resume within a batch. New clients commit the
+  // continuation key atomically with each local page.
+  // The first pull also reads the quota ledger. Keep that request small.
+  const requested = u.searchParams.get("page_records");
+  const pageSize = includeStorage || requested === "5" ? 5 : requested === "10" ? 10 : 20;
+  const input = u.searchParams.get("cursor")?.match(/^(\d+)-(\d)-(\d+)-([0-9a-f]+)$/);
+  let nextCursor: string | undefined;
+  let hasMoreBatches = batchRows.results.length > 100;
+  let pageBatches = batchRows.results.slice(0, 100);
+  let pendingSeq = 0;
+  if (paged) {
+    const index = pageBatches.findIndex(row => !excludedSourceIds.has(row.source_id));
+    if (index >= 0) {
+      pendingSeq = pageBatches[index].batch_seq;
+      if (index + 1 < pageBatches.length) hasMoreBatches = true;
+      pageBatches = pageBatches.slice(0, index + 1);
+    }
+  }
 
   let latestBatchSeq = sinceBatchSeq;
   if (pageBatches.length === 0 && minTsFilter > 0) {
-    const headRow = await env.DB.prepare(`SELECT COALESCE(MAX(batch_seq), 0) AS max_seq FROM ingest_batches`)
-      .first<{ max_seq: number }>();
+    const headRow = extra[extra.length - 1].results[0] as {max_seq: number};
     if (headRow && headRow.max_seq > latestBatchSeq) {
       latestBatchSeq = headRow.max_seq;
     }
@@ -122,52 +188,91 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     record: unknown;
   }> = [];
 
+  let remainingBytes = 48 * 1024;
   for (const [sourceNo, win] of windowsBySource.entries()) {
-    const [appRes, wsRes, wvRes, dsRes, gapRes] = await env.DB.batch([
-      env.DB.prepare(
-        `SELECT a.record_id, ap.app_tag, ap.browser_tag, ap.enc_ingest_meta, ap.name_priority,
-                at.title_tag, at.enc_title AS enc_window_title,
+    const cursor = paged && input && Number(input[1]) === pendingSeq && Number(input[2]) < 5
+      && input[4].length <= 2048 && hexToBytes(input[4]) ? input : null;
+    const afterKind = cursor ? Number(cursor[2]) : -1;
+    const stmt = (kind: number, prefix: string, clock: string, sql: string) => {
+      const params: unknown[] = [sourceNo, win.min_ts, win.max_ts];
+      if (paged) {
+        if (kind === afterKind && cursor) {
+          sql += ` AND (${prefix}${clock},${prefix}record_id) > (?4,?5)`;
+          params.push(Number(cursor[3]), hexToBytes(cursor[4]));
+        }
+        sql += ` ORDER BY ${prefix}${clock},${prefix}record_id LIMIT ${kind < afterKind ? 0 : pageSize + 1}`;
+      }
+      return env.DB.prepare(sql).bind(...params);
+    };
+    const pages = await env.DB.batch<Record<string,unknown>>([
+      stmt(0, "a.", "start_at",
+        `SELECT a.record_id, ap.app_tag, ap.browser_tag, hex(ap.enc_ingest_meta) AS enc_ingest_meta, ap.name_priority,
+                at.title_tag, hex(at.enc_title) AS enc_window_title,
                 a.start_at, a.end_at, a.quality, a.is_continued
          FROM app_sessions a
          JOIN apps ap ON ap.app_id = a.app_id
          LEFT JOIN app_titles at ON at.title_id = a.title_id
          WHERE a.source_no = ?1 AND a.start_at >= ?2 AND a.start_at <= ?3`,
-      ).bind(sourceNo, win.min_ts, win.max_ts),
-      env.DB.prepare(
-        `SELECT ws.record_id, wp.url_tag, wp.domain_tag, wp.enc_url,
-                COALESCE(ws.enc_title, wp.enc_title) AS enc_title,
+      ),
+      stmt(1, "ws.", "start_at",
+        `SELECT ws.record_id, wp.url_tag, wp.domain_tag, hex(wp.enc_url) AS enc_url,
+                hex(COALESCE(ws.enc_title, wp.enc_title)) AS enc_title,
                 ws.start_at, ws.end_at, ws.quality, ws.is_continued
          FROM web_sessions ws
          JOIN web_pages wp ON wp.page_id = ws.page_id
          WHERE ws.source_no = ?1 AND ws.start_at >= ?2 AND ws.start_at <= ?3`,
-      ).bind(sourceNo, win.min_ts, win.max_ts),
-      env.DB.prepare(
-        `SELECT wv.record_id, wp.url_tag, wp.domain_tag, wp.enc_url,
-                COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
+      ),
+      stmt(2, "wv.", "visited_at",
+        `SELECT wv.record_id, wp.url_tag, wp.domain_tag, hex(wp.enc_url) AS enc_url,
+                hex(COALESCE(wv.enc_title, wp.enc_title)) AS enc_title,
                 wv.visited_at, wv.origin_kind, wv.origin_visit_id
          FROM web_visits wv
          JOIN web_pages wp ON wp.page_id = wv.page_id
          WHERE wv.source_no = ?1 AND wv.visited_at >= ?2 AND wv.visited_at <= ?3`,
-      ).bind(sourceNo, win.min_ts, win.max_ts),
-      env.DB.prepare(
+      ),
+      stmt(3, "", "start_at",
         `SELECT record_id, state_kind, state, start_at, end_at, quality, is_continued
          FROM device_states
          WHERE source_no = ?1 AND start_at >= ?2 AND start_at <= ?3`,
-      ).bind(sourceNo, win.min_ts, win.max_ts),
-      env.DB.prepare(
+      ),
+      stmt(4, "", "start_at",
         `SELECT record_id, stream_kind, reason, start_at, end_at, quality, is_continued
          FROM collection_gaps
          WHERE source_no = ?1 AND start_at >= ?2 AND start_at <= ?3`,
-      ).bind(sourceNo, win.min_ts, win.max_ts),
+      ),
     ]);
 
+    if (paged) {
+      let used = 0;
+      let last = "";
+      for (const [kind, page] of pages.entries()) {
+        if (nextCursor) { page.results = []; continue; }
+        const keep: Record<string,unknown>[] = [];
+        for (const row of page.results) {
+          const bytes = wireEstimate(row);
+          if (used >= pageSize || (used > 0 && remainingBytes < bytes)) {
+            nextCursor = last;
+            hasMoreBatches = true;
+            latestBatchSeq = sinceBatchSeq;
+            break;
+          }
+          keep.push(row);
+          remainingBytes -= bytes;
+          used++;
+          last = [pendingSeq, kind, row.visited_at ?? row.start_at,
+            bytesToHex(blobToBytes(row.record_id)!)].join("-");
+        }
+        page.results = keep;
+      }
+    }
+    const [appRes, wsRes, wvRes, dsRes, gapRes] = pages;
     for (const r of appRes.results as Record<string, unknown>[]) {
       const appTag = blobToBytes(r.app_tag);
       if (!appTag) continue;
       const btag = blobToBytes(r.browser_tag);
-      const encIngMeta = blobToBytes(r.enc_ingest_meta);
+      const encIngMeta = unpack(r.enc_ingest_meta);
       const ttag = blobToBytes(r.title_tag);
-      const encWt = blobToBytes(r.enc_window_title);
+      const encWt = unpack(r.enc_window_title);
       records.push({
         source_id: win.source_id,
         os: win.os,
@@ -192,9 +297,9 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     for (const r of wsRes.results as Record<string, unknown>[]) {
       const utag = blobToBytes(r.url_tag);
       const dtag = blobToBytes(r.domain_tag);
-      const encUrl = blobToBytes(r.enc_url);
+      const encUrl = unpack(r.enc_url);
       if (!utag || !dtag || !encUrl) continue;
-      const encTitle = blobToBytes(r.enc_title);
+      const encTitle = unpack(r.enc_title);
       records.push({
         source_id: win.source_id,
         os: win.os,
@@ -218,9 +323,9 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     for (const r of wvRes.results as Record<string, unknown>[]) {
       const utag = blobToBytes(r.url_tag);
       const dtag = blobToBytes(r.domain_tag);
-      const encUrl = blobToBytes(r.enc_url);
+      const encUrl = unpack(r.enc_url);
       if (!utag || !dtag || !encUrl) continue;
-      const encTitle = blobToBytes(r.enc_title);
+      const encTitle = unpack(r.enc_title);
       records.push({
         source_id: win.source_id,
         os: win.os,
@@ -265,29 +370,26 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     }
   }
 
-  const [appsMetaRes, domainsMetaRes, categoriesMetaRes, alertsRes] =
-    await env.DB.batch([
-      env.DB.prepare(
-        `SELECT app_tag, browser_tag, enc_ingest_meta, enc_user_meta, name_priority, enc_name_meta, name_updated_at,
-                enc_icon_meta, icon_updated_at, category_source, updated_at, meta_seq
-         FROM apps WHERE meta_seq > ?1 ORDER BY meta_seq ASC`,
-      ).bind(sinceMetaSeq),
-      env.DB.prepare(
-        `SELECT domain_tag, enc_user_meta, category_source, updated_at, meta_seq
-         FROM domains WHERE meta_seq > ?1 ORDER BY meta_seq ASC`,
-      ).bind(sinceMetaSeq),
-      env.DB.prepare(
-        `SELECT category_id, enc_meta, is_deleted, updated_at, meta_seq
-         FROM categories WHERE meta_seq > ?1 ORDER BY meta_seq ASC`,
-      ).bind(sinceMetaSeq),
-      env.DB.prepare(
-        `SELECT ha.alert_key, s.source_id, s.name AS source_name, ha.severity, ha.first_fired_at, ha.last_notified_at
-         FROM health_alerts ha
-         JOIN sources s ON s.source_no = ha.source_no
-         WHERE ha.resolved_at IS NULL`,
-      ),
-    ]);
-
+  if (paged) {
+    // Sequence numbers are allocated globally. Truncate the merged prefix,
+    // never advance one table past an unsent row from another table.
+    const groups = [appsMetaRes, domainsMetaRes, categoriesMetaRes];
+    const merged = groups.flatMap(g => g.results as Record<string,unknown>[])
+      .sort((a,b) => Number(a.meta_seq) - Number(b.meta_seq));
+    let through = sinceMetaSeq;
+    for (const [index, row] of merged.entries()) {
+      const bytes = wireEstimate(row);
+      if (index >= 4 || (remainingBytes < bytes && (index || records.length))) {
+        hasMoreBatches = true;
+        break;
+      }
+      remainingBytes -= bytes;
+      through = Number(row.meta_seq);
+    }
+    for (const group of groups) {
+      group.results = group.results.filter(r => Number((r as {meta_seq:number}).meta_seq) <= through);
+    }
+  }
   let latestMetaSeq = sinceMetaSeq;
   const appsMeta = (appsMetaRes.results as Record<string, unknown>[]).flatMap((r) => {
     const atag = blobToBytes(r.app_tag);
@@ -295,10 +397,10 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
     const seq = Number(r.meta_seq ?? 0);
     latestMetaSeq = Math.max(latestMetaSeq, seq);
     const btag = blobToBytes(r.browser_tag);
-    const encIng = blobToBytes(r.enc_ingest_meta);
+    const encIng = unpack(r.enc_ingest_meta);
     const encUsr = blobToBytes(r.enc_user_meta);
     const encName = blobToBytes(r.enc_name_meta);
-    const encIcon = blobToBytes(r.enc_icon_meta);
+    const encIcon = unpack(r.enc_icon_meta);
     return [
       {
         app_tag: bytesToHex(atag),
@@ -352,6 +454,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
 
   const payload: Record<string, unknown> = {
     latest_batch_seq: latestBatchSeq,
+    pull_cursor: nextCursor,
     has_more_batches: hasMoreBatches,
     latest_meta_seq: latestMetaSeq,
     records,
@@ -362,7 +465,7 @@ export async function handleSyncPull(req: Request, env: Env): Promise<Response> 
   };
 
   if (includeStorage) {
-    payload.cloud_storage = await getArchiveStatus(env);
+    payload.cloud_storage = archiveStatusFromResults(env, now, extra);
   }
 
   return jsonResponse(payload);
@@ -420,6 +523,8 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
     });
   }
 
+  const budget = await reserveWrites(env, Date.now(), totalSeqNeeded * 10 + 1, "optional");
+  if (budget instanceof Response) return budget;
   let nextSeq = await allocateMetaSequenceBlock(env.DB, totalSeqNeeded);
   const stmts: D1PreparedStatement[] = [];
   let appliedCount = 0;
@@ -541,8 +646,9 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
   }
 
   if (stmts.length > 0) {
-    await env.DB.batch(stmts);
+    budget.count(await env.DB.batch(stmts));
   }
+  await budget.settle(1);
 
   return jsonResponse({
     ok: true,
@@ -590,9 +696,9 @@ function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): Encrypt
   for (const r of rows) {
     const utag = blobToBytes(r.url_tag);
     const dtag = blobToBytes(r.domain_tag);
-    const encUrl = blobToBytes(r.enc_url);
+    const encUrl = unpack(r.enc_url);
     if (!utag || !dtag || !encUrl) continue;
-    const encTitle = blobToBytes(r.enc_title);
+    const encTitle = unpack(r.enc_title);
     out.push({
       record_id: decodeIdBlob(r.record_id),
       source_id: String(r.source_id),
@@ -615,8 +721,8 @@ function decodeD1AppTitleRows(
   for (const r of rows) {
     const atag = blobToBytes(r.app_tag);
     const ttag = blobToBytes(r.title_tag);
-    const encWt = blobToBytes(r.enc_window_title);
-    const encIngMeta = blobToBytes(r.enc_ingest_meta);
+    const encWt = unpack(r.enc_window_title);
+    const encIngMeta = unpack(r.enc_ingest_meta);
     if (!atag || ((!ttag || !encWt) && (r.os !== "android" || !encIngMeta))) continue;
     const sAt = Number(r.start_at);
     const eAt = Number(r.end_at);

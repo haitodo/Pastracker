@@ -446,7 +446,23 @@ internal fun AndroidSettingsScreen(
                     }
                 }
 
-                if (cpuObj != null) {
+                val storage = cfUsageJson?.optJSONObject("cloud_storage")
+                val profile = cpuObj?.optJSONObject("profile") ?: storage?.optJSONObject("cpu_profile")
+                if (profile != null) {
+                    Text("Workers CPU・直近24時間（上限10 ms/回）", fontSize = 12.sp, color = colors.textPrimary)
+                    for (kind in listOf("http", "cron")) {
+                        val window = profile.optJSONObject(kind) ?: continue
+                        val label = if (kind == "http") "HTTP" else "定期実行"
+                        val times = listOf("50", "95", "99").joinToString(" / ") {
+                            "P$it ${"%.1f".format(window.optDouble("p${it}_ms"))}"
+                        }
+                        Text("$label ${window.optLong("requests")}回・超過エラー ${window.optLong("exceeded")}件\n$times ms",
+                            fontFamily = SansFont, fontSize = 11.sp, color = colors.textMuted)
+                    }
+                    storage?.optInt("batch_records")?.takeIf { it > 0 }?.let {
+                        Text("履歴送信の目安　最大${it}件/回", fontSize = 11.sp, color = colors.textMuted)
+                    }
+                } else if (cpuObj != null) {
                     Text(
                         "Workers CPU: P50 ${"%.2f".format(cpuObj.optDouble("cpu_p50_ms", 0.0))} ms / P99 ${"%.2f".format(cpuObj.optDouble("cpu_p99_ms", 0.0))} ms (上限 10.0 ms)",
                         fontFamily = SansFont,

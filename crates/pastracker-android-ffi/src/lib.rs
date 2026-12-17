@@ -1140,6 +1140,18 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativePrepa
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeCpuRetry(
+    mut env: JNIEnv, _class: JClass, db_path: JString, batch_id: JString, response: JString,
+) {
+    let path = read_jstr(&mut env, &db_path);
+    let bid = read_jstr(&mut env, &batch_id);
+    let reply = read_jstr(&mut env, &response);
+    if let Ok(store) = LocalStore::open(&path) {
+        pastracker_core::sync::cpu_retry(&store, &bid, &reply);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApplySyncAck(
     mut env: JNIEnv,
     _class: JClass,
@@ -1290,6 +1302,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
     base_url: JString,
     exclude_source_id: JString,
     replay_icons: jboolean,
+    include_storage: jboolean,
 ) -> jstring {
     let path = read_jstr(&mut env, &db_path);
     let base = read_jstr(&mut env, &base_url);
@@ -1301,8 +1314,14 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         return to_jstring(&mut env, "");
     }
     let now_ms = Utc::now().timestamp_millis();
-    let out = SansIoSync::build_pull_url_with_opts(&store, &base, excl.as_deref(), now_ms, true)
-        .unwrap_or_default();
+    let out = SansIoSync::build_pull_url_with_opts(
+        &store,
+        &base,
+        excl.as_deref(),
+        now_ms,
+        include_storage != 0,
+    )
+    .unwrap_or_default();
     to_jstring(&mut env, &out)
 }
 
@@ -1666,8 +1685,8 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeApply
     let cfg = load_monitor_config(&store, has_api_token != 0);
     let cloud_storage = load_cached_cloud_storage(&store);
     match parse_graphql_usage_response(&resp, &cfg, now_ms, None, cloud_storage) {
-        Ok(report) => {
-            save_cached_usage_report(&store, &report, now_ms);
+        Ok(mut report) => {
+            save_cached_usage_report(&store, &mut report, now_ms);
             let json = serde_json::to_string(&report).unwrap_or_default();
             to_jstring(&mut env, &json)
         }

@@ -8,6 +8,8 @@
     "deploy": "wrangler deploy",
     "migrate:local": "wrangler d1 migrations apply pastracker-db --local",
     "test": "vitest run",
+    "test:worker": "wrangler deploy --dry-run --outdir .wrangler/bounded-test && node scripts/test-bounded-sync.cjs",
+    "cpu:watch": "node scripts/cpu-watch.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

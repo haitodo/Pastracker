@@ -1,8 +1,9 @@
-import { type Env, formatYmUtc } from "./types";
+import { DAY_MS, type Env, formatYmUtc } from "./types";
+import { quotaState, type QuotaState } from "./write_budget";
 
 export const DEFAULT_R2_FREE_HARD_CAP_BYTES = 9_000_000_000; // 9.0 GB (90% of 10 GB Free Tier)
 export const DEFAULT_R2_FREE_MONTHLY_PUT_CAP = 900_000; // 90% of 1,000,000 Class A Free Tier
-export const DEFAULT_D1_AUTO_SHRINK_BYTES = 425_000_000; // 85% of 500 MB Free Tier
+export const DEFAULT_D1_AUTO_SHRINK_BYTES = 400_000_000;
 export const CRITICAL_D1_AUTO_SHRINK_BYTES = 465_000_000; // 93% of 500 MB Free Tier
 
 export interface R2GuardSnapshot {
@@ -14,6 +15,10 @@ export interface R2GuardSnapshot {
   oldest_day: string | null;
   newest_day: string | null;
   monthly_puts: number;
+  guarded_bytes: number;
+  guarded_puts: number;
+  account_gets: number;
+  analytics_stale: boolean;
   cap_reached: boolean;
   cap_reason: string | null;
 }
@@ -51,6 +56,7 @@ export function computeEffectiveHotRetentionDays(
   env: Env,
   d1SizeBytes: number,
   overrideRetentionDays?: number,
+  growthPerDay = 0,
 ): number {
   const base =
     overrideRetentionDays !== undefined
@@ -62,13 +68,13 @@ export function computeEffectiveHotRetentionDays(
   if (overrideRetentionDays !== undefined) {
     return Math.max(0, Math.floor(overrideRetentionDays));
   }
-  const warnThreshold = resolveD1AutoShrinkBytes(env);
-  if (d1SizeBytes >= CRITICAL_D1_AUTO_SHRINK_BYTES) {
-    return Math.min(base, 30);
-  }
-  if (d1SizeBytes >= warnThreshold) {
-    return Math.min(base, 60);
-  }
+  // Look ahead two days, but only act on a daily sample, not a single upload.
+  const size = d1SizeBytes + Math.max(0, growthPerDay) * 2;
+  if (size >= 480_000_000) return Math.min(base, 3);
+  if (size >= CRITICAL_D1_AUTO_SHRINK_BYTES) return Math.min(base, 7);
+  if (size >= 450_000_000) return Math.min(base, 14);
+  if (size >= 425_000_000) return Math.min(base, 30);
+  if (size >= resolveD1AutoShrinkBytes(env)) return Math.min(base, 60);
   return base;
 }
 
@@ -79,14 +85,20 @@ export function computeEffectiveHotRetentionDays(
 export async function loadR2GuardSnapshot(
   env: Env,
   nowMs = Date.now(),
+  state?: QuotaState,
 ): Promise<R2GuardSnapshot> {
-  const hardCapBytes = resolveR2HardCapBytes(env);
-  const monthlyPutCap = resolveR2MonthlyPutCap(env);
-  const currentYm = formatYmUtc(nowMs);
-  const [yStr, mStr] = currentYm.split("-");
-  const monthStartMs = Date.UTC(Number(yStr), Number(mStr) - 1, 1, 0, 0, 0, 0);
+  const q = state ?? await quotaState(env.DB);
+  const [active, month] = await env.DB.batch(r2UsageQueries(env, nowMs));
+  return r2GuardFromResults(env, nowMs, q, active, month);
+}
 
-  const [activeRes, monthRes] = await env.DB.batch([
+function startOfMonth(now: number) {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+}
+
+export function r2UsageQueries(env: Env, nowMs: number) {
+  return [
     env.DB.prepare(
       `SELECT COUNT(*) AS cnt,
               COALESCE(SUM(record_count), 0) AS total_records,
@@ -100,9 +112,17 @@ export async function loadR2GuardSnapshot(
       `SELECT COUNT(*) AS month_puts
        FROM archive_manifests
        WHERE created_at >= ?1`,
-    ).bind(monthStartMs),
-  ]);
+    ).bind(startOfMonth(nowMs)),
+  ];
+}
 
+export function r2GuardFromResults(
+  env: Env, nowMs: number, q: QuotaState, activeRes: D1Result, monthRes: D1Result,
+): R2GuardSnapshot {
+  const hardCapBytes = resolveR2HardCapBytes(env);
+  const monthlyPutCap = resolveR2MonthlyPutCap(env);
+  const currentYm = formatYmUtc(nowMs);
+  const monthStartMs = startOfMonth(nowMs);
   const active = (activeRes.results[0] as
     | {
         cnt: number;
@@ -120,13 +140,25 @@ export async function loadR2GuardSnapshot(
   };
   const monthRow = monthRes.results[0] as { month_puts?: number } | undefined;
   const activeBytes = Number(active.total_bytes ?? 0);
-  const monthlyPuts = Number(monthRow?.month_puts ?? 0);
+  const monthlyPuts = Math.max(Number(monthRow?.month_puts ?? 0),
+    q.put_month === currentYm ? q.put_attempts : 0);
 
+  const configured = Boolean(env.CF_ANALYTICS_TOKEN || env.CF_ACCOUNT_ID);
+  const stale = configured && (!q.analytics_at || nowMs - q.analytics_at > DAY_MS / 3);
+  const sameMonth = configured && q.analytics_at >= monthStartMs;
+  // Keep other buckets' usage and include local writes made since the sample.
+  const guardedBytes = activeBytes + (configured ? Math.max(0, q.account_bytes - q.reference_bytes) : 0);
+  const guardedPuts = monthlyPuts + (sameMonth ? Math.max(0, q.account_puts - q.reference_puts) : 0);
+  const accountGets = sameMonth ? q.account_gets : 0;
   let capReason: string | null = null;
-  if (activeBytes >= hardCapBytes) {
-    capReason = `R2 無料枠保護キャップ到達 (${activeBytes} / ${hardCapBytes} bytes)`;
-  } else if (monthlyPuts >= monthlyPutCap) {
-    capReason = `R2 月次書込キャップ到達 (${monthlyPuts} / ${monthlyPutCap} puts)`;
+  if (guardedBytes >= hardCapBytes) {
+    capReason = `R2 容量の保護上限 (${guardedBytes} / ${hardCapBytes} bytes)`;
+  } else if (guardedPuts >= monthlyPutCap) {
+    capReason = `R2 書き込みの保護上限 (${guardedPuts} / ${monthlyPutCap} 回)`;
+  } else if (accountGets >= 9_000_000) {
+    capReason = "R2 読み取りの保護上限";
+  } else if (stale) {
+    capReason = "R2 のアカウント使用量を確認できないため退避を保留";
   }
 
   return {
@@ -138,6 +170,10 @@ export async function loadR2GuardSnapshot(
     oldest_day: active.oldest_day ?? null,
     newest_day: active.newest_day ?? null,
     monthly_puts: monthlyPuts,
+    guarded_bytes: guardedBytes,
+    guarded_puts: guardedPuts,
+    account_gets: accountGets,
+    analytics_stale: stale,
     cap_reached: capReason !== null,
     cap_reason: capReason,
   };

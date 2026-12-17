@@ -456,6 +456,8 @@ pub struct IngestBatchResponse {
     pub icons_accepted_count: usize,
     pub rejected: Vec<RejectedRecordInfo>,
     #[serde(default)]
+    pub batch_records: Option<usize>,
+    #[serde(default)]
     pub next_sync_after_ms: i64,
 }
 

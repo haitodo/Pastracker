@@ -11,6 +11,7 @@ import {
   idbAssignBatch,
   idbFinalizeBatch,
   idbGetKv,
+  idbAssignedBatch,
   idbListPending,
   idbLoadHistoryState,
   idbPendingCount,
@@ -52,6 +53,7 @@ interface ExtensionSettings {
   pause_started_at: number | null;
   pause_until: number | null;
   last_sync_at: number | null;
+  quota_hold?: { endpoint: string; until: number };
   last_error: string | null;
 }
 
@@ -156,6 +158,7 @@ async function loadSettings(): Promise<ExtensionSettings> {
     pause_started_at: cur?.pause_started_at ?? null,
     pause_until: cur?.pause_until ?? null,
     last_sync_at: cur?.last_sync_at ?? null,
+    quota_hold: cur?.quota_hold,
     last_error: cur?.last_error ?? null,
   };
   if (!cur?.source_id || cur.connection_mode !== mode) {
@@ -1023,26 +1026,34 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
       return { synced: 0, error: null };
     }
 
+    if (settings.quota_hold?.endpoint === baseUrl && settings.quota_hold.until > nowMs) {
+      return { synced: 0, error: "D1の書き込み保護中です。履歴は端末に保持しています" };
+    }
     const syncMode = totalPending > 500 ? "backfill" : "normal";
-    const maxPerBatch = syncMode === "backfill" ? 250 : 500;
+    const hint = await idbGetKv<{ endpoint: string; limit: number; until: number; hold: boolean }>("cpu_hint");
+    const validHint = hint?.endpoint === baseUrl && hint.until > nowMs && hint.until <= nowMs + 3_600_000;
+    let holding = validHint && hint.hold;
+    let limit = validHint ? hint.limit : 5;
+    let retried = false;
     const ingestUrl = `${baseUrl}/v1/ingest`;
     const browserFamily = detectBrowserFamily();
     const browserTag = browserFamily ? keyring.browserTagHex(browserFamily) : undefined;
     let totalSynced = 0;
 
     for (let page = 0; page < 10; page++) {
-      const pending = await idbListPending(maxPerBatch);
+      const assigned = await idbAssignedBatch();
+      const maxPerBatch = syncMode === "backfill" ? Math.min(10, limit) : limit;
+      const pending = assigned.length ? assigned : await idbListPending(maxPerBatch);
       if (pending.length === 0) break;
 
       const seenWebIndex = new Set<string>();
       const seenUrlTags = new Set<string>();
-      const existingBid = pending.find((r) => r.assigned_batch_id)?.assigned_batch_id;
+      const existingBid = assigned[0]?.assigned_batch_id;
       const batchId = existingBid ?? crypto.randomUUID();
       let encRecords: EncryptedIngestRecord[] = [];
 
       if (existingBid) {
-        const batchRows = pending.filter((r) => r.assigned_batch_id === batchId);
-        encRecords = batchRows.map((r) =>
+        encRecords = assigned.map((r) =>
           encryptPendingPayload(keyring, r.payload, browserFamily, seenWebIndex, seenUrlTags),
         );
       } else {
@@ -1057,7 +1068,7 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
             seenUrlTags,
           );
           const itemLen = JSON.stringify(enc).length;
-          if (encRecords.length > 0 && approxBytes + itemLen > MAX_BATCH_BYTES) {
+          if (encRecords.length > 0 && approxBytes + itemLen + 2 > 32 * 1024) {
             break;
           }
           approxBytes += itemLen + 2;
@@ -1099,8 +1110,32 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
         }),
       });
 
+      if (!retried && resp.status >= 500 && /\b1102\b/.test(await resp.text())) {
+        retried = holding = true;
+        limit = 5;
+        await idbSetKv("cpu_hint", { endpoint: baseUrl, limit, hold: true, until: stepNow + 3_600_000 });
+        const check = await fetch(`${ingestUrl}/check`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${settings.ingest_token.trim()}`,
+          },
+          body: JSON.stringify({ batch_id: batchId }),
+        });
+        if (check.ok && (await check.json())?.uncommitted_batch === batchId) {
+          await idbAssignBatch(null, pending.slice(0, encRecords.length).map(r => r.record_id));
+        }
+        continue;
+      }
       if (!resp.ok) {
         settings.last_error = `HTTP ${resp.status}`;
+        if (resp.status === 429) {
+          const reply = await resp.json().catch(() => null) as { error: string; retry_at: number } | null;
+          if (reply?.error === "D1_WRITE_BUDGET" && reply.retry_at > stepNow && reply.retry_at <= stepNow + 86_400_000) {
+            settings.quota_hold = { endpoint: baseUrl, until: reply.retry_at };
+            settings.last_error = "D1の書き込み保護中です。履歴は端末に保持しています";
+          }
+        }
         await saveSettings(settings);
         await updateBadge(settings);
         return { synced: totalSynced, error: settings.last_error };
@@ -1109,11 +1144,13 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
       const ack = (await resp.json()) as {
         batch_id: string;
         status: string;
+        batch_records?: number;
         accepted_count: number;
         rejected: Array<{ record_id: string; code: string; message: string }>;
       };
       if (
         ack.batch_id !== batchId ||
+        ack.accepted_count + (ack.rejected?.length ?? 0) !== encRecords.length ||
         (ack.status !== "committed" && ack.status !== "already_committed")
       ) {
         return { synced: totalSynced, error: "サーバーからの応答が不正です" };
@@ -1121,6 +1158,10 @@ async function syncPendingToCloud(): Promise<{ synced: number; error: string | n
 
       await idbFinalizeBatch(batchId, ack.rejected ?? []);
       totalSynced += ack.accepted_count;
+      if (!holding) {
+        limit = ack.batch_records && [5, 10, 20, 40].includes(ack.batch_records) ? ack.batch_records : 20;
+        await idbSetKv("cpu_hint", { endpoint: baseUrl, limit, hold: false, until: stepNow + 300_000 });
+      }
 
       if (syncMode === "backfill") {
         await new Promise((r) => setTimeout(r, 200));

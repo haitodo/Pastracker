@@ -473,9 +473,10 @@ export async function handleArchiveRun(req: Request, env: Env): Promise<Response
   };
   const summary = await archiveColdPartitions(
     env,
-    body.now_ms ?? Date.now(),
-    body.hot_retention_days,
-    body.max_days ?? 10,
+    Date.now(),
+    typeof body.hot_retention_days === "number" ? body.hot_retention_days : undefined,
+    body.max_days ?? 2,
+    typeof body.now_ms === "number" ? body.now_ms : undefined,
   );
   return jsonResponse(summary);
 }

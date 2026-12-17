@@ -316,7 +316,18 @@ export interface LocalSystemStatus {
   startup?: StartupStatus;
 }
 
+interface CpuWindow {
+  requests: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  exceeded: number;
+}
+type CpuProfile = { http: CpuWindow | null; cron: CpuWindow | null };
+
 export interface CloudArchiveStatus {
+  cpu_profile?: CpuProfile | null;
+  batch_records?: number | null;
   r2_enabled: boolean;
   hot_retention_days: number;
   d1_size_bytes?: number;
@@ -340,6 +351,7 @@ export interface CloudArchiveStatus {
 }
 
 export interface CloudArchiveRunResult {
+  deferred_reason?: string | null;
   r2_enabled: boolean;
   hot_retention_days: number;
   archived_partitions: number;
@@ -514,6 +526,7 @@ export interface CloudflareQuotaMetric {
 
 export interface CfWorkersCpuMetric {
   script_name: string | null;
+  profile?: CpuProfile | null;
   cpu_p50_ms: number;
   cpu_p99_ms: number;
   cpu_limit_ms: number;
@@ -547,7 +560,19 @@ export interface CfQuotaAlert {
   message: string;
 }
 
+export interface QuotaOverview {
+  level: CfQuotaStatusLevel | "unknown";
+  compact: string;
+  message: string;
+  capacity_bytes: number | null;
+  writes: number | null;
+  measured_at: number | null;
+  expires_at: number | null;
+  details: [string, string][];
+}
+
 export interface CloudflareUsageReport {
+  overview: QuotaOverview;
   source: "graphql" | "worker_ledger_only" | "unconfigured" | string;
   configured: boolean;
   account_id_masked?: string | null;

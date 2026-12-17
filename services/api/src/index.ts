@@ -12,7 +12,7 @@ import {
   handleRevokeDevice,
 } from "./admin";
 import { authenticateBearer } from "./auth";
-import { runHealthCheckCron } from "./cron";
+import { runScheduledMaintenance } from "./cron";
 import { handleIngest } from "./ingest";
 import {
   handleApproveInviteSession,
@@ -26,7 +26,7 @@ import {
   handleSubmitPairingRequest,
 } from "./pairing";
 import { handleSearchHistory, handleSyncPull, handleSyncPushMeta } from "./sync";
-import { type Env, jsonResponse } from "./types";
+import { type Env, encodeIdBlob, jsonResponse } from "./types";
 
 function normalizeApiPath(pathname: string): string {
   if (pathname.startsWith("/v2/")) {
@@ -45,7 +45,9 @@ export default {
       return jsonResponse({
         ok: true,
         service: "pastracker-api",
-        version: "3.3",
+        version: "3.5",
+        bounded_sync: true,
+        quota_guard: true,
         e2ee: true,
         pairing: true,
         pairing_two_step: true,
@@ -66,9 +68,21 @@ export default {
     }
 
     // ---- Write-only Zero-Knowledge Collector Ingest Plane (pst_ing_*) ----
-    if (method === "POST" && path === "/v1/ingest") {
+    if (method === "POST" && (path === "/v1/ingest" || path === "/v1/ingest/check")) {
       const auth = await authenticateBearer(req, env, "ingest");
       if (!auth) return jsonResponse({ error: "UNAUTHORIZED" }, 401);
+      if (path === "/v1/ingest/check") {
+        // A CPU interruption may have occurred after the transaction committed.
+        // Never tell a client to reassign IDs on an uncertain or partial result.
+        const body = await req.json<{batch_id?: string}>().catch(() => null);
+        const id = body?.batch_id;
+        if (!id || typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id)) {
+          return jsonResponse({error:"INVALID_BATCH_ID"}, 400);
+        }
+        const committed = await env.DB.prepare("SELECT 1 FROM ingest_batches WHERE batch_id=?1")
+          .bind(encodeIdBlob(id)).first();
+        return jsonResponse({uncommitted_batch: committed ? null : id});
+      }
       return handleIngest(req, env, auth);
     }
 
@@ -154,6 +168,6 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    await runHealthCheckCron(env, Date.now());
+    await runScheduledMaintenance(env, Date.now(), _controller.scheduledTime);
   },
 };

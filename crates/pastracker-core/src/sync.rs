@@ -23,11 +23,56 @@ use crate::models::{
 use crate::presets::detect_browser_family;
 use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_with_app_names};
 
-pub const MAX_BATCH_RECORDS_NORMAL: usize = 500;
-pub const MAX_BATCH_RECORDS_BACKFILL: usize = 250;
-pub const MAX_BATCH_JSON_BYTES: usize = 256 * 1024;
-pub const MAX_ICON_BATCH_COUNT: usize = 12;
-pub const MAX_ICON_BATCH_JSON_BYTES: usize = 128 * 1024;
+pub const MAX_BATCH_RECORDS_NORMAL: usize = 20;
+pub const MAX_BATCH_RECORDS_BACKFILL: usize = 10;
+pub const MAX_BATCH_JSON_BYTES: usize = 32 * 1024;
+pub const MAX_ICON_BATCH_COUNT: usize = 3;
+pub const MAX_ICON_BATCH_JSON_BYTES: usize = 30 * 1024;
+
+fn record_limit(store: &LocalStore, mode: &str) -> usize {
+    let now = chrono::Utc::now().timestamp_millis();
+    let held = store
+        .get_kv("cpu_hold")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|t| t > now && t <= now + 3_600_000);
+    if held {
+        return 5;
+    }
+    // A cold request pays for initialization. Ramp up only after a recent ACK.
+    let limit = store
+        .get_kv("cpu_batch")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<(i64, usize)>(&v).ok())
+        .filter(|(t, _)| (0..300_000).contains(&now.saturating_sub(*t)))
+        .map(|(_, n)| n.clamp(5, 40))
+        .unwrap_or(5);
+    if mode == "backfill" {
+        limit.min(MAX_BATCH_RECORDS_BACKFILL)
+    } else {
+        limit
+    }
+}
+
+fn remember_batch_limit(store: &LocalStore, now: i64, hint: Option<usize>) {
+    let n = hint.unwrap_or(MAX_BATCH_RECORDS_NORMAL);
+    if matches!(n, 5 | 10 | 20 | 40) {
+        let _ = store.set_kv("cpu_batch", &format!("[{now},{n}]"));
+    }
+}
+
+/// A timeout or an ambiguous response must never clear an assignment.
+pub fn cpu_retry(store: &LocalStore, batch: &str, reply: &str) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    let _ = store.set_kv("cpu_hold", &(now + 3_600_000).to_string());
+    if !batch.is_empty() && serde_json::from_str::<serde_json::Value>(reply).ok()
+        .is_some_and(|v| v["uncommitted_batch"].as_str() == Some(batch)) {
+        return store.retry_uncommitted_batch(batch).is_ok();
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedHttpRequest {
@@ -78,6 +123,8 @@ pub struct PreparedMetaPush {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncPullDelta {
+    #[serde(default)]
+    pub pull_cursor: Option<String>,
     pub latest_batch_seq: i64,
     #[serde(default)]
     pub has_more_batches: bool,
@@ -145,6 +192,7 @@ pub struct DecryptedDomainMetaDelta {
 
 #[derive(Debug, Clone)]
 pub struct DecryptedPullDelta {
+    pub pull_cursor: Option<String>,
     pub latest_batch_seq: i64,
     pub has_more_batches: bool,
     pub latest_meta_seq: i64,
@@ -579,11 +627,7 @@ impl SansIoSync {
         sync_mode: &str,
         coverage: Vec<CoverageUpdate>,
     ) -> Result<Option<PreparedHttpRequest>, String> {
-        let max_records = if sync_mode == "backfill" {
-            MAX_BATCH_RECORDS_BACKFILL
-        } else {
-            MAX_BATCH_RECORDS_NORMAL
-        };
+        let max_records = record_limit(store, sync_mode);
 
         let mut seen_web_index = HashSet::new();
         let mut seen_title_tags = HashSet::new();
@@ -660,7 +704,7 @@ impl SansIoSync {
             };
             let bid = new_batch_id();
             let mut bounded: Vec<EncryptedIngestRecord> = Vec::with_capacity(pending.len());
-            let mut approx_bytes = 512usize;
+            let mut approx_bytes = 1024usize;
             let mut assigned_ids: Vec<String> = Vec::new();
             for rec in pending {
                 let mut enc_rec = Self::encrypt_ingest_record(
@@ -788,6 +832,7 @@ impl SansIoSync {
         store
             .finalize_committed_batch(expected_batch_id, &resp.rejected, now_ms)
             .map_err(|e| format!("finalize_committed_batch: {e}"))?;
+        remember_batch_limit(store, now_ms, resp.batch_records);
 
         Ok(resp)
     }
@@ -899,8 +944,7 @@ impl SansIoSync {
         Ok(0)
     }
 
-    /// Coalesce up to 4 sources (`windows_os` + local `browser_ext` profiles) into a single
-    /// `POST /v2/ingest` (`batches: [...]`) request so sync consumes 1 Worker invocation per cycle.
+    /// Coalesce sources only while the Worker has sufficient CPU headroom.
     pub fn prepare_multi_ingest_batch(
         store: &LocalStore,
         keyring: &E2eeKeyring,
@@ -909,11 +953,24 @@ impl SansIoSync {
         sync_mode: &str,
         host_coverage: Vec<CoverageUpdate>,
     ) -> Result<Option<PreparedMultiHttpRequest>, String> {
-        let max_per_source = if sync_mode == "backfill" {
-            MAX_BATCH_RECORDS_BACKFILL
-        } else {
-            MAX_BATCH_RECORDS_NORMAL
-        };
+        Self::prepare_multi_ingest_batch_with_opts(
+            store, keyring, host_source_id, host_os, sync_mode, host_coverage, false,
+        )
+    }
+
+    pub fn prepare_multi_ingest_batch_with_opts(
+        store: &LocalStore,
+        keyring: &E2eeKeyring,
+        host_source_id: &str,
+        host_os: &str,
+        sync_mode: &str,
+        host_coverage: Vec<CoverageUpdate>,
+        suspending: bool,
+    ) -> Result<Option<PreparedMultiHttpRequest>, String> {
+        let max_per_source = record_limit(store, sync_mode);
+        // Each source has its own D1 transaction, even with one record.
+        // Suspend has only one HTTP opportunity before the system sleeps.
+        let separate = !suspending && max_per_source <= 10;
 
         let strip_dups = |rec: &mut EncryptedIngestRecord,
                           seen_app: &mut HashSet<(String, i32)>,
@@ -962,10 +1019,16 @@ impl SansIoSync {
             Vec<EncryptedIngestRecord>,
             i64,
         )> = Vec::new();
-        let mut total_approx_bytes = 256usize;
+        let mut total_approx_bytes = 2048usize;
+        let mut remaining = max_per_source;
 
         if !inflights.is_empty() {
             for (bid, sid, opt_bf, plain_recs) in inflights {
+                // A retry preserves the exact original payload. Split only between IDs.
+                if !source_chunks.is_empty() && (separate || plain_recs.len() > remaining) {
+                    break;
+                }
+                remaining = remaining.saturating_sub(plain_recs.len());
                 let mut seen_web_index = HashSet::new();
                 let mut seen_title_tags = HashSet::new();
                 let mut seen_app_meta = HashSet::new();
@@ -1000,8 +1063,12 @@ impl SansIoSync {
                 .take_unassigned_pending_multi_source(host_source_id, 4, max_per_source)
                 .map_err(|e| format!("take_unassigned_pending_multi_source: {e}"))?;
 
+            let pending_sources: HashSet<_> = pending_by_src.iter()
+                .map(|(sid, _, _)| sid.clone())
+                .collect();
             for (sid, opt_bf, pending) in pending_by_src {
-                if !source_chunks.is_empty() && total_approx_bytes >= MAX_BATCH_JSON_BYTES {
+                if remaining == 0 || (!source_chunks.is_empty() &&
+                    (separate || total_approx_bytes >= MAX_BATCH_JSON_BYTES || pending.len() > remaining)) {
                     break;
                 }
                 let mut seen_web_index = HashSet::new();
@@ -1013,7 +1080,7 @@ impl SansIoSync {
                 let mut assigned_ids = Vec::with_capacity(pending.len());
                 let mut max_rec_ts = 0i64;
 
-                for rec in pending {
+                for rec in pending.into_iter().take(remaining) {
                     let rec_ts = ingest_record_end_ts(&rec);
                     let mut enc_rec = Self::encrypt_ingest_record(
                         keyring,
@@ -1047,6 +1114,7 @@ impl SansIoSync {
                     store
                         .assign_batch_id(&bid, &assigned_ids)
                         .map_err(|e| format!("assign_batch_id: {e}"))?;
+                    remaining -= bounded.len();
                     source_chunks.push((bid, sid, opt_bf, bounded, max_rec_ts));
                 }
             }
@@ -1089,10 +1157,12 @@ impl SansIoSync {
                 let mut candidates: Vec<_> = latest_by_family.into_values().collect();
                 candidates.sort_by(|a, b| b.last_through_at.cmp(&a.last_through_at));
                 for src in candidates {
-                    if source_chunks.len() >= MAX_MULTI_INGEST_BATCHES {
+                    if source_chunks.len() >= MAX_MULTI_INGEST_BATCHES
+                        || (separate && !source_chunks.is_empty())
+                    {
                         break;
                     }
-                    if included_sids.contains(&src.source_id) {
+                    if included_sids.contains(&src.source_id) || pending_sources.contains(&src.source_id) {
                         continue;
                     }
                     if src.last_through_at <= 0
@@ -1256,6 +1326,7 @@ impl SansIoSync {
             store
                 .finalize_committed_batch(&exp.batch_id, &got.rejected, now_ms)
                 .map_err(|e| format!("finalize_committed_batch: {e}"))?;
+            remember_batch_limit(store, now_ms, got.batch_records);
             if let Some(through_at) = exp.browser_coverage_through_at {
                 if through_at > 0 {
                     let _ = store.mark_browser_cloud_covered(&exp.source_id, through_at);
@@ -1287,7 +1358,7 @@ impl SansIoSync {
         let mut mutation_keys = Vec::with_capacity(rows.len());
         let mut synced_icons: Vec<(String, String)> = Vec::new();
 
-        for r in rows {
+        for r in rows.into_iter().take(20) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&r.payload_json) {
                 match r.entity_kind.as_str() {
                     "category" => {
@@ -1595,6 +1666,17 @@ impl SansIoSync {
             "{}/v1/sync/pull?since_batch_seq={since_batch}&since_meta_seq={since_meta}",
             base_url.trim_end_matches('/')
         );
+        url.push_str("&paged=1");
+        let limit = record_limit(store, "normal");
+        if limit < MAX_BATCH_RECORDS_NORMAL {
+            url.push_str(&format!("&page_records={limit}"));
+        }
+        if let Some(cursor) = store.get_kv("pull_cursor").ok().flatten()
+            .filter(|c| !c.is_empty() && c.len() < 2200 && c.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        {
+            url.push_str("&cursor=");
+            url.push_str(&cursor);
+        }
         // Fast cold-start catchup: local SQLite cache only retains 30 days, so skip >31-day batches!
         if since_batch == 0 && now_ms > 31 * 86_400_000 {
             let min_ts = now_ms - 31 * 86_400_000;
@@ -1770,6 +1852,7 @@ impl SansIoSync {
         }
 
         let dec_delta = DecryptedPullDelta {
+            pull_cursor: raw_delta.pull_cursor,
             latest_batch_seq: raw_delta.latest_batch_seq,
             has_more_batches: raw_delta.has_more_batches,
             latest_meta_seq: raw_delta.latest_meta_seq,
@@ -1784,8 +1867,10 @@ impl SansIoSync {
             .apply_decrypted_remote_delta(&dec_delta, now_ms)
             .map_err(|e| format!("apply_decrypted_remote_delta: {e}"))?;
 
-        if let Some(ref cs) = raw_delta.cloud_storage {
-            save_cached_cloud_storage(store, cs);
+        if let Some(mut cs) = raw_delta.cloud_storage {
+            cs.measured_at.get_or_insert(now_ms);
+            remember_batch_limit(store, now_ms, cs.batch_records);
+            save_cached_cloud_storage(store, &cs);
         }
 
         Ok(AppliedPullSummary {

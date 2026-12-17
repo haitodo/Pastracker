@@ -18,9 +18,14 @@ migrations_dir = "migrations"
 binding = "ARCHIVE_BUCKET"
 bucket_name = "pastracker-archive"
 
+# Optional read-only account usage via wrangler secret put CF_ACCOUNT_ID and
+# wrangler secret put CF_ANALYTICS_TOKEN. Configure both or neither.
+# Hourly analytics, separate health and archive ticks, one segment per resume.
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
 BACKFILL_PACE_MS = "10000"
 HOT_RETENTION_DAYS = "90"
+# Set this to the actual script name if it differs from the default.
+# CF_WORKER_SCRIPT_NAME = "pastracker-api"

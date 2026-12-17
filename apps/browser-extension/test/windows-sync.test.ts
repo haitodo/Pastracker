@@ -418,6 +418,38 @@ describe("Windows browser integration", () => {
     expect(await idbPendingCount()).toBe(0);
   });
 
+  it("confirms an interrupted cloud batch before splitting and retries a lost ACK intact", async () => {
+    for (const confirmed of [true, false]) {
+      const app = await startWorker({ ...cloud, connection_mode: "cloud_only" });
+      await app.event("install");
+      await idbPutPending(Array.from({ length: 28 }, (_, i) => visit(i)));
+      const calls: number[] = [];
+      let failedId = "";
+      let checked = false;
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        const data = JSON.parse(init.body as string);
+        if (url.endsWith("/check")) {
+          checked = data.batch_id === failedId;
+          return Response.json({ uncommitted_batch: confirmed ? failedId : null });
+        }
+        calls.push(data.records.length);
+        if (calls.length === 2) {
+          failedId = data.batch_id;
+          return new Response("Error 1102", { status: 503 });
+        }
+        if (calls.length === 3) expect(data.batch_id !== failedId).toBe(confirmed);
+        return Response.json({
+          batch_id: data.batch_id, batch_records: 20, accepted_count: data.records.length,
+          status: data.batch_id === failedId ? "already_committed" : "committed",
+        });
+      });
+      expect(await app.message("SYNC_NOW")).toMatchObject({ via: "cloud", synced: 28 });
+      expect(checked).toBe(true);
+      expect(calls).toEqual(confirmed ? [5, 20, 5, 5, 5, 5, 3] : [5, 20, 20, 3]);
+      expect(await idbPendingCount()).toBe(0);
+    }
+  });
+
   it("respects standalone cloud mode and immediately connects when switched to Windows", async () => {
     const app = await startWorker({ ...cloud, connection_mode: "cloud_only" });
     await app.event("install");

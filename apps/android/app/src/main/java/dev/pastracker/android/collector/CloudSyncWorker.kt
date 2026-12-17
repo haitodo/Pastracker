@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -39,12 +40,13 @@ class CloudSyncWorker(
         if (um != null && !um.isUserUnlocked) return Result.retry()
 
         val res = withContext(Dispatchers.IO) { syncAutomatically(applicationContext) }
-        return if (res.ok || res.skipped) Result.success() else Result.retry()
+        return if (res.ok || res.skipped || res.deferred) Result.success() else Result.retry()
     }
 
     data class SyncSummary(
         val ok: Boolean,
         val skipped: Boolean = false,
+        val deferred: Boolean = false,
         val pushedRecords: Int = 0,
         val pushedMeta: Int = 0,
         val pulledRecords: Int = 0,
@@ -55,6 +57,8 @@ class CloudSyncWorker(
         private val syncLock = ReentrantLock()
         private val autoRevision = MutableStateFlow(0)
         internal val automaticUpdates = autoRevision.asStateFlow()
+        private val quotaRevision = MutableStateFlow(0)
+        internal val quotaUpdates = quotaRevision.asStateFlow()
 
         const val SECRET_E2EE_MASTER_KEY = "e2ee_master_key"
         const val SECRET_CF_ANALYTICS_TOKEN = "cf_analytics_token"
@@ -162,9 +166,12 @@ class CloudSyncWorker(
                     .apply()
             }
             // Even a partial pull can commit new rows. Don't wait for diagnostics
-            // before notifying visible screens, or probe them after a failed auto sync.
+            // before notifying visible screens. Budget holds still need up-to-date diagnostics.
             if (automatic) autoRevision.update { it + 1 }
-            if (summary.ok || !automatic) runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
+            if (summary.ok || !automatic || summary.deferred) runCatching {
+                fetchCloudflareUsageReport(context, forceRefresh = false)
+                quotaRevision.update { it + 1 }
+            }
             return summary
         }
 
@@ -183,10 +190,35 @@ class CloudSyncWorker(
             val dbPath = PastrackerApplication.dbPath(context)
             val sourceId = PastrackerApplication.sourceId(context)
             UsageCollectWorker.backfillIcons(context, dbPath, sourceId)
+            val holds = context.getSharedPreferences("pastracker_quota", Context.MODE_PRIVATE)
+            // Read an existing sample only. Do not contact Analytics before a sync.
+            val usage = runCatching { getCachedCloudflareUsageReport(context) }.getOrNull()
+            val dailyReset = usage?.optLong("next_daily_reset_at") ?: 0L
+            val metrics = usage?.optJSONArray("metrics")
+            val writes = (0 until (metrics?.length() ?: 0)).asSequence()
+                .mapNotNull { metrics?.optJSONObject(it) }
+                .firstOrNull { it.optString("id") == "d1_rows_written" }
+                ?.optLong("account_used") ?: 0L
+            fun checkWrite(kind: String, response: Response? = null) {
+                if (response?.isSuccessful == true) return
+                val now = System.currentTimeMillis()
+                if (response?.code == 429) {
+                    val reply = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                    val until = reply?.optLong("retry_at") ?: 0L
+                    if (reply?.optString("error") == "D1_WRITE_BUDGET" &&
+                        until in (now + 1)..(now + 86_400_000L)
+                    ) {
+                        holds.edit().putString(kind, baseUrl).putLong("${kind}_until", until).apply()
+                    }
+                }
+                val retryAt = if (holds.getString(kind, null) == baseUrl) holds.getLong("${kind}_until", 0) else 0
+                if (holdUpload(now, retryAt, dailyReset, writes, kind == "logs")) throw WriteDeferred()
+            }
             val summary = runSyncPhases(
                 ingestToken, appSyncToken,
                 pushLogs = { token ->
-                    for (page in 0 until 15) {
+                    var retriedCpu = false
+                    for (page in 0 until 80) {
                         val nowMs = System.currentTimeMillis()
                         val preparedJson = NativeBridge.nativePrepareSyncBatchJson(dbPath, sourceId, masterKey, nowMs)
                             ?: error("ログの送信準備に失敗しました")
@@ -197,6 +229,7 @@ class CloudSyncWorker(
                         val recordCount = prepared.getInt("record_count")
                         val bodyJson = prepared.getString("body_json")
 
+                        checkWrite("logs")
                         val req = Request.Builder()
                             .url("$baseUrl/v1/ingest")
                             .header("Authorization", "Bearer $token")
@@ -204,6 +237,20 @@ class CloudSyncWorker(
                             .build()
 
                         httpClient.newCall(req).execute().use { resp ->
+                            checkWrite("logs", resp)
+                            if (!retriedCpu && resp.code >= 500 && resp.peekBody(65536L).string().contains("1102")) {
+                                retriedCpu = true
+                                val probe = req.newBuilder().url("$baseUrl/v1/ingest/check")
+                                    .post(JSONObject().put("batch_id", batchId).toString().toRequestBody(JSON_MEDIA))
+                                    .build()
+                                val result = runCatching {
+                                    httpClient.newCall(probe).execute().use { reply ->
+                                        if (reply.isSuccessful) reply.body?.string().orEmpty() else ""
+                                    }
+                                }.getOrDefault("")
+                                NativeBridge.nativeCpuRetry(dbPath, batchId, result)
+                                return@use
+                            }
                             check(resp.isSuccessful) { "HTTP ${resp.code}" }
                             val respText = resp.body?.string() ?: error("応答が空です")
                             val ackOk = NativeBridge.nativeApplySyncAck(
@@ -219,7 +266,8 @@ class CloudSyncWorker(
                             val rejected = ack.getJSONArray("rejected").length()
                             rejectedRecords += rejected
                         }
-                        if (page == 14) {
+                        if (writes >= 95_000 && System.currentTimeMillis() < dailyReset) break
+                        if (page == 79) {
                             val status = JSONObject(NativeBridge.nativeGetSyncStatusJson(dbPath))
                             val remaining = status.getInt("pending_log_count")
                             check(remaining == 0) { "送信待ちが残っています。残り ${remaining}件" }
@@ -242,7 +290,9 @@ class CloudSyncWorker(
                             .build()
 
                         val marked = runCatching {
+                            checkWrite("meta")
                             httpClient.newCall(iconReq).execute().use { resp ->
+                                checkWrite("meta", resp)
                                 if (!resp.isSuccessful) return@use 0
                                 val respText = resp.body?.string().orEmpty()
                                 NativeBridge.nativeApplyIconIngestAck(
@@ -252,7 +302,7 @@ class CloudSyncWorker(
                                     respText,
                                 )
                             }
-                        }.getOrDefault(0)
+                        }.getOrElse { if (it is WriteDeferred) throw it else 0 }
                         if (marked <= 0) break
                     }
                 },
@@ -275,7 +325,9 @@ class CloudSyncWorker(
                             .post(bodyJson.toRequestBody(JSON_MEDIA))
                             .build()
 
+                        checkWrite("meta")
                         val applied = httpClient.newCall(metaReq).execute().use { resp ->
+                            checkWrite("meta", resp)
                             check(resp.isSuccessful) { "HTTP ${resp.code}" }
                             val respText = resp.body?.string().orEmpty()
                             NativeBridge.nativeApplyMetaPushAckWithIcons(dbPath, keysJson, iconsJson, respText)
@@ -283,12 +335,16 @@ class CloudSyncWorker(
                         check(applied >= 0) { "設定の ACK 検証失敗" }
                         if (applied == 0) break
                         pushedMeta += count
-                        if (iconsArr.length() == 0) break
+                        if (iconsArr.length() == 0 && count < 20) break
                     }
                 },
                 pull = { token ->
-                    for (page in 0 until 10) {
-                        val pullUrl = NativeBridge.nativeBuildPullUrl(dbPath, baseUrl, sourceId, replayIcons && page == 0)
+                    for (page in 0 until 80) {
+                        val pullUrl = NativeBridge.nativeBuildPullUrl(
+                            dbPath, baseUrl, sourceId,
+                            replayIcons = replayIcons && page == 0,
+                            includeStorage = page == 0,
+                        )
                         check(pullUrl.isNotEmpty()) { "受信の準備に失敗しました" }
                         val pullReq = Request.Builder()
                             .url(pullUrl)
@@ -314,7 +370,7 @@ class CloudSyncWorker(
                             summary.getBoolean("has_more_batches")
                         }
                         if (!hasMore) break
-                        check(page < 9) { "未受信のログがあります。次の同期で続きを受信します" }
+                        check(page < 79) { "未受信のログがあります。次の同期で続きを受信します" }
                     }
                 },
             )

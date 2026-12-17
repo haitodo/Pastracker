@@ -169,7 +169,23 @@ export async function idbListPending(limit = 500): Promise<PendingLogRow[]> {
   });
 }
 
-export async function idbAssignBatch(batchId: string, recordIds: string[]): Promise<void> {
+// Retry the entire original request even if the current page limit is smaller.
+export async function idbAssignedBatch(): Promise<PendingLogRow[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("pending_logs", "readonly");
+    const index = tx.objectStore("pending_logs").index("by_batch");
+    const first = index.openKeyCursor();
+    first.onsuccess = () => {
+      if (!first.result) return resolve([]);
+      const req = index.getAll(first.result.key);
+      req.onsuccess = () => resolve(req.result);
+    };
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+export async function idbAssignBatch(batchId: string | null, recordIds: string[]): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction("pending_logs", "readwrite");

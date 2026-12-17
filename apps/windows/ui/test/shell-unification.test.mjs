@@ -26,6 +26,7 @@ test("integrated titlebar replaces PT logo and hosts shared cross-tab controls, 
   assert.match(appHtml, /class="titlebar-tab-title">タイムライン</);
   assert.match(appHtml, /aria-label="対象デバイス".*すべて.*Win.*Android/s);
   assert.match(appHtml, /class="titlebar-live-pill"[^>]*aria-label="一時停止メニュー"/);
+  assert.match(appHtml, /class="quota-trigger"[^>]*aria-expanded="false"[^>]*aria-label="無料枠 /);
   assert.match(appHtml, /aria-label="今すぐ同期"/);
   assert.match(appHtml, /aria-label="最小化"/);
   assert.match(appHtml, /aria-label="最大化"/);

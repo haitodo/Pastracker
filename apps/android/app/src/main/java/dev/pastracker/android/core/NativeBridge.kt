@@ -204,6 +204,7 @@ object NativeBridge {
         nowMs: Long,
     ): String?
 
+    external fun nativeCpuRetry(dbPath: String, batchId: String, response: String)
     external fun nativeApplySyncAck(
         dbPath: String,
         batchId: String,
@@ -245,6 +246,7 @@ object NativeBridge {
         baseUrl: String,
         excludeSourceId: String?,
         replayIcons: Boolean,
+        includeStorage: Boolean,
     ): String
 
     external fun nativeApplyPullDelta(

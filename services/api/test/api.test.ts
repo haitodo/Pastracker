@@ -2,7 +2,13 @@ import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { E2eeKeyring } from "@pastracker/privacy-engine";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { refreshAccountUsage } from "../src/account_usage";
+import { nextBatch } from "../src/cpu";
+import { archiveSchedule, runScheduledMaintenance } from "../src/cron";
+import { computeEffectiveHotRetentionDays, loadR2GuardSnapshot } from "../src/quota_guard";
+import { archiveColdPartitions, getArchiveStatus } from "../src/r2_archive";
+import { quotaState, reserveWrites, writesToday } from "../src/write_budget";
 import { clearAuthCache } from "../src/auth";
 import { runHealthCheckCron } from "../src/cron";
 import worker from "../src/index";
@@ -39,6 +45,10 @@ function createSqliteD1(sqlInit: string): { db: D1Database; raw: DatabaseSync } 
       async all<T = unknown>(): Promise<D1Result<T>> {
         const s = raw.prepare(sql);
         const trimmed = sql.trimStart().toUpperCase();
+        if (trimmed.includes(" RETURNING ")) {
+          const rows = s.all(...(bound as never[])) as T[];
+          return { results: rows, success: true, meta: { changes: rows.length } as D1Meta };
+        }
         if (trimmed.startsWith("SELECT") || trimmed.startsWith("PRAGMA")) {
           const rows = s.all(...(bound as never[])) as T[];
           return { results: rows, success: true, meta: {} as D1Meta };
@@ -236,6 +246,268 @@ function dumpAllD1ContentAsString(raw: DatabaseSync): string {
   }
   return chunks.join("\n");
 }
+
+describe("Free-tier guard and archive integrity", () => {
+  const day = 86_400_000;
+  const now = Math.floor(Date.now() / day) * day + 11 * 3600_000;
+  const old = now - 130 * day;
+
+  async function fixture() {
+    const ctx = await setupEnv();
+    const post = (path: string, token: string, payload: unknown) =>
+      worker.fetch(new Request("https://test/v1/" + path, {
+        method: "POST", headers: { authorization: "Bearer " + token },
+        body: JSON.stringify(payload),
+      }), ctx.env);
+    const source = await post("admin/sources", ctx.appToken, {
+      device_id: "phone-dev", device_name: "Phone", name: "Phone", os: "android",
+      device_type: "mobile", source_id: "phone-src", source_type: "android_usage",
+    });
+    const { token_once } = await source.json() as { token_once: string };
+    const send = (id: string, end = old + 1000) => post("ingest", token_once, {
+      schema_version: 3, batch_id: id, source_id: "phone-src",
+      records: [{ kind: "device_state", state_kind: "display", state: "on",
+        record_id: "state", start_at: old, end_at: end }],
+    });
+    expect(await (await send("one")).json()).toMatchObject({ accepted_count: 1 });
+    return { ...ctx, send, post, token_once };
+  }
+
+  it("returns storage and a cold-start head from a single D1 batch with no visible records", async () => {
+    const {env, appToken} = await fixture();
+    const batch = vi.spyOn(env.DB, "batch");
+    const response = await worker.fetch(new Request(
+      "https://test/v1/sync/pull?paged=1&include_storage=1&min_ts=" + Date.now(),
+      {headers: {authorization: "Bearer " + appToken}},
+    ), env);
+    expect(await response.json()).toMatchObject({
+      latest_batch_seq: 1, records: [], has_more_batches: false,
+      cloud_storage: {batch_records: 20, r2_active_manifests: 0, d1_hot_counts: {device_state: 1}},
+    });
+    expect(batch).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumes within a timestamp, commits exact archive slices and safely merges a late retry", async () => {
+    const {env,raw,post,appToken,token_once,r2Objects,send} = await fixture();
+    const batch_id = crypto.randomUUID();
+    const probe = () => post("ingest/check",token_once,{batch_id});
+    expect(await (await probe()).json()).toMatchObject({uncommitted_batch:batch_id});
+    const records = Array.from({length:90}, (_,i) => ({
+      kind:"device_state", state_kind:"display", state:"on", record_id:"event-"+i,
+      start_at:old, end_at:old+1000,
+    }));
+    const added = await post("ingest",token_once,{schema_version:3,batch_id,source_id:"phone-src",records});
+    expect(await added.json()).toMatchObject({accepted_count:90,batch_records:20});
+    expect(await (await probe()).json()).toMatchObject({uncommitted_batch:null});
+    const ids:string[] = [];
+    let cursor = "";
+    for (let page=0;page<5;page++) {
+      const res = await worker.fetch(new Request("https://test/v1/sync/pull?paged=1&since_batch_seq=1&cursor="+cursor,
+        {headers:{authorization:"Bearer "+appToken}}),env);
+      const data = await res.json<any>();
+      expect(data.latest_batch_seq).toBe(page===4 ? 2 : 1);
+      expect(data.has_more_batches).toBe(page!==4);
+      expect(data.records.length).toBeLessThanOrEqual(20);
+      ids.push(...data.records.map((r:any)=>r.record.record_id));
+      cursor = data.pull_cursor ?? "";
+    }
+    expect(ids.length).toBe(91);
+    expect(new Set(ids).size).toBe(91);
+    expect(cursor).toBe("");
+    expect(await archiveColdPartitions(env,now)).toMatchObject({archived_records:64,archived_partitions:1});
+    expect((await getArchiveStatus(env,now)).archive_cursor).toBe(new Date(old).toISOString().slice(0,10));
+    expect(raw.prepare("SELECT COUNT(*) n FROM device_states").get()).toMatchObject({n:27});
+    expect(await archiveColdPartitions(env,now+1000)).toMatchObject({archived_records:27});
+    expect((await getArchiveStatus(env,now+1000)).archive_cursor).toBeNull();
+    await send("updated",old+4000);
+    expect(await archiveColdPartitions(env,now+2000)).toMatchObject({archived_records:1});
+    expect(r2Objects.size).toBe(2);
+    const all = [...r2Objects.values()].flatMap(o=>decodePstaV1(o.bytes));
+    expect(all.length).toBe(91);
+    expect(new Set(all.map(r=>r.record_id)).size).toBe(91);
+    expect(all.find(r=>r.record_id==="state")?.end_at).toBe(old+4000);
+  });
+
+  it("advances metadata only through a shared prefix, even for large icons", async () => {
+    const {env,raw,appToken} = await fixture();
+    for(let i=1; i<=6; i++) {
+      raw.prepare("INSERT INTO apps(app_tag,enc_icon_meta,icon_updated_at,updated_at,meta_seq) VALUES(?,zeroblob(15000),1,1,?)")
+        .run(new Uint8Array(16).fill(i),i*2);
+      raw.prepare("INSERT INTO categories(category_id,enc_meta,is_deleted,updated_at,meta_seq) VALUES(?,zeroblob(80),0,1,?)")
+        .run("c"+i,i*2-1);
+    }
+    let since = 0;
+    const seqs:number[]=[];
+    for(let i=0;i<15;i++) {
+      const response = await worker.fetch(new Request("https://test/v1/sync/pull?paged=1&since_batch_seq=1&since_meta_seq="+since,
+        {headers:{authorization:"Bearer "+appToken}}),env);
+      const text=await response.text();
+      expect(text.length).toBeLessThan(50*1024);
+      const data=JSON.parse(text);
+      seqs.push(...[...data.apps_meta,...data.categories].map(r=>r.meta_seq));
+      expect(data.latest_meta_seq).toBeGreaterThan(since);
+      since=data.latest_meta_seq;
+      if(!data.has_more_batches) break;
+    }
+    expect(seqs.sort((a,b)=>a-b)).toEqual(Array.from({length:12},(_,i)=>i+1));
+  });
+
+  it("uses the cron CPU window independently and checks idle ticks without writing", async () => {
+    const {env,raw} = await fixture();
+    const make = (n:number) => ({requests:100,p50_ms:n/2,p95_ms:n,p99_ms:n,exceeded:0});
+    expect([3,6,9,11].map(n=>nextBatch(make(n),20))).toEqual([40,20,10,10]);
+    expect(nextBatch(make(11),10)).toBe(5);
+    expect(nextBatch(null,5)).toBe(20);
+    raw.exec("UPDATE quota_state SET cpu_high=1");
+    const initial = await quotaState(env.DB);
+    await runScheduledMaintenance(env,now+20*60000);
+    expect(await quotaState(env.DB)).toEqual(initial);
+    raw.exec("UPDATE quota_state SET pending_days=1");
+    await runScheduledMaintenance(env,now+25*60000);
+    expect((await quotaState(env.DB)).pending_days).toBe(0);
+  });
+
+  it("selects the exact thresholds, respects short retention and looks ahead from daily growth", async () => {
+    const { env, raw } = await setupEnv();
+    expect([399,400,425,450,465,480].map(n => computeEffectiveHotRetentionDays(env,n*1e6)))
+      .toEqual([90,60,30,14,7,3]);
+    expect(computeEffectiveHotRetentionDays({...env,HOT_RETENTION_DAYS:"5"},465e6)).toBe(5);
+    expect(archiveSchedule(399e6,400e6)).toEqual({ interval: 6, days: 1 });
+    expect(archiveSchedule(400e6,400e6)).toEqual({ interval: 3, days: 2 });
+    expect(archiveSchedule(450e6,400e6)).toEqual({ interval: 1, days: 2 });
+    raw.exec("UPDATE cloud_storage_state SET d1_size_bytes=380000000");
+    await archiveColdPartitions(env, now-day);
+    raw.exec("UPDATE cloud_storage_state SET d1_size_bytes=420000000");
+    await archiveColdPartitions(env, now);
+    expect(await getArchiveStatus(env, now)).toMatchObject({
+      hot_retention_days: 3, d1_daily_growth_bytes: 40e6, d1_limit_at: now + 2*day,
+    });
+  });
+
+  it("counts occupied UTC days, honors an omitted manual retention and respects monthly PUT reservations", async () => {
+    const {env,raw,post,appToken,r2Objects} = await fixture();
+    const at = Date.now() - 20*day;
+    for (const offset of [0, 1, 5, 5.1]) {
+      raw.prepare("INSERT INTO device_states SELECT source_no,?,randomblob(16),?,state_kind,state,0,0 FROM device_states LIMIT 1")
+        .run(at-offset*day,at-offset*day+1000);
+    }
+    const result = await post("admin/archive/run",appToken,{hot_retention_days:null});
+    expect(await result.json()).toMatchObject({hot_retention_days:90,archived_partitions:1});
+    expect(r2Objects.size).toBe(1);
+    raw.exec("UPDATE cloud_storage_state SET d1_size_bytes=480000000");
+    env.R2_FREE_MONTHLY_PUT_CAP = "1";
+    const status = await archiveColdPartitions(env);
+    expect(status.r2_cap_reached).toBe(true);
+    const n = raw.prepare("SELECT COUNT(DISTINCT start_at/86400000) AS n FROM device_states").get()!.n;
+    expect(await getArchiveStatus(env)).toMatchObject({archive_pending_days:n,r2_guarded_puts:1});
+  });
+
+  it("reserves once across parallel writers, protects maintenance and resets at midnight UTC", async () => {
+    const { env, raw } = await setupEnv();
+    raw.prepare("UPDATE quota_state SET write_day=?,writes=95000").run(Math.floor(now/day));
+    const both = await Promise.all([reserveWrites(env, now, 3000, "logs"),reserveWrites(env, now, 3000, "logs")]);
+    expect(both.filter(b=>b instanceof Response)).toHaveLength(1);
+    const granted = both.find(b=>!(b instanceof Response))!;
+    if (granted instanceof Response) throw new Error("reservation failed");
+    granted.count([{meta:{rows_written: 100}} as D1Result]);
+    await granted.settle();
+    expect(writesToday(await quotaState(env.DB),now)).toBe(95102);
+    expect(await reserveWrites(env,now,1,"maintenance")).toBeInstanceOf(Response);
+    const limited = await reserveWrites(env,now,1,"logs") as Response;
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("Retry-After")).toBe("900");
+    expect(await reserveWrites(env,now+day,1,"logs")).not.toBeInstanceOf(Response);
+    expect(writesToday(await quotaState(env.DB),now+day)).toBe(3);
+  });
+
+  it("acknowledges replays under pressure but holds new writes, leaving pull available", async () => {
+    const {raw, env, send, appToken, post} = await fixture();
+    raw.exec("UPDATE quota_state SET writes=99999");
+    expect(await (await send("one")).json()).toMatchObject({status:"already_committed"});
+    const blocked = await send("two", old+3000);
+    expect(blocked.status).toBe(429);
+    expect(await blocked.json()).toMatchObject({error:"D1_WRITE_BUDGET"});
+    expect((await post("sync/push-meta",appToken,{categories:[{category_id:"work",enc_meta:"test"}]})).status).toBe(429);
+    expect((await worker.fetch(new Request("https://test/v1/sync/pull?include_storage=1",{
+      headers:{authorization:"Bearer "+appToken},
+    }),env)).status).toBe(200);
+    raw.exec("UPDATE quota_state SET write_day=write_day-1");
+    expect(await (await send("two",old+3000)).json()).toMatchObject({status:"committed"});
+  });
+
+  it("rolls back a range delete when an interval is extended during the R2 PUT", async () => {
+    const {env,raw,send,r2Objects} = await fixture();
+    const bucket = env.ARCHIVE_BUCKET!;
+    const put = bucket.put.bind(bucket);
+    bucket.put = (async (key:string, data:Uint8Array) => {
+      const result = await put(key,data);
+      expect((await send("late", old+5000)).status).toBe(200);
+      return result;
+    }) as R2Bucket["put"];
+    await expect(archiveColdPartitions(env,now)).rejects.toThrow("archive_snapshot_changed");
+    expect(raw.prepare("SELECT end_at FROM device_states").get()).toMatchObject({end_at:old+5000});
+    expect(raw.prepare("SELECT COUNT(*) n FROM archive_manifests").get()).toMatchObject({n:0});
+    expect(r2Objects.size).toBe(0);
+    expect((await getArchiveStatus(env,now)).archive_error).toContain("競合");
+    bucket.put = put;
+    await archiveColdPartitions(env,now);
+    expect(await getArchiveStatus(env,now)).toMatchObject({archive_error:null,archive_last_success:now,
+      archive_last_failure:now,archive_pending_days:0});
+  });
+
+  it("does not delete hot rows after same-size corruption or replace a missing previous object", async () => {
+    const {env,raw,send,r2Objects} = await fixture();
+    const bucket = env.ARCHIVE_BUCKET!;
+    const get = bucket.get.bind(bucket);
+    bucket.get = (async (key:string) => {
+      r2Objects.get(key)!.bytes[0] ^= 1;
+      return get(key);
+    }) as R2Bucket["get"];
+    await expect(archiveColdPartitions(env,now)).rejects.toThrow("checksum");
+    expect((await loadR2GuardSnapshot(env,now)).monthly_puts).toBe(1);
+    expect(raw.prepare("SELECT COUNT(*) n FROM device_states").get()).toMatchObject({n:1});
+    bucket.get = get;
+    await archiveColdPartitions(env,now);
+    r2Objects.clear();
+    await send("late",old+2000);
+    await expect(archiveColdPartitions(env,now)).rejects.toThrow("missing archive");
+    expect(raw.prepare("SELECT COUNT(*) n FROM device_states").get()).toMatchObject({n:1});
+    expect(raw.prepare("SELECT COUNT(*) n FROM archive_manifests WHERE status='active'").get()).toMatchObject({n:1});
+  });
+
+  it("includes other buckets, preserves a valid snapshot on GraphQL errors and fails closed when stale", async () => {
+    const {env,raw} = await setupEnv();
+    env.CF_ACCOUNT_ID = "test-account";
+    env.CF_ANALYTICS_TOKEN = "read-only";
+    vi.stubGlobal("fetch", async () => Response.json({data:{viewer:{accounts:[{
+      writes:["first", "second"].map((databaseId, i) => ({
+        dimensions: {databaseId, date: new Date(now).toISOString().slice(0,10)},
+        sum: {rowsWritten: i === 0 ? 86000 : 1000},
+      })),
+      cpu:["fetch","cron"].map(eventType => ({dimensions:{eventType},sum:{requests:50},
+        quantiles:{cpuTimeP50:2200,cpuTimeP95:5400,cpuTimeP99:8500}})),
+      outcomes:[{dimensions:{eventType:"fetch",status:"exceededCpu"},sum:{requests:1}}],
+      storage:[{max:{payloadSize:8_100_000_000,metadataSize:3}}],
+      ops:[{dimensions:{actionType:"ListObjects"},sum:{requests:900_000}},
+        {dimensions:{actionType:"DeleteObject"},sum:{requests:100}}],
+    }]}}}));
+    try {
+      await refreshAccountUsage(env,now);
+      expect(await loadR2GuardSnapshot(env,now)).toMatchObject({cap_reached:true, guarded_puts:900000,
+        guarded_bytes:8100000003,active_stored_bytes:0});
+      expect(writesToday(await quotaState(env.DB),now)).toBe(87001);
+      expect(raw.prepare("SELECT observed_writes FROM quota_state").get()).toMatchObject({observed_writes:87000});
+      expect((await quotaState(env.DB)).cpu_high).toBe(1);
+      expect(await getArchiveStatus(env,now)).toMatchObject({batch_records:5,
+        cpu_profile:{http:{p50_ms:2.2,p95_ms:5.4,p99_ms:8.5,exceeded:1},cron:{exceeded:0}}});
+      vi.stubGlobal("fetch", async () => Response.json({errors:[{message:"denied"}]}));
+      await refreshAccountUsage(env,now+1);
+      expect(await quotaState(env.DB)).toMatchObject({analytics_at:now,analytics_failed:1});
+      raw.exec("UPDATE quota_state SET account_puts=1");
+      expect(await loadR2GuardSnapshot(env,now+9*3600000)).toMatchObject({cap_reached:true,analytics_stale:true});
+    } finally { vi.unstubAllGlobals(); }
+  });
+});
 
 describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tier", () => {
   it("keeps encrypted names and categories on independent clocks", async () => {
@@ -2036,7 +2308,7 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       pairing: boolean;
       pairing_two_step: boolean;
     };
-    expect(healthJson.version).toBe("3.3");
+    expect(healthJson.version).toBe("3.5");
     expect(healthJson.pairing).toBe(true);
     expect(healthJson.pairing_two_step).toBe(true);
 

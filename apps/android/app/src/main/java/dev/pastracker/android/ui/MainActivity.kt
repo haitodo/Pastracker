@@ -396,6 +396,8 @@ private fun PastrackerAndroidApp() {
                                 )
                             }
 
+                            QuotaIndicator(localRevision)
+
                             // Quick Sync button
                             CompactAction(
                                 icon = AppIcon.Refresh,

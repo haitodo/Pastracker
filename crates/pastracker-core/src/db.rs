@@ -651,7 +651,7 @@ impl LocalStore {
                   AND c.local_hash = app_icons.icon_hash)",
                 [],
             )?;
-            for (k, v) in [("last_pull_batch_seq", "0"), ("last_pull_meta_seq", "0")] {
+            for (k, v) in [("last_pull_batch_seq", "0"), ("last_pull_meta_seq", "0"), ("pull_cursor", "")] {
                 tx.execute(
                     "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1915,6 +1915,16 @@ impl LocalStore {
         Ok(out)
     }
 
+    /// Only after the Worker confirms it has no commit for this exact batch.
+    /// Keep every original record and let the next send assign smaller batches.
+    pub fn retry_uncommitted_batch(&self, batch_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE pending_logs SET assigned_batch_id=NULL WHERE assigned_batch_id=?1",
+            [batch_id],
+        )?;
+        Ok(())
+    }
+
     pub fn assign_batch_id(&self, batch_id: &str, record_ids: &[String]) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -2169,6 +2179,7 @@ impl LocalStore {
         // Persist monotonic pull cursors & health alerts snapshot
         tx.execute("DELETE FROM sync_state WHERE key = 'replay_icon_meta'", [])?;
         for (k, v) in [
+            ("pull_cursor", delta.pull_cursor.clone().unwrap_or_default()),
             ("last_pull_batch_seq", delta.latest_batch_seq.to_string()),
             ("last_pull_meta_seq", delta.latest_meta_seq.to_string()),
             ("last_pull_at", now_ms.to_string()),
