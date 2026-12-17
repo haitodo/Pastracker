@@ -251,6 +251,10 @@ Edge / Chrome / Brave / Vivaldi 向けに TypeScript（**`pnpm` 専用**）で�
 
 ### 6.1 ローカル即時読取 ＋ `batch_seq` 時間窓ピンポイント差分 Pull
 
+- Windows は画面の初回表示・トレイからの再表示・最小化からの復元、Android は `MainActivity.onStart` で自動同期を判定する。タブ移動や Windows のフォーカス変更では判定しない。ローカル表示は同期完了を待たない。
+- 自動同期は同一端末の成功後 5 分間、失敗後 1 分間は抑制する。手動同期は待ち時間を適用せず、結果は自動同期と共有する。Windows は SQLite の `sync_state` と DB ごとのファイルロック、Android は端末内の SharedPreferences とプロセス内の排他ロックを使う。
+- Windows のロック時は未送信ログだけを送る。スリープ時には送信成功後 5 分以内でも、未送信ログがあれば短いタイムアウトで `/v2/ingest` に最大 1 回送る。確認できなかったバッチは同じ ID で再送する。これらの送信は受信の待ち時間を更新しない。復帰時は約 15 秒後に通常同期を行う。オフラインの間は 1 分ごとに OS の接続状態を確認し、復帰時の同期自体が失敗した場合は 1 分後に 1 回再試行する。
+
 ```mermaid
 sequenceDiagram
   participant UI as "UI (React / Compose)"
@@ -264,14 +268,14 @@ sequenceDiagram
   LDB-->>CORE: "< 0.5ms"
   CORE-->>UI: "計算済 ViewModel 返却 (合計 < 1.5ms / ネットワーク通信 0B)"
 
-  opt "6h定期Push または 手動Sync"
-    CORE->>API: "POST /v1/ingest (batch_id, records<=500, coverage)"
+  opt "画面表示、定期同期、PC ロック・スリープ・復帰、手動同期"
+    CORE->>API: "POST /v2/ingest (Windows) または /v1/ingest (Android・旧サーバー)"
     API->>D1: "db.batch 冪等コミット (辞書条件UPSERT + マルチバリューINSERT + batch_seq採番)"
     API-->>CORE: "200 OK (batch_id, rejected[], latest_rules_version)"
     CORE->>LDB: "pending_logs削除 (30日ローカル閲覧キャッシュへ昇格)"
   end
 
-  opt "UI起動時クールダウン経過 または 手動Sync時の他端末差分Pull"
+  opt "画面表示、定期同期、PC 復帰、手動同期での差分取得"
     CORE->>API: "GET /v1/sync/pull?since_batch_seq=1042&since_meta_seq=18"
     API->>D1: "ingest_batches (batch_seq > 1042, 他source) の (source_no, min_ts, max_ts) をPKシーク"
     D1-->>API: "新規バッチ差分行 + カテゴリ・アプリ・サイトの設定変更 + ヘルスアラート"

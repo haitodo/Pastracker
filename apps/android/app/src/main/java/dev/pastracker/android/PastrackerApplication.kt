@@ -37,6 +37,7 @@ class PastrackerApplication : Application() {
         fun dbPath(context: Context): String =
             File(context.filesDir, "pastracker.db").absolutePath
 
+        @Synchronized
         fun sourceId(context: Context): String {
             val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             return prefs.getString("android_source_id", null) ?: UUID.randomUUID().toString().also {

@@ -1,18 +1,27 @@
 package dev.pastracker.android.collector
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.UserManager
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import dev.pastracker.android.PastrackerApplication
 import dev.pastracker.android.core.KeystoreVault
 import dev.pastracker.android.core.NativeBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * 6h Sans-I/O Zero-Knowledge E2EE Bidirectional Cloud Sync Worker using Android 17 platform TLS via OkHttp:
@@ -29,8 +38,7 @@ class CloudSyncWorker(
         val um = applicationContext.getSystemService(UserManager::class.java)
         if (um != null && !um.isUserUnlocked) return Result.retry()
 
-        UsageCollectWorker.harvestNow(applicationContext)
-        val res = syncNowDetailed(applicationContext)
+        val res = withContext(Dispatchers.IO) { syncAutomatically(applicationContext) }
         return if (res.ok || res.skipped) Result.success() else Result.retry()
     }
 
@@ -44,6 +52,10 @@ class CloudSyncWorker(
     )
 
     companion object {
+        private val syncLock = ReentrantLock()
+        private val autoRevision = MutableStateFlow(0)
+        internal val automaticUpdates = autoRevision.asStateFlow()
+
         const val SECRET_E2EE_MASTER_KEY = "e2ee_master_key"
         const val SECRET_CF_ANALYTICS_TOKEN = "cf_analytics_token"
         private const val CF_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql"
@@ -56,6 +68,7 @@ class CloudSyncWorker(
                 .build()
         }
 
+        @Synchronized
         fun loadOrInitMasterKey(context: Context): String {
             val existing = KeystoreVault.loadSecret(context, SECRET_E2EE_MASTER_KEY)?.takeIf { it.isNotBlank() }
             if (existing != null) return existing
@@ -66,8 +79,32 @@ class CloudSyncWorker(
 
         fun syncNow(context: Context): Boolean = syncNowDetailed(context).ok
 
-        @Synchronized
-        fun syncNowDetailed(context: Context, replayIcons: Boolean = false): SyncSummary {
+        fun syncNowDetailed(context: Context, replayIcons: Boolean = false): SyncSummary =
+            runSync(context, automatic = false, replayIcons = replayIcons)
+
+        internal fun syncAutomatically(context: Context): SyncSummary =
+            runSync(context, automatic = true, replayIcons = false)
+
+        private fun runSync(context: Context, automatic: Boolean, replayIcons: Boolean): SyncSummary {
+            // All entry points use the same lock. Never queue a second foreground
+            // request behind a running manual sync or WorkManager job.
+            if (automatic) {
+                if (!syncLock.tryLock()) return SyncSummary(false, message = "同期中")
+            } else {
+                syncLock.lock()
+            }
+            return try {
+                syncLocked(context, automatic, replayIcons)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                SyncSummary(false, message = "同期の準備または保存に失敗しました")
+            } finally {
+                syncLock.unlock()
+            }
+        }
+
+        private fun syncLocked(context: Context, automatic: Boolean, replayIcons: Boolean): SyncSummary {
             val prefs = context.getSharedPreferences("pastracker_ce_prefs", Context.MODE_PRIVATE)
             val rawEndpoint = prefs.getString("ingest_endpoint", null)?.takeIf { it.isNotBlank() }
                 ?: return SyncSummary(ok = false, skipped = true, message = "同期先 URL 未設定")
@@ -86,6 +123,58 @@ class CloudSyncWorker(
                 return SyncSummary(ok = false, skipped = true, message = "トークン未設定")
             }
 
+            // A successful write-only sync cannot suppress a newly enabled pull.
+            val target = "$baseUrl|${ingestToken != null}|${appSyncToken != null}"
+            val timing = context.getSharedPreferences("pastracker_sync_timing", Context.MODE_PRIVATE)
+            val sameTarget = timing.getString("target", null) == target
+            if (automatic) {
+                if (sameTarget) {
+                    val decision = autoSyncDecision(
+                        System.currentTimeMillis(),
+                        timing.getLong("success", 0),
+                        timing.getLong("failure", 0),
+                    )
+                    when (decision) {
+                        AutoSyncDecision.FRESH -> return SyncSummary(false, skipped = true, message = "同期済み")
+                        AutoSyncDecision.RETRY_LATER -> return SyncSummary(false, message = "再試行待ち")
+                        AutoSyncDecision.RUN -> Unit
+                    }
+                }
+                val cm = context.getSystemService(ConnectivityManager::class.java)
+                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+                if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+                    return SyncSummary(false, message = "ネットワーク未接続")
+                }
+            }
+
+            var success = false
+            val summary = try {
+                if (automatic) UsageCollectWorker.harvestNow(context)
+                syncConfigured(context, baseUrl, ingestToken, appSyncToken, replayIcons).also {
+                    success = it.ok
+                }
+            } finally {
+                val editor = timing.edit()
+                if (!sameTarget) editor.clear()
+                if (success) editor.remove("failure")
+                editor.putString("target", target)
+                    .putLong(if (success) "success" else "failure", System.currentTimeMillis())
+                    .apply()
+            }
+            // Even a partial pull can commit new rows. Don't wait for diagnostics
+            // before notifying visible screens, or probe them after a failed auto sync.
+            if (automatic) autoRevision.update { it + 1 }
+            if (summary.ok || !automatic) runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
+            return summary
+        }
+
+        private fun syncConfigured(
+            context: Context,
+            baseUrl: String,
+            ingestToken: String?,
+            appSyncToken: String?,
+            replayIcons: Boolean,
+        ): SyncSummary {
             val masterKey = loadOrInitMasterKey(context)
             if (NativeBridge.nativeGetMasterKeyId(masterKey).isEmpty()) {
                 return SyncSummary(ok = false, message = "E2EE マスターキーの形式が不正です")
@@ -231,7 +320,6 @@ class CloudSyncWorker(
             )
 
             AppIconUpdates.invalidate()
-            runCatching { fetchCloudflareUsageReport(context, forceRefresh = false) }
             return summary
         }
 

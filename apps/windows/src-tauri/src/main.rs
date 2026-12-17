@@ -10,10 +10,10 @@ use pastracker_core::LocalStore;
 use pastracker_core::analytics::{logical_date_for_utc, parse_tz};
 use pastracker_core::models::DeviceScope;
 use pastracker_core::timeline_blocks::compute_timeline_day_view;
-use pastracker_win_collector::WindowsCloud;
+use pastracker_win_collector::{SyncReason, WindowsCloud};
 use pastracker_win_collector::icon_extractor::{self, IconCache};
 use pastracker_win_collector::win_events::now_utc_ms;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use ui_process::{ResidentClient, UiHost};
 
 const SYNC_ARG: &str = "--sync-child";
@@ -99,7 +99,19 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.initialization_script(&boot_script);
     }
 
-    let _win = builder.build()?;
+    let window = builder.build()?;
+    let main = window.clone();
+    let minimized = std::sync::atomic::AtomicBool::new(false);
+    window.on_window_event(move |event| {
+        // WM_SIZE reports a zero client area when minimized. A focus change
+        // (Alt+Tab) or a normal resize must not trigger cloud traffic.
+        if let WindowEvent::Resized(size) = event {
+            let hidden = size.width == 0 || size.height == 0;
+            if minimized.swap(hidden, std::sync::atomic::Ordering::Relaxed) && !hidden {
+                main.state::<AppState>().collector.dashboard_shown();
+            }
+        }
+    });
     Ok(())
 }
 
@@ -181,22 +193,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Read;
         let mut start = [0];
         std::io::stdin().read_exact(&mut start)?;
-        if start != [1] {
-            return Err("missing sync request".into());
-        }
+        let reason = SyncReason::from_byte(start[0]).ok_or("missing sync request")?;
         std::thread::spawn(|| {
             let _ = std::io::stdin().read(&mut [0]);
             std::process::exit(0);
         });
-        pastracker_win_collector::run_background_sync(&db_path)?;
+        pastracker_win_collector::run_background_sync(&db_path, reason)?;
         return Ok(());
     }
     #[cfg(windows)]
     if !std::env::args_os().any(|a| a == ui_process::UI_ARG) {
         use std::io::Write;
-        use std::process::{Child, Command, Stdio};
+        use std::process::{Command, Stdio};
         let mut ui = UiHost::default();
-        let mut sync: Option<Child> = None;
+        let updates = ui.updates.clone();
         let exe = std::env::current_exe()?;
         return pastracker_win_collector::win_events::run_resident(
             db_path,
@@ -207,21 +217,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("Pastracker UI: {err}");
                 }
             },
-            move || {
-                if sync
-                    .as_mut()
-                    .is_some_and(|p| matches!(p.try_wait(), Ok(None)))
-                {
-                    return;
-                }
-                if let Ok(mut child) = Command::new(&exe)
+            move |reason| {
+                let Ok(mut child) = Command::new(&exe)
                     .arg(SYNC_ARG)
                     .stdin(Stdio::piped())
                     .spawn()
-                {
-                    let _ = child.stdin.as_mut().unwrap().write_all(&[1]);
-                    sync = Some(child);
+                else {
+                    return false;
+                };
+                // Child::wait would otherwise close stdin, terminating the sync.
+                let mut control = child.stdin.take().unwrap();
+                if control.write_all(&[reason as u8]).is_err() {
+                    drop(control);
+                    let _ = child.wait();
+                    return false;
                 }
+                let success = child.wait().is_ok_and(|status| status.success());
+                if !reason.upload_only() {
+                    updates.synced();
+                }
+                success
             },
         );
     }
@@ -239,6 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             cmd_wait_for_app_names,
+            commands::cmd_dashboard_shown,
             commands::cmd_get_timeline_day_view,
             commands::cmd_get_week_timeline_view,
             commands::cmd_list_categories,

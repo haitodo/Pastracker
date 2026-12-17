@@ -22,6 +22,7 @@ import {
   setPause,
   setWindowTheme,
   triggerSyncNow,
+  watchDashboardSync,
 } from "./api";
 import { refreshSyncedAppIcons } from "./iconCache";
 import { refreshWhileVisible } from "./liveRefresh";
@@ -423,15 +424,26 @@ export function App() {
     return refreshWhileVisible(refreshAfterChange);
   }, [tab, refreshAfterChange]);
 
-  // Automatic sync runs in a separate process. Check its committed cursor
-  // while visible so even an open history row picks up a replacement image.
+  // Refresh immediately on completion. Checking the local cursor on restore
+  // also covers a sync that finished while the WebView was suspended.
   useEffect(() => {
     let lastPull: string | null | undefined;
-    return refreshWhileVisible(async () => {
+    const checkPull = async () => {
       const next = await getLastPullAt();
-      if (lastPull !== undefined && next && next !== lastPull) refreshSyncedAppIcons();
+      if (lastPull !== undefined && next && next !== lastPull) {
+        refreshSyncedAppIcons();
+        void latestRefresh.current();
+      }
       lastPull = next;
-    }, true);
+    };
+    const stopChecking = refreshWhileVisible(checkPull, true);
+    const stopWatching = watchDashboardSync(() => {
+      if (document.visibilityState === "visible") void checkPull();
+    });
+    return () => {
+      stopWatching?.();
+      stopChecking();
+    };
   }, []);
 
   const changeTab = useCallback(
@@ -769,6 +781,7 @@ export function App() {
 
               {tab === "history" && (
                 <WebHistoryView
+                  refreshTrigger={refreshTick}
                   dayCutoffHour={dayCutoffHour}
                   scope={scope}
                   selectedId={selection?.historyItem?.record_id}

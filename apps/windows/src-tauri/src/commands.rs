@@ -731,6 +731,11 @@ pub fn cmd_unregister_native_messaging(
 }
 
 #[tauri::command]
+pub fn cmd_dashboard_shown(state: State<'_, AppState>) {
+    state.collector.dashboard_shown();
+}
+
+#[tauri::command]
 pub async fn cmd_trigger_sync_now(
     state: State<'_, AppState>,
     replay_icons: Option<bool>,

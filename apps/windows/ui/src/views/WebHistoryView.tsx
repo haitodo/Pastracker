@@ -20,6 +20,7 @@ export interface HistoryHeaderSummary {
 }
 
 interface Props {
+  refreshTrigger?: number;
   dayCutoffHour: number;
   scope?: DeviceScope;
   selectedId?: string;
@@ -46,6 +47,7 @@ function pageLabel(url: string): string {
 }
 
 export function WebHistoryView({
+  refreshTrigger = 0,
   dayCutoffHour,
   scope = "all",
   selectedId,
@@ -82,6 +84,7 @@ export function WebHistoryView({
 
   // Local SQLite retains 30 days across all synced devices; only >30d / All-Time needs Cloud D1+R2!
   const useCloud = days === 0 || days > 30;
+  const localRevision = useCloud ? 0 : refreshTrigger;
   // Map the global title-bar device scope onto unified history origin_kind:
   // all -> null, windows -> 0 (PC), android -> 1 (mobile web and Android apps)
   const originKind = scope === "windows" ? 0 : scope === "android" ? 1 : null;
@@ -122,7 +125,7 @@ export function WebHistoryView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, kindFilter, domainFilter, days, originKind, dayCutoffHour, useCloud, immediateSeq]);
+  }, [query, kindFilter, domainFilter, days, originKind, dayCutoffHour, useCloud, immediateSeq, localRevision]);
 
   useEffect(() => {
     onSummaryChangeRef.current?.({

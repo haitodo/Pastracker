@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +89,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        // Opening or returning from the background, never a tab change or recomposition.
+        lifecycleScope.launch(Dispatchers.IO) {
+            CloudSyncWorker.syncAutomatically(applicationContext)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -134,6 +144,10 @@ private fun PastrackerAndroidApp() {
     var historyDays by rememberSaveable { mutableIntStateOf(30) }
 
     var reloadTick by remember { mutableIntStateOf(0) }
+    val automaticRevision by CloudSyncWorker.automaticUpdates.collectAsState()
+    // A committed delta refreshes local results without issuing another remote history search.
+    val localRevision = reloadTick + automaticRevision
+    val historyRevision = if (historyDays in 1..30) localRevision else reloadTick
     var quickSyncing by remember { mutableStateOf(false) }
     var syncNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var showPauseSheet by remember { mutableStateOf(false) }
@@ -187,7 +201,7 @@ private fun PastrackerAndroidApp() {
 
     // Search the freshly collected sessions and package labels, even on the first tab visit.
     var historyReady by remember(tab, showSettings, scope, cutoffHour, reloadTick) { mutableStateOf(false) }
-    LaunchedEffect(tab, showSettings, scope, cutoffHour, appsPeriod, reloadTick) {
+    LaunchedEffect(tab, showSettings, scope, cutoffHour, appsPeriod, localRevision) {
         withContext(Dispatchers.IO) {
             val nowMs = System.currentTimeMillis()
             val dbPath = PastrackerApplication.dbPath(context)
@@ -238,7 +252,7 @@ private fun PastrackerAndroidApp() {
         else -> -1
     }
 
-    LaunchedEffect(historyReady, cutoffHour, webQuery, historyKind, historyDomain, historyDays, historyOriginKind, reloadTick) {
+    LaunchedEffect(historyReady, cutoffHour, webQuery, historyKind, historyDomain, historyDays, historyOriginKind, historyRevision) {
         if (!historyReady) return@LaunchedEffect
         val isCloudSearch = historyDays <= 0 || historyDays > 30
         if (isCloudSearch && webQuery.isNotEmpty()) {
@@ -483,7 +497,7 @@ private fun PastrackerAndroidApp() {
                                 MainTab.Timeline -> AndroidTimelineScreen(
                                     scope = scope,
                                     cutoffHour = cutoffHour,
-                                    reloadTick = reloadTick,
+                                    reloadTick = localRevision,
                                     darkMode = darkMode,
                                     onTodayStatus = { activeSec, paused, startLabel ->
                                         headerActiveSec = activeSec

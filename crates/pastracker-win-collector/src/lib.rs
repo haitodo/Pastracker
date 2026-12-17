@@ -1,4 +1,7 @@
 pub mod app_resolver;
+mod auto_sync;
+pub use auto_sync::SyncReason;
+use auto_sync::Timing;
 mod cloud_sync;
 pub mod credentials;
 pub mod icon_extractor;
@@ -143,7 +146,7 @@ pub struct CloudArchiveRunResult {
 
 /// Called only in the on-demand sync child. Recheck settings after spawning.
 /// No credentials, endpoints or activity records are put on the command line.
-pub fn run_background_sync(db_path: &Path) -> Result<(), String> {
+pub fn run_background_sync(db_path: &Path, reason: SyncReason) -> Result<(), String> {
     let _guard = sync_lock(db_path, false)?;
     let store = LocalStore::open(db_path).map_err(|e| e.to_string())?;
     let Some(endpoint) = win_events::cloud_endpoint(&store) else {
@@ -162,9 +165,36 @@ pub fn run_background_sync(db_path: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    let ingest_tok = load_secret(CRED_INGEST_TOKEN_KEY).ok().flatten();
-    let app_tok = load_secret(CRED_APP_SYNC_TOKEN_KEY).ok().flatten();
-    if ingest_tok.is_none() && app_tok.is_none() {
+    // Recheck under the lock: a manual sync may have finished since launch.
+    let timing = Timing::load(&store);
+    if !timing.allows(&store, reason, now_utc_ms()) {
+        return Ok(());
+    }
+    let ingest_tok = load_secret(CRED_INGEST_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
+    if reason.upload_only() {
+        let Some(token) = ingest_tok else {
+            return Ok(());
+        };
+        let base_url = normalize_cloud_base_url(&endpoint)
+            .ok_or("同期先 URL の形式が正しくありません")?;
+        let (_, keyring) = load_or_init_e2ee_keyring()?;
+        let suspending = reason == SyncReason::Suspend;
+        let mut send = if suspending {
+            winhttp::send_suspend_request
+        } else {
+            winhttp::send_https_request
+        };
+        let result = cloud_sync::upload_records(
+            &store, &source_id, &base_url, &token, &keyring, suspending, &mut send,
+        );
+        timing.finish(&store, now_utc_ms(), false, true, result.is_ok());
+        return result;
+    }
+    let app_tok = load_secret(CRED_APP_SYNC_TOKEN_KEY)?.filter(|t| !t.trim().is_empty());
+    if app_tok.is_none()
+        && (ingest_tok.is_none()
+            || (reason != SyncReason::Wake && timing.upload_recent(now_utc_ms())))
+    {
         return Ok(());
     }
     let (_, keyring) = load_or_init_e2ee_keyring()?;
@@ -196,10 +226,24 @@ fn execute_cloud_sync(
     let icons = store.conn().path().and_then(|p| Path::new(p).parent()).map(|dir| {
         icon_extractor::harvest_windows_icons(store, source_id, dir, now_utc_ms())
     });
+    let timing = Timing::load(store);
     let result = cloud_sync::sync(
-        store, source_id, &base_url, ingest_token, app_sync_token, keyring,
+        store,
+        source_id,
+        &base_url,
+        ingest_token,
+        app_sync_token,
+        keyring,
         &mut winhttp::send_https_request,
-    )?;
+    );
+    timing.finish(
+        store,
+        now_utc_ms(),
+        app_sync_token.is_some(),
+        ingest_token.is_some(),
+        result.is_ok(),
+    );
+    let result = result?;
     if let Some(Err(e)) = icons {
         return Err(format!("履歴は同期しましたが、アイコンを保存できませんでした（{e}）"));
     }
@@ -358,6 +402,10 @@ pub struct WindowsCollectorHandle {
 }
 
 impl WindowsCollectorHandle {
+    pub fn dashboard_shown(&self) {
+        let _ = self.tx.send(CollectorCommand::DashboardShown);
+    }
+
     pub fn settings_changed(&self) {
         let _ = self.tx.send(CollectorCommand::SettingsChanged);
     }

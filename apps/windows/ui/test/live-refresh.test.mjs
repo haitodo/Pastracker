@@ -2,6 +2,49 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "vite";
 
+test("dashboard requests sync once after subscribing and stops observing on close", async (t) => {
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { watchDashboardSync } = await vite.ssrLoadModule("/src/api.ts");
+  const requests = [];
+  const listeners = new Map();
+  let nextId = 0;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      transformCallback(fn) {
+        listeners.set(++nextId, fn);
+        return nextId;
+      },
+      async invoke(cmd, args) {
+        if (cmd === "plugin:event|listen") {
+          assert.equal(args.event, "cloud-sync-finished");
+          return args.handler;
+        }
+        if (cmd === "plugin:event|unlisten") return;
+        requests.push(cmd);
+        for (const listener of listeners.values()) listener({});
+      },
+    },
+    __TAURI_EVENT_PLUGIN_INTERNALS__: {
+      unregisterListener(_name, id) { listeners.delete(id); },
+    },
+  };
+  t.after(() => { delete globalThis.window; });
+  let refreshed = 0;
+  // React StrictMode mounts then disposes the first effect immediately.
+  watchDashboardSync(() => refreshed++)();
+  const close = watchDashboardSync(() => refreshed++);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ["cmd_dashboard_shown"]);
+  assert.equal(refreshed, 1);
+  close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(listeners.size, 0);
+});
+
 test("hidden windows have no live timer and restoring never overlaps a request", async (t) => {
   const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   ApprovalPollResult,
   ApprovalWaitView,
@@ -42,6 +43,23 @@ declare global {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+// Subscribe after the local snapshot has rendered, before asking the resident
+// to sync. Closing/reopening the dashboard never owns or cancels the transfer.
+export function watchDashboardSync(onFinished: () => void) {
+  if (!isTauriRuntime()) return;
+  let disposed = false;
+  const subscription = listen("cloud-sync-finished", () => {
+    if (!disposed) onFinished();
+  }).catch(() => undefined);
+  void subscription.then(() => {
+    if (!disposed) void invoke("cmd_dashboard_shown").catch(() => {});
+  });
+  return () => {
+    disposed = true;
+    void subscription.then((stop) => stop?.());
+  };
 }
 
 export function readBootTimelineSnapshot(): TimelineDayViewModel | null {

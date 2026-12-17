@@ -37,19 +37,56 @@ pub fn send_https_request(
     body: Option<&str>,
 ) -> Result<HttpResponse, String> {
     let raw = send_https_request_bytes(method, full_url, headers, body.map(str::as_bytes))?;
-    Ok(HttpResponse {
+    Ok(text_response(raw))
+}
+
+pub(crate) fn send_suspend_request(
+    method: &str,
+    full_url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<HttpResponse, String> {
+    // Short per-phase timeouts, never a wait in the power notification handler.
+    let raw = request_bytes(
+        method,
+        full_url,
+        headers,
+        body.map(str::as_bytes),
+        [250, 350, 450, 600],
+    )?;
+    Ok(text_response(raw))
+}
+
+fn text_response(raw: HttpBytesResponse) -> HttpResponse {
+    HttpResponse {
         status: raw.status,
         body: String::from_utf8_lossy(&raw.bytes).to_string(),
         etag: raw.etag,
-    })
+    }
 }
 
-#[cfg(windows)]
 pub fn send_https_request_bytes(
     method: &str,
     full_url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+) -> Result<HttpBytesResponse, String> {
+    request_bytes(
+        method,
+        full_url,
+        headers,
+        body,
+        [5_000, 8_000, 15_000, 25_000],
+    )
+}
+
+#[cfg(windows)]
+fn request_bytes(
+    method: &str,
+    full_url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    [resolve, connect, send, receive]: [i32; 4],
 ) -> Result<HttpBytesResponse, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -97,7 +134,7 @@ pub fn send_https_request_bytes(
         }
 
         // Bounded network timeouts so stalled connections never wedge background sync
-        let _ = WinHttpSetTimeouts(session, 5_000, 8_000, 15_000, 25_000);
+        let _ = WinHttpSetTimeouts(session, resolve, connect, send, receive);
 
         let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
         if connect.is_null() {
@@ -217,11 +254,12 @@ pub fn send_https_request_bytes(
 }
 
 #[cfg(not(windows))]
-pub fn send_https_request_bytes(
+fn request_bytes(
     _method: &str,
     _full_url: &str,
     _headers: &[(&str, &str)],
     _body: Option<&[u8]>,
+    _timeouts: [i32; 4],
 ) -> Result<HttpBytesResponse, String> {
     Err("WinHTTP only available on Windows".to_string())
 }

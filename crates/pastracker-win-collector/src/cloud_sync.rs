@@ -39,7 +39,7 @@ pub(super) fn sync(
     };
     let mut errors = Vec::new();
     if let Some(token) = ingest_token.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Err(e) = session.push_records(&format!("Bearer {token}")) {
+        if let Err(e) = session.push_records(&format!("Bearer {token}"), false) {
             errors.push(format!("ログ送信エラー（{e}）"));
         }
         if app_sync_token.is_none_or(|t| t.trim().is_empty())
@@ -72,6 +72,28 @@ pub(super) fn sync(
             result.pulled_records
         ))
     }
+}
+
+// Lock and suspend share the normal encrypted batches and verified ACKs. Do
+// not enumerate icons, send metadata, pull or refresh analytics on this path.
+pub(super) fn upload_records(
+    store: &LocalStore,
+    source_id: &str,
+    base_url: &str,
+    token: &str,
+    keyring: &E2eeKeyring,
+    suspending: bool,
+    send: &mut SendRequest<'_>,
+) -> Result<(), String> {
+    Session {
+        store,
+        source_id,
+        base_url,
+        keyring,
+        send,
+        result: CloudSyncResult::default(),
+    }
+    .push_records(&format!("Bearer {token}"), suspending)
 }
 
 fn checked_body(resp: HttpResponse) -> Result<String, String> {
@@ -117,15 +139,16 @@ impl Session<'_> {
             && health.get("version").is_none()
     }
 
-    fn push_records(&mut self, auth: &str) -> Result<(), String> {
+    fn push_records(&mut self, auth: &str, suspending: bool) -> Result<(), String> {
         let store = self.store;
         let paused = store
             .get_pause_state()
             .map_err(|e| e.to_string())?
             .is_paused;
-        let mode = if store
-            .has_pending_at_least(1_001)
-            .map_err(|e| e.to_string())?
+        let mode = if !suspending
+            && store
+                .has_pending_at_least(1_001)
+                .map_err(|e| e.to_string())?
         {
             "backfill"
         } else {
@@ -156,7 +179,11 @@ impl Session<'_> {
                     break;
                 };
                 let resp = self.post("/v2/ingest", auth, &prepared.body_json)?;
-                if page == 0 && matches!(resp.status, 401 | 404 | 405) && self.legacy_worker() {
+                if !suspending
+                    && page == 0
+                    && matches!(resp.status, 401 | 404 | 405)
+                    && self.legacy_worker()
+                {
                     legacy = true;
                 } else {
                     let ack = SansIoSync::apply_multi_ingest_ack(
@@ -198,6 +225,11 @@ impl Session<'_> {
                 rejected += ack.rejected.len();
             }
 
+            // One multi-source request at most. Leave any backlog (including
+            // unacknowledged batches on a legacy Worker) for the wake sync.
+            if suspending {
+                break;
+            }
             if mode == "backfill" {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -313,6 +345,79 @@ mod tests {
             end_at: now,
             quality: 0,
             is_continued: 0,
+        }
+    }
+
+    #[test]
+    fn suspend_posts_once_and_reuses_both_batch_ids_after_interruption() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store
+            .enqueue_and_cache("desktop", "windows", None, &app("windows", now))
+            .unwrap();
+        store
+            .enqueue_and_cache(
+                "profile",
+                "windows",
+                Some("edge"),
+                &IngestRecord::WebVisit {
+                    record_id: "visit".into(),
+                    url: "https://example.com/".into(),
+                    domain: "example.com".into(),
+                    title: None,
+                    visited_at: now,
+                    origin_kind: 0,
+                    origin_visit_id: None,
+                },
+            )
+            .unwrap();
+        let mut ids = vec![];
+        for interrupted in [true, false] {
+            let mut calls = 0;
+            let result = upload_records(
+                &store,
+                "desktop",
+                "https://test",
+                "upload",
+                &keys,
+                true,
+                &mut |method, url, headers, body| {
+                    calls += 1;
+                    assert_eq!((method, url), ("POST", "https://test/v2/ingest"));
+                    assert!(headers.contains(&("Authorization", "Bearer upload")));
+                    let raw = body.unwrap();
+                    assert!(!raw.contains("example"));
+                    let request: Value = serde_json::from_str(raw).unwrap();
+                    let batches = request["batches"].as_array().unwrap();
+                    assert_eq!(batches.len(), 2);
+                    let mut sent: Vec<_> =
+                        batches.iter().map(|b| b["batch_id"].to_string()).collect();
+                    sent.sort();
+                    if interrupted {
+                        ids = sent;
+                        return Err("suspended".into());
+                    }
+                    assert_eq!(ids, sent);
+                    let results: Vec<_> = batches
+                        .iter()
+                        .map(|batch| {
+                            json!({
+                                "batch_id":batch["batch_id"], "status":"already_committed",
+                                "committed_at":now, "accepted_count":1, "rejected":[]
+                            })
+                        })
+                        .collect();
+                    response(200, json!({"results":results}))
+                },
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(result.is_err(), interrupted);
+            assert_eq!(
+                store.queue_counts().unwrap().0,
+                if interrupted { 2 } else { 0 }
+            );
+            assert!(store.get_kv("last_pull_at").unwrap().is_none());
         }
     }
 

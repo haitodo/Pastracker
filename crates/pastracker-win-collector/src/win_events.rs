@@ -23,10 +23,13 @@ use pastracker_core::models::{
 use pastracker_core::{LocalStore, PrivacyEngine};
 
 use crate::app_resolver::{AppResolverCache, ResolvedApp};
+use crate::auto_sync::{self, SyncReason, Timing};
 
 const MIN_SESSION_MS: i64 = 500;
 const CHECKPOINT_INTERVAL_MS: u32 = 300_000; // 5 minutes
 const SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const WAKE_DELAY: Duration = Duration::from_secs(15);
+const WAKE_RETRY: Duration = Duration::from_millis(auto_sync::RETRY_MS as u64);
 const NO_INPUT_AWAY_MS: u64 = 15 * 60 * 1000; // 15 min without ES_DISPLAY_REQUIRED
 const PROTECTED_APP_KEY: &str = "windows:system:secure_or_protected";
 const WIN_FOREGROUND_SLOT: &str = "win_foreground";
@@ -68,6 +71,12 @@ pub enum CollectorCommand {
     },
     ActivitySnapshot(Sender<ActivityTimelineLive>),
     SettingsChanged,
+    DashboardShown,
+    WakeSync,
+    SyncFinished {
+        reason: SyncReason,
+        success: bool,
+    },
     SyncDue,
     Pause(i64),
     Resume,
@@ -97,7 +106,7 @@ pub fn run_resident(
     background: bool,
     seed_demo: bool,
     open_ui: impl FnMut(WindowsCollectorHandle),
-    launch_sync: impl FnMut() + Send + 'static,
+    launch_sync: impl Fn(SyncReason) -> bool + Send + Sync + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::windows::ffi::OsStrExt;
     let title: Vec<_> = db_path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -125,9 +134,30 @@ pub fn run_resident(
     GLOBAL_TX
         .set(tx.clone())
         .map_err(|_| "collector already started")?;
+    let completed = tx.clone();
+    let launch_sync = std::sync::Arc::new(launch_sync);
     let worker = thread::Builder::new()
         .name("pastracker-win-worker".into())
-        .spawn(move || run_worker_loop(&store, source_id, rx, launch_sync))?;
+        .spawn(move || {
+            run_worker_loop(&store, source_id, rx, move |reason| {
+                // Neither the event pump nor the DB writer waits on process startup or HTTPS.
+                let launch = launch_sync.clone();
+                let tx = completed.clone();
+                if thread::Builder::new()
+                    .name("pastracker-sync-wait".into())
+                    .spawn(move || {
+                        let success = launch(reason);
+                        let _ = tx.send(CollectorCommand::SyncFinished { reason, success });
+                    })
+                    .is_err()
+                {
+                    let _ = completed.send(CollectorCommand::SyncFinished {
+                        reason,
+                        success: false,
+                    });
+                }
+            })
+        })?;
     let result = run_win32_message_pump(&tx, &title, background, open_ui);
     let _ = tx.send(CollectorCommand::FlushAndShutdown {
         utc_ms: now_utc_ms(),
@@ -147,6 +177,11 @@ struct Schedule {
     checkpoint: Option<Instant>,
     sync: Option<Instant>,
     quarter_hours: u8,
+    wake_sync: Option<Instant>,
+    woke_at: i64,
+    wake_retried: bool,
+    running: Option<SyncReason>,
+    open_pending: bool,
 }
 
 impl Schedule {
@@ -162,7 +197,44 @@ impl Schedule {
         } else {
             self.sync = None;
             self.quarter_hours = 0;
+            self.wake_sync = None;
+            self.open_pending = false;
         }
+    }
+
+    fn request(
+        &mut self,
+        store: &LocalStore,
+        reason: SyncReason,
+        launch: &mut impl FnMut(SyncReason),
+    ) {
+        // A pending wake sync covers a simultaneous restore and periodic tick.
+        if self.wake_sync.is_some() && !reason.upload_only() {
+            return;
+        }
+        if let Some(running) = self.running {
+            if reason == SyncReason::Wake {
+                self.wake_sync = Some(Instant::now() + WAKE_DELAY);
+            } else if reason == SyncReason::Open && running.upload_only() {
+                self.open_pending = true;
+            }
+            return;
+        }
+        let timing = Timing::load(store);
+        let now = now_utc_ms();
+        if reason == SyncReason::Wake && timing.completed_since(self.woke_at, now) {
+            return;
+        }
+        if !timing.allows(store, reason, now) || auto_sync::offline() {
+            // Only the wake path waits for connectivity. Check the local OS
+            // hint once a minute while offline, with no network probes.
+            if reason == SyncReason::Wake {
+                self.wake_sync = Some(Instant::now() + WAKE_RETRY);
+            }
+            return;
+        }
+        self.running = Some(reason);
+        launch(reason);
     }
 
     fn receive(
@@ -174,6 +246,7 @@ impl Schedule {
             .checkpoint
             .into_iter()
             .chain(self.sync)
+            .chain(self.wake_sync)
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .into_iter()
@@ -205,6 +278,10 @@ impl Schedule {
                 mono_ms: unbiased_mono_ms(),
             });
         }
+        if self.wake_sync.is_some_and(|due| due <= now) {
+            self.wake_sync = None;
+            return Some(CollectorCommand::WakeSync);
+        }
         if sync_due {
             self.sync = None;
             self.quarter_hours = (self.quarter_hours + 1) % 4;
@@ -231,7 +308,7 @@ fn run_worker_loop(
     store: &LocalStore,
     source_id: String,
     rx: mpsc::Receiver<CollectorCommand>,
-    mut launch_sync: impl FnMut(),
+    mut launch_sync: impl FnMut(SyncReason),
 ) {
     // Recover any unclosed session checkpoint left behind by an OS crash, BSOD, or power loss
     let _ = store.recover_crashed_checkpoints(&source_id, "windows", now_utc_ms());
@@ -314,13 +391,38 @@ fn run_worker_loop(
         match cmd {
             CollectorCommand::Resume | CollectorCommand::Pause(_) => {}
             CollectorCommand::SettingsChanged => cloud_enabled = cloud_endpoint(store).is_some(),
+            CollectorCommand::DashboardShown | CollectorCommand::WakeSync => {
+                if power_awake && !paused && cloud_enabled {
+                    let reason = if matches!(cmd, CollectorCommand::WakeSync) {
+                        SyncReason::Wake
+                    } else {
+                        SyncReason::Open
+                    };
+                    schedule.request(store, reason, &mut launch_sync);
+                }
+            }
+            CollectorCommand::SyncFinished { reason, success } => {
+                schedule.running = None;
+                let open_pending = std::mem::take(&mut schedule.open_pending);
+                if power_awake && !paused && cloud_enabled {
+                    // The network hint can turn positive before DNS/TLS is ready.
+                    if reason == SyncReason::Wake && !success && !schedule.wake_retried {
+                        schedule.wake_retried = true;
+                        schedule.wake_sync = Some(Instant::now() + WAKE_RETRY);
+                    }
+                    if open_pending {
+                        schedule.request(store, SyncReason::Open, &mut launch_sync);
+                    }
+                }
+            }
             CollectorCommand::SyncDue => {
                 if !paused
+                    && power_awake
                     && cloud_enabled
                     && (schedule.quarter_hours == 0
                         || store.has_pending_at_least(200).unwrap_or(false))
                 {
-                    launch_sync();
+                    schedule.request(store, SyncReason::Periodic, &mut launch_sync);
                 }
             }
             CollectorCommand::ForegroundChanged {
@@ -350,14 +452,29 @@ fn run_worker_loop(
                 utc_ms,
                 mono_ms,
             } => {
+                // Both the power callback and WM_POWERBROADCAST can report the
+                // same transition. Only the first one owns the session boundary.
+                if power_awake == awake {
+                    continue;
+                }
                 power_awake = awake;
                 if !awake {
                     if let Some(prev) = open.take() {
                         close_and_persist(store, &source_id, prev, utc_ms, mono_ms, 0);
                     }
                     sleep_since.get_or_insert(utc_ms);
+                    schedule.wake_sync = None;
+                    schedule.open_pending = false;
+                    if !paused && cloud_enabled {
+                        schedule.request(store, SyncReason::Suspend, &mut launch_sync);
+                    }
                 } else if let Some(s_ts) = sleep_since.take() {
                     emit_state(store, &source_id, "power", "sleep", s_ts, utc_ms, 0);
+                    if !paused && cloud_enabled {
+                        schedule.woke_at = utc_ms;
+                        schedule.wake_retried = false;
+                        schedule.wake_sync = Some(Instant::now() + WAKE_DELAY);
+                    }
                     #[cfg(windows)]
                     if !paused && display_on && !locked {
                         let hwnd = current_foreground_hwnd();
@@ -396,12 +513,18 @@ fn run_worker_loop(
                 utc_ms,
                 mono_ms,
             } => {
+                if locked == next_locked {
+                    continue;
+                }
                 locked = next_locked;
                 if locked {
                     if let Some(prev) = open.take() {
                         close_and_persist(store, &source_id, prev, utc_ms, mono_ms, 0);
                     }
                     lock_since.get_or_insert(utc_ms);
+                    if power_awake && !paused && cloud_enabled {
+                        schedule.request(store, SyncReason::Lock, &mut launch_sync);
+                    }
                 } else if let Some(l_ts) = lock_since.take() {
                     emit_state(store, &source_id, "lock", "locked", l_ts, utc_ms, 0);
                     #[cfg(windows)]
@@ -1274,6 +1397,92 @@ mod tests {
     }
 
     #[test]
+    fn wake_waits_for_the_network_and_coalesces_open_and_timer_events() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let now = now_utc_ms();
+        let mut schedule = Schedule {
+            wake_sync: Some(Instant::now()),
+            woke_at: now - 1,
+            ..Schedule::default()
+        };
+        let (_tx, rx) = mpsc::channel();
+        let mut events = vec![];
+        for reason in [SyncReason::Open, SyncReason::Periodic] {
+            schedule.request(&store, reason, &mut |r| events.push(r));
+        }
+        assert!(events.is_empty());
+        assert!(matches!(
+            schedule.receive(&rx, None),
+            Some(CollectorCommand::WakeSync)
+        ));
+        Timing::load(&store).finish(&store, now - 100, false, true, false);
+        schedule.request(&store, SyncReason::Wake, &mut |r| events.push(r));
+        assert!(events.is_empty());
+        assert!(schedule.wake_sync.is_some());
+        schedule.wake_sync = None;
+        // A successful manual sync during the wake delay covers this request.
+        Timing::load(&store).finish(&store, now, true, true, true);
+        schedule.request(&store, SyncReason::Wake, &mut |r| events.push(r));
+        assert!(events.is_empty());
+        schedule.woke_at = now + 1;
+        schedule.request(&store, SyncReason::Wake, &mut |r| events.push(r));
+        schedule.request(&store, SyncReason::Open, &mut |r| events.push(r));
+        assert_eq!(events, [SyncReason::Wake]);
+    }
+
+    #[test]
+    fn duplicate_power_notifications_and_repeated_opens_start_only_one_transfer() {
+        let store = LocalStore::open_in_memory().unwrap();
+        store.set_kv("ingest_endpoint", "https://test").unwrap();
+        close_and_persist(&store, "src", sample_session(), 2000, 1100, 0);
+        let (tx, rx) = mpsc::channel();
+        let now = now_utc_ms();
+        let power = |awake| CollectorCommand::PowerChanged {
+            awake,
+            utc_ms: if awake { now } else { now - 1000 },
+            mono_ms: 0,
+        };
+        let lock = CollectorCommand::LockChanged {
+            locked: true,
+            utc_ms: now - 2000,
+            mono_ms: 0,
+        };
+        let finished = |reason| CollectorCommand::SyncFinished {
+            reason,
+            success: true,
+        };
+        for cmd in [
+            CollectorCommand::DashboardShown,
+            CollectorCommand::DashboardShown,
+            finished(SyncReason::Open),
+            lock.clone(),
+            finished(SyncReason::Lock),
+            lock,
+            power(false),
+            finished(SyncReason::Suspend),
+            power(false),
+            power(true),
+            power(true),
+            CollectorCommand::DashboardShown,
+            CollectorCommand::FlushAndShutdown {
+                utc_ms: now,
+                mono_ms: 0,
+                done: None,
+            },
+        ] {
+            tx.send(cmd).unwrap();
+        }
+        let mut events = vec![];
+        run_worker_loop(&store, "src".into(), rx, |r| events.push(r));
+        assert_eq!(
+            events,
+            [SyncReason::Open, SyncReason::Lock, SyncReason::Suspend]
+        );
+        let states = store.query_device_states(now - 5000, now + 1).unwrap();
+        assert_eq!(states.iter().filter(|s| s.state == "sleep").count(), 1);
+    }
+
+    #[test]
     fn paused_worker_handles_resume_snapshots_and_ordered_shutdown() {
         let store = LocalStore::open_in_memory().unwrap();
         let now = now_utc_ms();
@@ -1299,7 +1508,7 @@ mod tests {
             tx.send(cmd).unwrap();
         }
         drop(tx);
-        run_worker_loop(&store, "src".into(), rx, || panic!("unconfigured sync"));
+        run_worker_loop(&store, "src".into(), rx, |_| panic!("unconfigured sync"));
         assert!(!store.get_pause_state().unwrap().is_paused);
         let snapshot = live.try_recv().unwrap();
         assert!(snapshot.foreground.is_none());

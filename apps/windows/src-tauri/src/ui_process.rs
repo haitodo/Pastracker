@@ -1,20 +1,37 @@
 //! Private inherited pipes exist only while the window process is alive.
 //! SQLite carries history. Only sanitized live records cross this channel.
 use std::io::{self, BufRead, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pastracker_core::ActivityTimelineLive;
 use pastracker_win_collector::WindowsCollectorHandle;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 pub const UI_ARG: &str = "--ui-child";
 
 #[derive(Default)]
 pub struct UiHost {
     child: Option<Child>,
+    pub updates: UiUpdates,
+}
+
+// The sync waiter may outlive a dashboard. Only notify the currently open
+// window, and serialize the notification with live snapshot replies.
+#[derive(Clone, Default)]
+pub struct UiUpdates(Arc<Mutex<Weak<Mutex<ChildStdin>>>>);
+
+impl UiUpdates {
+    pub fn synced(&self) {
+        let output = self.0.lock().ok().and_then(|active| active.upgrade());
+        if let Some(output) = output
+            && let Ok(mut pipe) = output.lock()
+        {
+            let _ = pipe.write_all(b"synced\n");
+        }
+    }
 }
 
 impl UiHost {
@@ -23,6 +40,7 @@ impl UiHost {
             && child.try_wait()?.is_none()
         {
             focus(child.id());
+            collector.dashboard_shown();
             return Ok(());
         }
         let mut child = Command::new(std::env::current_exe()?)
@@ -30,7 +48,8 @@ impl UiHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut output = child.stdin.take().unwrap();
+        let output = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        *self.updates.0.lock().unwrap() = Arc::downgrade(&output);
         let input = child.stdout.take().unwrap();
         // Neither the hook pump nor the collection worker ever waits on UI I/O.
         thread::Builder::new()
@@ -39,6 +58,8 @@ impl UiHost {
                 for line in io::BufReader::new(input).lines().map_while(Result::ok) {
                     if line == "settings" {
                         collector.settings_changed();
+                    } else if line == "shown" {
+                        collector.dashboard_shown();
                     } else if let Some(id) = line
                         .strip_prefix("live ")
                         .and_then(|id| id.parse::<u64>().ok())
@@ -48,7 +69,7 @@ impl UiHost {
                             break;
                         };
                         bytes.push(b'\n');
-                        if output.write_all(&bytes).is_err() {
+                        if output.lock().unwrap().write_all(&bytes).is_err() {
                             break;
                         }
                     }
@@ -103,6 +124,10 @@ impl ResidentClient {
             .name("pastracker-resident".into())
             .spawn(move || {
                 for line in io::stdin().lock().lines().map_while(Result::ok) {
+                    if line == "synced" {
+                        let _ = handle.emit("cloud-sync-finished", ());
+                        continue;
+                    }
                     if let Ok(reply) = serde_json::from_str::<Reply>(&line)
                         && tx.send(reply).is_err()
                     {
@@ -119,6 +144,10 @@ impl ResidentClient {
 
     pub fn settings_changed(&self) {
         let _ = writeln!(io::stdout(), "settings");
+    }
+
+    pub fn dashboard_shown(&self) {
+        let _ = writeln!(io::stdout(), "shown");
     }
 
     pub fn activity_snapshot(&self) -> Option<ActivityTimelineLive> {
