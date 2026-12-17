@@ -22,9 +22,12 @@
   --border-strong: #454545;
   --border-hairline: rgba(255, 255, 255, 0.09);
 
-  --control-face: linear-gradient(178deg, #ffffff18, #ffffff04 90%), #1b1b1bb8;
-  --control-hover: linear-gradient(178deg, #ffffff21, #ffffff09), #232323;
-  --control-shadow: inset 0 1px #ffffff28, 0 2px 3px #0005;
+  --control-face: linear-gradient(#26252a, #1d1c21);
+  --control-hover: linear-gradient(#302f35, #25242a);
+  --control-shadow: inset 0 1px #ffffff0c, 0 1px 2px #0008, 0 3px 6px #0005;
+  --button-edge: #39383e #302f35 #29282e;
+  --button-edge-hover: #46454c #3b3a41 #333238;
+  --button-selected: linear-gradient(#343339, #28272d);
   --control-inset: inset 0 1px 3px #0007, 0 1px #ffffff0a;
   --chip-face: linear-gradient(#ffffff0f, #ffffff04), #1c1c1cc9;
   --chip-shadow: inset 0 1px #ffffff10, 0 1px 2px #0002;
@@ -123,6 +126,9 @@
   --border-strong: #cecece;
   --border-hairline: rgba(23, 23, 23, 0.06);
 
+  --button-edge: initial;
+  --button-edge-hover: initial;
+  --button-selected: initial;
   --control-face: linear-gradient(#ffffff, #f2f2f2);
   --control-hover: linear-gradient(#ffffff, #eaeaea);
   --control-shadow: inset 0 1px #fff, 0 1px 3px #16161620;

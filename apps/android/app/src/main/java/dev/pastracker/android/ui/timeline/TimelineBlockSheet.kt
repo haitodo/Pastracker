@@ -330,7 +330,7 @@ internal fun TimelineBlockSheet(
                                 .background(if (isFiltered) colors.elevated else colors.panel)
                                 .border(
                                     width = 1.dp,
-                                    color = if (isFiltered) colors.borderActive else colors.borderSubtle,
+                                    color = if (isFiltered) colors.selectedEdge else colors.borderSubtle,
                                     shape = ControlShape,
                                 )
                                 .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),

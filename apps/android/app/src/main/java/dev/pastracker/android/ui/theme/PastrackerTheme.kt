@@ -54,13 +54,19 @@ data class PastrackerColors(
     val devAndroidSoft: Color,
     val statusWarn: Color,
 ) {
-    // The two stops approximate the composited Windows control faces on the toolbar.
+    val buttonEdge = if (isDark) Color(0xFF302F35) else borderStrong
+    val selectedEdge = if (isDark) Color(0xFF3B3A41) else borderActive
+    val selectedSurface = if (isDark) Color(0xFF2E2D33) else elevated
+    val selectedFace = Brush.verticalGradient(
+        if (isDark) listOf(Color(0xFF343339), Color(0xFF28272D))
+        else listOf(Color.White, Color(0xFFF4F4F4)),
+    )
     val controlFace = Brush.verticalGradient(
-        if (isDark) listOf(Color(0xFF303030), Color(0xFF1E1E1E))
+        if (isDark) listOf(Color(0xFF26252A), Color(0xFF1D1C21))
         else listOf(Color.White, Color(0xFFF2F2F2)),
     )
     val chipFace = Brush.verticalGradient(
-        if (isDark) listOf(Color(0xFF282828), Color(0xFF1D1D1D))
+        if (isDark) listOf(Color(0xFF26252A), Color(0xFF1D1C21))
         else listOf(Color.White, Color(0xFFF4F4F4)),
     )
 

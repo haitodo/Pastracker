@@ -747,7 +747,7 @@ internal fun EntityDetailSheet(
                                     modifier = Modifier
                                         .clip(PillShape)
                                         .background(if (active) colors.stampSoft else colors.canvas)
-                                        .border(1.dp, if (active) colors.borderActive else colors.borderSubtle, PillShape)
+                                        .border(1.dp, if (active) colors.selectedEdge else colors.borderSubtle, PillShape)
                                         .selectable(active, enabled = !busy, role = Role.RadioButton) {
                                             busy = true
                                             coroutineScope.launch {

@@ -53,9 +53,9 @@ private val CompactTouchSize = 40.dp
 private val ControlHeight = 34.dp
 
 internal fun Modifier.raisedPill(colors: PastrackerColors, selected: Boolean = false): Modifier =
-    shadow(1.dp, PillShape)
-        .background(colors.controlFace, PillShape)
-        .border(1.dp, if (selected) colors.borderActive else colors.borderStrong, PillShape)
+    shadow(if (colors.isDark) 2.dp else 1.dp, PillShape)
+        .background(if (selected && colors.isDark) colors.selectedFace else colors.controlFace, PillShape)
+        .border(1.dp, if (selected) colors.selectedEdge else colors.buttonEdge, PillShape)
 
 internal fun Modifier.segmentTrack(colors: PastrackerColors): Modifier =
     background(colors.well, PillShape).border(1.dp, colors.borderSubtle, PillShape)
@@ -233,14 +233,14 @@ internal fun CompactFilterChip(
             modifier = Modifier
                 .heightIn(min = 32.dp)
                 .then(
-                    if (active) Modifier.background(colors.chipFace, PillShape)
+                    if (active) Modifier.background(colors.selectedFace, PillShape)
                     else Modifier.background(colors.well, PillShape),
                 )
                 .border(
                     1.dp,
                     when {
-                        active && !multiSelect -> colors.borderActive
-                        active -> colors.borderStrong
+                        active && !multiSelect -> colors.selectedEdge
+                        active -> colors.buttonEdge
                         else -> colors.borderSubtle
                     },
                     PillShape,

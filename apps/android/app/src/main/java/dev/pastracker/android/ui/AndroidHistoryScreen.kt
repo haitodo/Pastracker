@@ -168,7 +168,7 @@ internal fun AndroidHistoryScreen(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(colors.stampSoft)
-                        .border(1.dp, colors.borderActive, PillShape)
+                        .border(1.dp, colors.selectedEdge, PillShape)
                         .clickable { onDomainFilterChange(null) }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,

@@ -66,7 +66,8 @@ button {
   font-size: 12px;
   font-weight: var(--font-weight-emphasis);
   background: var(--control-face);
-  border: 1px solid var(--border-strong);
+  border: 1px solid;
+  border-color: var(--button-edge, var(--border-strong));
   border-radius: var(--pill-radius);
   box-shadow: var(--control-shadow);
   cursor: pointer;
@@ -74,7 +75,7 @@ button {
 
 button:hover:enabled {
   background: var(--control-hover);
-  border-color: var(--border-active);
+  border-color: var(--button-edge-hover, var(--border-active));
 }
 
 button.primary {
@@ -169,7 +170,8 @@ p.msg:not(:empty) {
 #status-badge {
   margin-left: auto;
   padding: 3px 10px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid;
+  border-color: var(--button-edge, var(--border-strong));
   border-radius: var(--pill-radius);
   background: var(--chip-face);
   box-shadow: var(--chip-shadow);

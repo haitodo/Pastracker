@@ -358,7 +358,7 @@ private fun PastrackerAndroidApp() {
                                     )
                                     .border(
                                         width = 1.dp,
-                                        color = if (isPaused) colors.devAndroid.copy(alpha = 0.65f) else colors.borderStrong,
+                                        color = if (isPaused) colors.devAndroid.copy(alpha = 0.65f) else colors.buttonEdge,
                                         shape = PillShape,
                                     )
                                     .padding(horizontal = 9.dp, vertical = 6.dp),
@@ -670,8 +670,8 @@ private fun BottomTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
                     Box(
                         Modifier
                             .size(width = 44.dp, height = 30.dp)
-                            .background(if (active) colors.elevated else Color.Transparent, PanelShape)
-                            .border(1.dp, if (active) colors.borderActive else Color.Transparent, PanelShape),
+                            .background(if (active) colors.selectedSurface else Color.Transparent, PanelShape)
+                            .border(1.dp, if (active) colors.selectedEdge else Color.Transparent, PanelShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         OutlineIcon(tab.icon, tint, Modifier.size(20.dp))

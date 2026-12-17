@@ -249,7 +249,7 @@ input.activity-timeline-date {
   height: 24px;
   padding: 0 9px;
   border-radius: 9999px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid;
   background: var(--chip-face);
   color: var(--text-secondary);
   font-family: var(--font-sans);
@@ -262,12 +262,12 @@ input.activity-timeline-date {
   white-space: nowrap;
   transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
   box-shadow: var(--chip-shadow);
-  border-color: var(--border-strong);
+  border-color: var(--button-edge, var(--border-strong));
 }
 
 .titlebar-live-pill:hover {
   background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  border-color: var(--button-edge-hover, var(--border-strong));
   color: var(--text-primary);
 }
 
@@ -481,8 +481,8 @@ input.activity-timeline-date {
 .nav-btn[aria-current="page"],
 .rail-icon-btn.active,
 .rail-icon-btn[aria-expanded="true"] {
-  background: var(--bg-elevated);
-  border-color: var(--border-active);
+  background: var(--button-selected, var(--bg-elevated));
+  border-color: var(--button-edge-hover, var(--border-active));
   color: var(--text-primary);
   box-shadow: var(--chip-shadow);
 }
@@ -601,7 +601,8 @@ input.activity-timeline-date {
 
 /* Lift controls only. Rows and timeline blocks keep flat, opaque labels. */
 :is(.icon-circle-btn, .nav-step-btn, .toolbar-chip-btn, .pill-btn, .inspector-back-btn, .tl-icon-mini) {
-  border: 1px solid var(--border-strong);
+  border: 1px solid;
+  border-color: var(--button-edge, var(--border-strong));
   border-radius: var(--pill-radius);
   background: var(--control-face);
   box-shadow: var(--control-shadow);
@@ -610,7 +611,7 @@ input.activity-timeline-date {
 
 :is(.icon-circle-btn, .nav-step-btn, .toolbar-chip-btn, .pill-btn, .inspector-back-btn, .tl-icon-mini):where(:enabled:hover) {
   background: var(--control-hover);
-  border-color: color-mix(in srgb, var(--text-muted) 45%, var(--border-strong));
+  border-color: var(--button-edge-hover, color-mix(in srgb, var(--text-muted) 45%, var(--border-strong)));
 }
 
 :is(.icon-circle-btn, .nav-step-btn, .toolbar-chip-btn, .pill-btn, .inspector-back-btn,
@@ -1009,24 +1010,24 @@ input.activity-timeline-date {
 
 .filter-chip:hover {
   background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  border-color: var(--button-edge, var(--border-strong));
   color: var(--text-primary);
 }
 
 .filter-chip.active {
-  background: var(--chip-face);
-  border-color: var(--border-strong);
+  background: var(--button-selected, var(--chip-face));
+  border-color: var(--button-edge, var(--border-strong));
   color: var(--text-primary);
   box-shadow: var(--chip-shadow);
 }
 
 .is-single-select .filter-chip.active {
-  border-color: var(--border-active);
+  border-color: var(--button-edge-hover, var(--border-active));
 }
 
 .filter-chip.active:hover {
-  background: var(--control-hover);
-  border-color: var(--text-muted);
+  background: var(--button-selected, var(--control-hover));
+  border-color: var(--button-edge-hover, var(--text-muted));
 }
 
 .filter-chip.muted {
@@ -1199,7 +1200,7 @@ input.activity-timeline-date {
 .seg-btn.active,
 .seg-btn[aria-pressed="true"] {
   background: var(--control-face);
-  border-color: var(--border-active);
+  border-color: var(--button-edge-hover, var(--border-active));
   color: var(--text-primary);
   box-shadow: var(--control-shadow);
 }
@@ -1219,8 +1220,8 @@ input.activity-timeline-date {
 }
 
 .pill-btn[aria-pressed="true"] {
-  background: var(--bg-elevated);
-  border-color: var(--border-active);
+  background: var(--button-selected, var(--bg-elevated));
+  border-color: var(--button-edge-hover, var(--border-active));
   color: var(--text-primary);
 }
 
@@ -2039,13 +2040,13 @@ input.activity-timeline-date {
 
 .cat-pick-pill:hover {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: var(--button-edge, var(--border-strong));
   color: var(--text-primary);
 }
 
 .cat-pick-pill.active {
-  background: var(--stamp-soft);
-  border-color: var(--border-active);
+  background: var(--button-selected, var(--stamp-soft));
+  border-color: var(--button-edge-hover, var(--border-active));
   color: var(--text-primary);
   font-weight: var(--font-weight-emphasis);
   box-shadow: var(--chip-shadow);
@@ -2292,8 +2293,8 @@ input.activity-timeline-date {
 }
 
 .settings-nav-item.active {
-  background: var(--bg-elevated);
-  border-color: var(--border-active);
+  background: var(--button-selected, var(--bg-elevated));
+  border-color: var(--button-edge-hover, var(--border-active));
   color: var(--text-primary);
   font-weight: 500;
   box-shadow: var(--chip-shadow);
