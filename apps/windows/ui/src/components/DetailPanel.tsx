@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { getEntityDetail, openExternalUrl, setAppName, updateEntityMeta } from "../api";
+import { DEFAULT_DAY_CUTOFF_HOUR } from "../dates";
 import {
   historyTimingNote,
   historyUsage,
@@ -135,7 +136,7 @@ export function DetailPanelContent({
   parentBack,
   pinned,
   categories,
-  dayCutoffHour = 4,
+  dayCutoffHour = DEFAULT_DAY_CUTOFF_HOUR,
   onChanged,
   detail,
 }: PanelProps & { detail: DetailState }) {

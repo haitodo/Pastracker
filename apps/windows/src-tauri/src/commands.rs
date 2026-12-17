@@ -505,12 +505,7 @@ pub fn cmd_get_system_status(state: State<'_, AppState>) -> Result<LocalSystemSt
     let local_db_bytes = std::fs::metadata(&state.db_path)
         .map(|m| m.len())
         .unwrap_or(0);
-    let day_cutoff_hour = store
-        .get_kv("day_cutoff_hour")
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(4);
+    let day_cutoff_hour = store.day_cutoff_hour().unwrap_or_default();
     let ingest_endpoint = store
         .get_kv("ingest_endpoint")
         .ok()

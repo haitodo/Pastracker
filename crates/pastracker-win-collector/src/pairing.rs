@@ -194,16 +194,7 @@ fn build_local_secret_bundle(
     app_sync_token: Option<String>,
 ) -> Result<PairingSecretBundle, String> {
     let (master_key, _) = load_or_init_e2ee_keyring()?;
-    let day_cutoff_hour = if include_cutoff_hour {
-        store
-            .get_kv("day_cutoff_hour")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u8>().ok())
-            .or(Some(4))
-    } else {
-        None
-    };
+    let day_cutoff_hour = include_cutoff_hour.then(|| store.day_cutoff_hour().unwrap_or_default());
 
     let cf_monitor = if include_cf_monitor {
         let cf_tok = load_secret(CRED_CF_ANALYTICS_TOKEN_KEY)

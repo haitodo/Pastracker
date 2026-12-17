@@ -39,12 +39,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let boot_script = if let Ok(store) = state.store.lock() {
         let now_ms = now_utc_ms();
         let tz = parse_tz("Asia/Tokyo");
-        let cutoff = store
-            .get_kv("day_cutoff_hour")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(4);
+        let cutoff = store.day_cutoff_hour().unwrap_or_default();
         let date = logical_date_for_utc(now_ms, tz, cutoff);
         compute_timeline_day_view(
             &store,

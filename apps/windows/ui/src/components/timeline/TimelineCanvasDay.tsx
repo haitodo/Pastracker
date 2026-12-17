@@ -122,8 +122,9 @@ export function TimelineCanvasDay({
       data.start_at,
       [visibleBlocks],
       data.is_today ? data.as_of_ms : null,
+      data.day_cutoff_hour,
     );
-  }, [trimToActive, data.start_at, visibleBlocks, data.is_today, data.as_of_ms]);
+  }, [trimToActive, data.start_at, visibleBlocks, data.is_today, data.as_of_ms, data.day_cutoff_hour]);
 
   const visibleStartMs = data.start_at + hourRange.startHourOffset * 3_600_000;
   const visibleEndMs = data.start_at + hourRange.endHourOffset * 3_600_000;

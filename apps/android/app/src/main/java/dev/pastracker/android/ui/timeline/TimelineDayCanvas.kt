@@ -146,7 +146,7 @@ internal fun TimelineDayCanvas(
         data.blocks.filter { showIdle || it.kind == "activity" }
     }
 
-    val hourRange = remember(trimToActive, data.startAt, visibleBlocks, data.isToday, data.asOfMs) {
+    val hourRange = remember(trimToActive, data.startAt, data.dayCutoffHour, visibleBlocks, data.isToday, data.asOfMs) {
         if (!trimToActive) {
             VisibleHourRange(0, 24)
         } else {
@@ -154,6 +154,7 @@ internal fun TimelineDayCanvas(
                 dayStartMs = data.startAt,
                 blocksList = listOf(visibleBlocks),
                 nowMs = if (data.isToday) data.asOfMs else null,
+                dayCutoffHour = data.dayCutoffHour,
             )
         }
     }

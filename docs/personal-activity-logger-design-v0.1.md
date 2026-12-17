@@ -14,7 +14,7 @@
 
 | ID | 利用目的 | 実現する機能 |
 |---|---|---|
-| U01 | ある日時に何をしていたか振り返る | 24h 円形クロックダイヤル、時間帯別バー＋60分マイクロタイムライン、論理日境界（既定 04:00） |
+| U01 | ある日時に何をしていたか振り返る | 24h 円形クロックダイヤル、時間帯別バー＋60分マイクロタイムライン、論理日境界（既定 00:00） |
 | U02 | 何にどれだけ時間を使ったか知る | カテゴリ別内訳、Deep Work（25分以上の連続集中）、アプリ・ドメイン別の利用時間と日・週・月・年集計 |
 | U03 | 以前開いたページを再発見する | URL・タイトル・ドメイン・訪問日時での横断検索（`Web History` 画面＋ドメイン別最近訪問ページ） |
 | U04 | PCとスマホを一緒に分析する | 全端末統合 / Windows PC / Android 17 のスコープ切替、同時利用（ながら重複）控除と統合稼働時間 |
@@ -190,7 +190,7 @@ Edge / Chrome / Brave / Vivaldi 向けに TypeScript（**`pnpm` 専用**）で�
    - SPA 遷移時は URL 変化直後の旧タイトルを保留し、`changeInfo.title` 更新イベントで確定させる。`history.search` は5秒の確定猶予（`now - 5000ms`）を置き、`maxResults: 500` の `endTime` 逆方向ページング＋ `getVisits` 範囲フィルタ＋ `UUIDv5` 決定的 `record_id` で取りこぼしゼロを実現する（初回バックフィル既定は過去24時間）。
    - `VisitItem.isLocal === false`（Android 版 Chrome 等からの同期訪問）は既定で除外（`exclude`）とし、オプションで `origin_kind = 1 (synced_remote)` タグ付き記録（`record_tagged`：スマホ電池消費ゼロでの Web 再発見補完）を選択可能とする。
 4. **連続訪問と再取り込みの抑制**：
-   - 拡張機能は `[前回の確定時刻, 現在時刻 − 5 秒)` の訪問から `auto_subframe` を除外して時刻順に並べ、`referringVisitId` で繋がる 0 秒リダイレクトや直後の SPA ルート書き換え（ページ送り遷移は除く）を整理する。その上で、正規化後の URL と `origin_kind` が同じ訪問が別ページを挟まず 15 分以内の間隔で続いた場合は最初の訪問だけをキューに入れる。さらに `transition === "reload"`（F5 やメモリセーバー復帰）は同一論理日・一時停止なしの範囲で 30 分以内に記録済みの URL であれば別タブ経由でも重複記録しない。別ページ・一時停止・日付境界を挟んだ通常遷移の再訪は別件とし、日付の区切りは既定で現地時刻の4時（連携後は Windows が返す設定）を使う。
+   - 拡張機能は `[前回の確定時刻, 現在時刻 − 5 秒)` の訪問から `auto_subframe` を除外して時刻順に並べ、`referringVisitId` で繋がる 0 秒リダイレクトや直後の SPA ルート書き換え（ページ送り遷移は除く）を整理する。その上で、正規化後の URL と `origin_kind` が同じ訪問が別ページを挟まず 15 分以内の間隔で続いた場合は最初の訪問だけをキューに入れる。さらに `transition === "reload"`（F5 やメモリセーバー復帰）は同一論理日・一時停止なしの範囲で 30 分以内に記録済みの URL であれば別タブ経由でも重複記録しない。別ページ・一時停止・日付境界を挟んだ通常遷移の再訪は別件とし、日付の区切りは既定で現地時刻の0時（連携後は Windows が返す設定）を使う。
    - 訪問と前面表示区間の両方に、暗号化前に宣言的な `contracts/web-history-rules.json` を適用する。Amazon 商品・検索、Google 検索、Bing 検索、YouTube（`youtu.be` 含む）、X / Twitter 投稿、楽天市場・Yahoo! ショッピングのホスト表記揺れや計測パラメーターを整理し、主要パラメーター順で安定ソートする（未定義キーの値表記・繰り返し順は保持）。既存の長い URL にも比較時に同じ規則を適用する。
    - 直近の観測時刻と記録元・取得区分・URLから計算したハッシュ（直前1件＋直近30分の最大32件）をカーソル、送信待ち行と同じ IndexedDB トランザクションで更新する。拡張機能の休止や送信完了をまたいでも判定でき、次の取り込みで有効期間を過ぎていれば破棄する。
    - Windows 連携では `idx_cached_visits_time` を使い、同一PC・同じブラウザ種別で訪問時刻、正規化URL（ホストエイリアス含む）、取得区分、ブラウザの訪問IDが一致する再取り込みを除く。重複分にも受信確認を返し、SQLite のキャッシュと送信待ちには追加しない。
@@ -263,7 +263,7 @@ sequenceDiagram
   participant API as "Workers Ingest / Sync API"
   participant D1 as "Cloudflare D1"
 
-  UI->>CORE: "今日 / 週間 表示要求 (day_cutoff=04:00)"
+  UI->>CORE: "今日 / 週間 表示要求 (day_cutoff=00:00)"
   CORE->>LDB: "active_states(現在まで延長) + 自端末履歴 + 他端末remote_cache 範囲読取"
   LDB-->>CORE: "< 0.5ms"
   CORE-->>UI: "計算済 ViewModel 返却 (合計 < 1.5ms / ネットワーク通信 0B)"
@@ -296,7 +296,7 @@ sequenceDiagram
 
 ### 7.1 活動指標の厳密数理定義（`pastracker-core::analytics`）
 
-論理日付境界 `day_cutoff_hour`（既定 **`4` ＝ 午前 04:00 区切り**、`00:00`〜`06:00` で変更可）に基づく1論理日 $[T_{\text{start}}, T_{\text{end}})$ において、非稼働状態 $U_{\text{inactive}}(d)$（`power IN ('sleep','off')` $\cup$ `lock='locked'` $\cup$ `display='off'`）と離席状態 $U_{\text{away}}(d)$（`presence='away'`）を除いた有効稼働区間和集合を $S_{\text{active}} = \{[s_1, e_1), \dots, [s_m, e_m)\}$ とする。
+論理日付境界 `day_cutoff_hour`（既定 **`0` ＝ 00:00 区切り**、`00:00`〜`06:00` で変更可）に基づく1論理日 $[T_{\text{start}}, T_{\text{end}})$ において、非稼働状態 $U_{\text{inactive}}(d)$（`power IN ('sleep','off')` $\cup$ `lock='locked'` $\cup$ `display='off'`）と離席状態 $U_{\text{away}}(d)$（`presence='away'`）を除いた有効稼働区間和集合を $S_{\text{active}} = \{[s_1, e_1), \dots, [s_m, e_m)\}$ とする。
 
 1. **ブラウザ内訳の階層カテゴリ解決**：
    - 実効 Web 区間 $\text{EffectiveWeb}(s_{\text{web}}) = W(s_{\text{web}}) \cap B(d, s_{\text{web}}) \cap (C_{\text{os}}(d) \setminus U_{\text{inactive}}(d))$ が重なる時間帯は、ブラウザアプリではなく **個別 Web ドメインの `domains` メタデータ（`category`, `brand_color`）で優先分類** する。これにより「同じブラウザ内の GitHub（仕事・開発）と YouTube（エンタメ）」が正確に分離され、VS Code ⇔ GitHub 間の往復も途切れず集中作業として連結される。

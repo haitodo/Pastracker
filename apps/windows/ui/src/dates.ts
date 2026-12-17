@@ -1,3 +1,5 @@
+export const DEFAULT_DAY_CUTOFF_HOUR = 0;
+
 export function shiftIsoDate(iso: string, deltaDays: number): string {
   const date = new Date(`${iso}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() + deltaDays);

@@ -109,13 +109,13 @@ describe("Windows browser integration", () => {
     ]);
   });
 
-  it("starts a new visit at the Windows logical day boundary, even across two harvests", async () => {
+  it.each([undefined, 6])("starts a new visit at midnight by default or at the Windows cutoff (%s)", async (cutoff) => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const boundary = new Date(2026, 5, 1, 6).getTime();
+    const boundary = new Date(2026, 5, 1, cutoff ?? 0).getTime();
     vi.setSystemTime(boundary);
     const app = await startWorker();
     app.send.mockImplementation((_name, payload, reply) => reply({
-      ok: true, accepted_count: payload.records.length, day_cutoff_hour: 6,
+      ok: true, accepted_count: payload.records.length, day_cutoff_hour: cutoff,
     }));
     app.history.search.mockResolvedValue([{ url: "https://example.org/page" }]);
     app.history.getVisits.mockResolvedValue([

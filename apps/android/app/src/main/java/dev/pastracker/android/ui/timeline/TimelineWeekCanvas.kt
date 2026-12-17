@@ -144,7 +144,7 @@ internal fun TimelineWeekCanvas(
     var zoomBadgeTick by remember { mutableIntStateOf(0) }
     var handledCommandId by remember { mutableIntStateOf(0) }
 
-    val hourRange = remember(trimToActive, data.days, data.asOfMs, showIdle) {
+    val hourRange = remember(trimToActive, data.days, data.dayCutoffHour, data.asOfMs, showIdle) {
         if (!trimToActive) {
             VisibleHourRange(0, 24)
         } else {
@@ -155,7 +155,7 @@ internal fun TimelineWeekCanvas(
             }
             val todayCol = data.days.firstOrNull { it.isToday }
             val relNow = todayCol?.let { data.asOfMs - it.startAt }
-            TimelineLayout.computeActiveHourRange(0L, normalized, relNow)
+            TimelineLayout.computeActiveHourRange(0L, normalized, relNow, data.dayCutoffHour)
         }
     }
 

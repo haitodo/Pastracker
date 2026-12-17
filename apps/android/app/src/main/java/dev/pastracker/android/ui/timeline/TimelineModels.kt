@@ -1,5 +1,6 @@
 package dev.pastracker.android.ui.timeline
 
+import dev.pastracker.android.PastrackerApplication
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -286,7 +287,7 @@ object TimelineJsonParser {
             logicalDate = json.optString("logical_date"),
             dateSubtitle = json.optString("date_subtitle"),
             timeZone = json.optString("time_zone", "Asia/Tokyo"),
-            dayCutoffHour = json.optInt("day_cutoff_hour", 4),
+            dayCutoffHour = json.optInt("day_cutoff_hour", PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR),
             startAt = json.optLong("start_at"),
             endAt = json.optLong("end_at"),
             asOfMs = json.optLong("as_of_ms"),
@@ -332,7 +333,7 @@ object TimelineJsonParser {
             weekStartDate = json.optString("week_start_date"),
             weekEndDate = json.optString("week_end_date"),
             timeZone = json.optString("time_zone", "Asia/Tokyo"),
-            dayCutoffHour = json.optInt("day_cutoff_hour", 4),
+            dayCutoffHour = json.optInt("day_cutoff_hour", PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR),
             asOfMs = json.optLong("as_of_ms"),
             weekTotalSec = json.optInt("week_total_sec"),
             categories = parseCategories(json.optJSONArray("categories")),

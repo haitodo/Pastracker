@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { DEFAULT_DAY_CUTOFF_HOUR } from "./dates";
 import type {
   ApprovalPollResult,
   ApprovalWaitView,
@@ -75,14 +76,14 @@ export function pendingBootNames(): Promise<void> | null {
 }
 
 export function readBootCutoffHour(): number {
-  if (typeof window === "undefined") return 4;
+  if (typeof window === "undefined") return DEFAULT_DAY_CUTOFF_HOUR;
   if (typeof window.__PASTRACKER_BOOT_CUTOFF__ === "number") {
     return window.__PASTRACKER_BOOT_CUTOFF__;
   }
   if (typeof window.__PASTRACKER_BOOT__?.day_cutoff_hour === "number") {
     return window.__PASTRACKER_BOOT__.day_cutoff_hour;
   }
-  return 4;
+  return DEFAULT_DAY_CUTOFF_HOUR;
 }
 
 export async function getTimelineDayView(

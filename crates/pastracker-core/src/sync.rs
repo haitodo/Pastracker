@@ -20,7 +20,7 @@ use crate::models::{
     RemoteCategoryDelta, RemoteDomainMetaDelta, RemoteHealthAlert, UnifiedHistorySearchResponse,
     WebVisitRecord, INGEST_SCHEMA_VERSION,
 };
-use crate::presets::detect_browser_family;
+use crate::presets::{BROWSER_FAMILIES, detect_browser_family};
 use crate::psta::{decode_psta_v1_to_plain_ndjson_lines, search_psta_with_app_names};
 
 pub const MAX_BATCH_RECORDS_NORMAL: usize = 20;
@@ -269,12 +269,12 @@ impl SansIoSync {
                 record_id,
                 app_key,
                 app_name,
-                browser_family: rec_bf,
                 window_title,
                 start_at,
                 end_at,
                 quality,
                 is_continued,
+                ..
             } => {
                 let eff_os = if app_key.starts_with("android:") {
                     "android"
@@ -282,10 +282,9 @@ impl SansIoSync {
                     host_os
                 };
                 let app_tag = keyring.app_tag_hex(eff_os, app_key);
-                let eff_bf = rec_bf
-                    .as_deref()
-                    .or(browser_family)
-                    .or_else(|| detect_browser_family(app_key));
+                // A host batch can contain many apps. Only web records may inherit
+                // the extension source's browser family.
+                let eff_bf = detect_browser_family(app_key);
                 let browser_tag = eff_bf.map(|b| keyring.browser_tag_hex(b));
                 let clean_name = app_name.as_deref().and_then(|s| observed_name(app_key, s));
                 let name_priority = if clean_name.is_some() { 1 } else { 0 };
@@ -494,7 +493,8 @@ impl SansIoSync {
                     }
                     _ => None,
                 };
-                let bf = meta.browser_family.clone();
+                // Older senders sometimes stamped the whole batch with one browser.
+                let bf = detect_browser_family(&meta.app_key).map(str::to_owned);
                 Ok((
                     meta.os,
                     bf.clone(),
@@ -513,6 +513,7 @@ impl SansIoSync {
             }
             EncryptedIngestRecord::WebSession {
                 record_id,
+                browser_tag,
                 url_tag,
                 enc_url,
                 enc_title,
@@ -528,12 +529,17 @@ impl SansIoSync {
                     Some(ct) => Some(keyring.decrypt_str_b64(&format!("v1:page_title:{url_tag}"), ct)?),
                     None => None,
                 };
+                let family = browser_tag.as_deref().and_then(|tag| {
+                    BROWSER_FAMILIES.iter().copied()
+                        .find(|family| keyring.browser_tag_hex(family).eq_ignore_ascii_case(tag))
+                        .map(str::to_owned)
+                });
                 Ok((
                     fallback_os.to_string(),
-                    None,
+                    family.clone(),
                     IngestRecord::WebSession {
                         record_id: record_id.clone(),
-                        browser_family: None,
+                        browser_family: family,
                         url,
                         domain,
                         title,

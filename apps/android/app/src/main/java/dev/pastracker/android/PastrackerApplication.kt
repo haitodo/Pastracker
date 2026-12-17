@@ -32,6 +32,7 @@ class PastrackerApplication : Application() {
     companion object {
         const val WORK_USAGE_COLLECT = "pastracker_usage_collect_3h"
         const val WORK_CLOUD_SYNC = "pastracker_cloud_sync_6h"
+        const val DEFAULT_DAY_CUTOFF_HOUR = 0
         private const val PREF_NAME = "pastracker_ce_prefs"
 
         fun dbPath(context: Context): String =

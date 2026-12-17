@@ -606,6 +606,15 @@ impl LocalStore {
         stmt.query_row([key], |r| r.get(0)).optional()
     }
 
+    /// Unset cutoffs use local midnight. Keep any explicitly chosen hour.
+    pub fn day_cutoff_hour(&self) -> rusqlite::Result<u8> {
+        Ok(self
+            .get_kv("day_cutoff_hour")?
+            .and_then(|value| value.parse::<u8>().ok())
+            .filter(|&hour| hour <= 12)
+            .unwrap_or(0))
+    }
+
     pub fn set_kv(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
@@ -1052,17 +1061,14 @@ impl LocalStore {
                 record_id,
                 app_key,
                 app_name,
-                browser_family: rec_bf,
                 window_title,
                 start_at,
                 end_at,
                 quality,
                 is_continued,
+                ..
             } => {
-                let bf = rec_bf
-                    .as_deref()
-                    .or(browser_family)
-                    .or_else(|| detect_browser_family(app_key));
+                let bf = detect_browser_family(app_key);
                 let app_name = app_name.as_deref().and_then(|n| observed_name(app_key, n));
                 if let Some(name) = app_name {
                     Self::cache_name(tx, app_key, os, name, *end_at, source)?;
@@ -1074,7 +1080,7 @@ impl LocalStore {
                      ON CONFLICT(source_id, start_at, record_id) DO UPDATE SET
                        end_at = MAX(cached_app_sessions.end_at, excluded.end_at),
                        app_name = COALESCE(excluded.app_name, cached_app_sessions.app_name),
-                       browser_family = COALESCE(excluded.browser_family, cached_app_sessions.browser_family),
+                       browser_family = excluded.browser_family,
                        window_title = COALESCE(excluded.window_title, cached_app_sessions.window_title),
                        quality = MIN(cached_app_sessions.quality, excluded.quality),
                        is_continued = MIN(cached_app_sessions.is_continued, excluded.is_continued)
@@ -1121,6 +1127,7 @@ impl LocalStore {
                        is_continued = MIN(cached_web_sessions.is_continued, excluded.is_continued)
                      WHERE excluded.end_at > cached_web_sessions.end_at
                         OR excluded.quality < cached_web_sessions.quality
+                        OR (cached_web_sessions.browser_family IS NULL AND excluded.browser_family IS NOT NULL)
                         OR (cached_web_sessions.title IS NULL AND excluded.title IS NOT NULL)",
                     params![
                         source_id,
@@ -2458,33 +2465,38 @@ impl LocalStore {
 
     // ---------- Range Query Helpers ----------
 
+    fn read_app_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppSessionRecord> {
+        let app_key: String = row.get(3)?;
+        // Cached rows from older sync clients may carry another app's browser family.
+        // Resolve it from the same identifier as the collectors, including for old history.
+        Ok(AppSessionRecord {
+            record_id: row.get(0)?,
+            source_id: row.get(1)?,
+            os: row.get(2)?,
+            browser_family: detect_browser_family(&app_key).map(str::to_owned),
+            app_key,
+            app_name: row.get(4)?,
+            window_title: row.get(5)?,
+            start_at: row.get(6)?,
+            end_at: row.get(7)?,
+            quality: row.get(8)?,
+            is_continued: row.get(9)?,
+        })
+    }
+
     pub fn query_app_sessions(
         &self,
         from_ms: i64,
         to_ms: i64,
     ) -> rusqlite::Result<Vec<AppSessionRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT record_id, source_id, os, app_key, app_name, browser_family, window_title, start_at, end_at, quality, is_continued
+            "SELECT record_id, source_id, os, app_key, app_name, window_title, start_at, end_at, quality, is_continued
              FROM cached_app_sessions
              WHERE start_at > ?1 AND start_at < ?2 AND end_at > ?3
              ORDER BY start_at ASC",
         )?;
         let rows = stmt
-            .query_map(params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms], |r| {
-                Ok(AppSessionRecord {
-                    record_id: r.get(0)?,
-                    source_id: r.get(1)?,
-                    os: r.get(2)?,
-                    app_key: r.get(3)?,
-                    app_name: r.get(4)?,
-                    browser_family: r.get(5)?,
-                    window_title: r.get(6)?,
-                    start_at: r.get(7)?,
-                    end_at: r.get(8)?,
-                    quality: r.get(9)?,
-                    is_continued: r.get(10)?,
-                })
-            })?
+            .query_map(params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms], Self::read_app_session)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2611,7 +2623,7 @@ impl LocalStore {
         limit: usize,
     ) -> rusqlite::Result<Vec<AppSessionRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT record_id, source_id, os, app_key, app_name, browser_family, window_title, start_at, end_at, quality, is_continued
+            "SELECT record_id, source_id, os, app_key, app_name, window_title, start_at, end_at, quality, is_continued
              FROM cached_app_sessions
              WHERE start_at > ?1 AND start_at < ?2 AND end_at > ?3
                AND os = ?4
@@ -2637,21 +2649,7 @@ impl LocalStore {
             }
             let matches = stmt.query_map(
                 params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms, os, packages, limit as i64],
-                |r| {
-                    Ok(AppSessionRecord {
-                        record_id: r.get(0)?,
-                        source_id: r.get(1)?,
-                        os: r.get(2)?,
-                        app_key: r.get(3)?,
-                        app_name: r.get(4)?,
-                        browser_family: r.get(5)?,
-                        window_title: r.get(6)?,
-                        start_at: r.get(7)?,
-                        end_at: r.get(8)?,
-                        quality: r.get(9)?,
-                        is_continued: r.get(10)?,
-                    })
-                },
+                Self::read_app_session,
             )?;
             for row in matches {
                 rows.push(row?);

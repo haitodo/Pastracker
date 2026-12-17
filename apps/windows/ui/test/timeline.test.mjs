@@ -11,6 +11,7 @@ test("the timeline renders inside the unified shell with a resizable detail side
   });
   t.after(() => vite.close());
   const { App } = await vite.ssrLoadModule("/src/App.tsx");
+  const { readBootCutoffHour } = await vite.ssrLoadModule("/src/api.ts");
   const { ActivityTimelinePanel } = await vite.ssrLoadModule("/src/components/ActivityTimelinePanel.tsx");
   const { TimelineBlockInspector } = await vite.ssrLoadModule("/src/components/timeline/TimelineBlockInspector.tsx");
   const { DetailPanelContent } = await vite.ssrLoadModule("/src/components/DetailPanel.tsx");
@@ -41,6 +42,7 @@ test("the timeline renders inside the unified shell with a resizable detail side
     } else {
       delete globalThis.window;
     }
+    assert.equal(readBootCutoffHour(), boot ? 4 : 0);
     const appHtml = renderToStaticMarkup(createElement(App));
     assert.match(appHtml, boot ? /仕事/ : /読み込み中/);
     assert.match(appHtml, /role="separator"[^>]*aria-valuenow="460"/);
@@ -103,6 +105,7 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
 
   const {
     buildAccentStripeBackground,
+    computeActiveHourRange,
     computeDayTopApps,
     computeFitPxPerHour,
     computeRangeZoomTarget,
@@ -116,6 +119,8 @@ test("zoom-linked consolidation merges fragmented switches at standard zoom, unp
   const { TimelineBlockInspector } = await vite.ssrLoadModule("/src/components/timeline/TimelineBlockInspector.tsx");
 
   const dayStart = Date.parse("2026-12-14T04:00:00+09:00");
+  assert.deepEqual(computeActiveHourRange(0, []), { startHourOffset: 8, endHourOffset: 21 });
+  assert.deepEqual(computeActiveHourRange(dayStart, [], null, 4), { startHourOffset: 4, endHourOffset: 17 });
   const atMin = (m) => dayStart + m * 60_000;
   const mkBlock = (key, startMin, endMin, catId, catName, catColor, appKey, appName) => ({
     id: key,

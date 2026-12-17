@@ -345,21 +345,15 @@ pub fn deterministic_brand_color(key: &str) -> String {
     PALETTE[(hash as usize) % PALETTE.len()].to_string()
 }
 
+pub(crate) const BROWSER_FAMILIES: &[&str] = &[
+    "edge", "chrome", "firefox", "brave", "vivaldi", "opera", "arc", "zen", "unknown",
+];
+
 pub fn detect_browser_family(app_key: &str) -> Option<&'static str> {
     let k = app_key.to_ascii_lowercase();
     let exe = exe_file_name(&k);
     if let Some(fam) = k.strip_prefix("browser:") {
-        return match fam {
-            "edge" => Some("edge"),
-            "chrome" => Some("chrome"),
-            "firefox" => Some("firefox"),
-            "brave" => Some("brave"),
-            "vivaldi" => Some("vivaldi"),
-            "opera" => Some("opera"),
-            "arc" => Some("arc"),
-            "zen" => Some("zen"),
-            _ => None,
-        };
+        return BROWSER_FAMILIES.iter().copied().find(|&known| known == fam);
     }
     if exe == "msedge.exe" || k == "android:com.microsoft.emmx" {
         Some("edge")

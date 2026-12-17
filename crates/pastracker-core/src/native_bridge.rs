@@ -218,8 +218,7 @@ pub fn handle_native_bridge_request(
         .filter(|&ts| (host_now_ms - ts).abs() <= 60_000)
         .unwrap_or(host_now_ms);
     let win_sid = store.get_kv("windows_source_id")?;
-    let day_cutoff_hour = store.get_kv("day_cutoff_hour")?
-        .and_then(|v| v.parse::<u8>().ok()).filter(|h| *h <= 12).or(Some(4));
+    let day_cutoff_hour = Some(store.day_cutoff_hour()?);
     if let Some(ref wsid) = win_sid {
         let _ = store.resume_if_due_or_manual(wsid, "windows", now_ms, false);
     }

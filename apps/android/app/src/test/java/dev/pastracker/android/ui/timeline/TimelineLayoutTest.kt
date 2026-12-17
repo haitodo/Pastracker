@@ -167,6 +167,12 @@ class TimelineLayoutTest {
     }
 
     @Test
+    fun emptyTimelineKeepsTheSameClockHoursAcrossCutoffs() {
+        assertEquals(VisibleHourRange(8, 21), TimelineLayout.computeActiveHourRange(dayStartMs, emptyList()))
+        assertEquals(VisibleHourRange(4, 17), TimelineLayout.computeActiveHourRange(dayStartMs, emptyList(), dayCutoffHour = 4))
+    }
+
+    @Test
     fun activeHourRangeTrimsEmptySleepHoursAndKeepsMinimum8Hours() {
         val raw = listOf(block("b1", 6 * 60, 7 * 60 + 30))
         val range = TimelineLayout.computeActiveHourRange(dayStartMs, listOf(raw), nowMs = null)

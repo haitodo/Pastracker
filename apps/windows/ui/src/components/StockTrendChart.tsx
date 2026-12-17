@@ -7,7 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { currentLogicalDate } from "../dates";
+import { currentLogicalDate, DEFAULT_DAY_CUTOFF_HOUR } from "../dates";
 import { formatDuration } from "../types";
 import {
   buildAreaPath,
@@ -169,7 +169,7 @@ export function StockTrendChart({
   values,
   activeDays30d,
   avgDaily30dSec,
-  dayCutoffHour = 4,
+  dayCutoffHour = DEFAULT_DAY_CUTOFF_HOUR,
   anchorDate,
   entityResetKey,
 }: StockTrendChartProps) {

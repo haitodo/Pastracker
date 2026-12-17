@@ -104,8 +104,8 @@ export function TimelineCanvasWeek({
     );
     const todayDay = data.days.find((d) => d.is_today);
     const relNow = todayDay ? data.as_of_ms - todayDay.start_at : null;
-    return computeActiveHourRange(0, normalizedBlocks, relNow);
-  }, [trimToActive, data.days, data.as_of_ms, showIdle]);
+    return computeActiveHourRange(0, normalizedBlocks, relNow, data.day_cutoff_hour);
+  }, [trimToActive, data.days, data.as_of_ms, data.day_cutoff_hour, showIdle]);
 
   const visibleHours = Math.max(1, hourRange.endHourOffset - hourRange.startHourOffset);
   const visibleStartRelMs = hourRange.startHourOffset * 3_600_000;

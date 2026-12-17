@@ -342,7 +342,7 @@ pub(crate) fn build_effective_spans_from_rows(
     // Collect browser foreground intervals per browser_family on Windows for EffectiveWeb clipping
     let mut browser_fg_by_family: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
     let mut browser_app_key_by_family: HashMap<String, String> = HashMap::new();
-    let mut effective_app_pieces: Vec<(&AppSessionRecord, i64, i64)> = Vec::new();
+    let mut effective_app_pieces = Vec::new();
     let mut known_windows = inactive_windows;
 
     for row in app_rows {
@@ -366,23 +366,18 @@ pub(crate) fn build_effective_spans_from_rows(
         let mask = inactive_by_source
             .get(row.source_id.as_str())
             .map_or(&[][..], Vec::as_slice);
+        let family = detect_browser_family(&row.app_key);
         for (s, e) in subtract_interval_set(&[clipped], mask) {
-            if dev == "windows" {
-                if let Some(bf) = row
-                    .browser_family
-                    .as_deref()
-                    .or_else(|| detect_browser_family(&row.app_key))
-                {
-                    browser_fg_by_family
-                        .entry(bf.to_string())
-                        .or_default()
-                        .push((s, e));
-                    browser_app_key_by_family
-                        .entry(bf.to_string())
-                        .or_insert_with(|| row.app_key.clone());
-                }
+            if dev == "windows" && let Some(bf) = family {
+                browser_fg_by_family
+                    .entry(bf.to_string())
+                    .or_default()
+                    .push((s, e));
+                browser_app_key_by_family
+                    .entry(bf.to_string())
+                    .or_insert_with(|| row.app_key.clone());
             }
-            effective_app_pieces.push((row, s, e));
+            effective_app_pieces.push((row, family, s, e));
         }
     }
 
@@ -391,13 +386,30 @@ pub(crate) fn build_effective_spans_from_rows(
     let mut web_covered_by_family: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
 
     if scope != DeviceScope::Android {
+        // Older pulls lost the web session's family. Prefer another record from the
+        // same extension, then a single browser in the foreground during this visit.
+        let source_families: HashMap<_, _> = web_rows
+            .iter()
+            .filter_map(|w| Some((w.source_id.as_str(), w.browser_family.as_deref()?)))
+            .collect();
         let mut seen_web_ranges: Vec<(i64, i64)> = Vec::new();
         for w in web_rows {
             let clipped = (w.start_at.max(from_ms), w.end_at.min(to_ms));
             if clipped.1 <= clipped.0 {
                 continue;
             }
-            let bf = w.browser_family.as_deref().unwrap_or("edge");
+            let bf = w
+                .browser_family
+                .as_deref()
+                .or_else(|| source_families.get(w.source_id.as_str()).copied())
+                .or_else(|| {
+                    let mut matches = browser_fg_by_family.iter().filter(|(_, intervals)| {
+                        intervals.iter().any(|&(s, e)| s < clipped.1 && e > clipped.0)
+                    });
+                    let (family, _) = matches.next()?;
+                    matches.next().is_none().then_some(family.as_str())
+                })
+                .unwrap_or("unknown");
             let allowed = if let Some(b_fg) = browser_fg_by_family.get(bf) {
                 intersect_interval_sets(&[clipped], b_fg)
             } else if browser_fg_by_family.is_empty() {
@@ -469,7 +481,7 @@ pub(crate) fn build_effective_spans_from_rows(
     }
 
     // Add app spans, subtracting EffectiveWeb overlay from browser app intervals so browser time is never double-counted
-    for (row, s, e) in effective_app_pieces {
+    for (row, family, s, e) in effective_app_pieces {
         let dev = if row.os == "android" {
             "android"
         } else {
@@ -478,27 +490,17 @@ pub(crate) fn build_effective_spans_from_rows(
         if privacy.is_app_excluded(dev, &row.app_key) {
             continue;
         }
-        let residual = if dev == "windows" {
-            if let Some(bf) = row
-                .browser_family
-                .as_deref()
-                .or_else(|| detect_browser_family(&row.app_key))
-            {
-                if let Some(covered) = web_covered_by_family.get(bf) {
-                    subtract_interval_set(&[(s, e)], covered)
-                } else {
-                    vec![(s, e)]
-                }
-            } else {
-                vec![(s, e)]
-            }
+        let residual = if dev == "windows"
+            && let Some(covered) = family.and_then(|bf| web_covered_by_family.get(bf))
+        {
+            subtract_interval_set(&[(s, e)], covered)
         } else {
             vec![(s, e)]
         };
 
         let ameta = apps_meta.get(&row.app_key);
         let apreset = app_preset(&row.app_key);
-        let display_name = names.resolve(&row.app_key, row.app_name.as_deref(), row.browser_family.as_deref());
+        let display_name = names.resolve(&row.app_key, row.app_name.as_deref(), family);
         let raw_cat_id = ameta
             .map(|m| m.category_id.as_str())
             .or_else(|| apreset.as_ref().map(|p| p.category_id))
@@ -510,12 +512,6 @@ pub(crate) fn build_effective_spans_from_rows(
             .or_else(|| apreset.as_ref().map(|p| p.brand_color.to_string()))
             .unwrap_or_else(|| deterministic_brand_color(&row.app_key));
 
-        let app_bf = row
-            .browser_family
-            .as_deref()
-            .or_else(|| detect_browser_family(&row.app_key))
-            .map(str::to_string);
-
         for (rs, re) in residual {
             effective_spans.push(EffectiveSpan {
                 record_id: row.record_id.clone(),
@@ -525,8 +521,8 @@ pub(crate) fn build_effective_spans_from_rows(
                 entity_key: row.app_key.clone(),
                 display_name: display_name.clone(),
                 entity_type: "app".to_string(),
-                browser_family: app_bf.clone(),
-                browser_app_key: app_bf.as_ref().map(|_| row.app_key.clone()),
+                browser_family: family.map(str::to_owned),
+                browser_app_key: family.map(|_| row.app_key.clone()),
                 category,
                 category_id: category_id.clone(),
                 category_name: category_name.clone(),
@@ -935,6 +931,21 @@ fn timeline_interruption(
     }
 }
 
+fn logical_days<const N: usize>(start: NaiveDate, tz: Tz, cutoff: u8) -> [(i64, i64); N] {
+    std::array::from_fn(|i| logical_day_bounds(start + Duration::days(i as i64), tz, cutoff))
+}
+
+// A session can straddle a user-selected boundary. Split only its duration,
+// leaving the session and visit count intact.
+fn daily_overlaps(span: &EffectiveSpan, days: &[(i64, i64)]) -> impl Iterator<Item = (usize, i64)> {
+    let first = days.partition_point(|&(_, end)| end <= span.start_at);
+    days.iter()
+        .enumerate()
+        .skip(first)
+        .take_while(move |&(_, &(start, _))| start < span.end_at)
+        .map(move |(i, &(start, end))| (i, end.min(span.end_at) - start.max(span.start_at)))
+}
+
 pub fn compute_apps_sites_view(
     store: &LocalStore,
     anchor_date: NaiveDate,
@@ -969,27 +980,21 @@ pub fn compute_apps_sites_view_with_live(
     let (_, to_ms) = logical_day_bounds(end_date, tz, day_cutoff_hour);
     let spans = build_effective_spans_with_live(store, from_ms, to_ms, scope, live)?;
 
-    let mut prod_sec = 0u32;
-    let mut soc_sec = 0u32;
-    let mut ent_sec = 0u32;
-    let mut oth_sec = 0u32;
-    let mut by_cat_id: HashMap<String, u32> = HashMap::new();
+    // Keep fractions until the final totals, as the ranked app rows do.
+    let mut by_role: HashMap<CategoryRole, i64> = HashMap::new();
+    let mut by_cat_id: HashMap<&str, i64> = HashMap::new();
     for sp in &spans {
-        let s = ((sp.end_at - sp.start_at) / 1000).max(0) as u32;
-        *by_cat_id.entry(sp.category_id.clone()).or_insert(0) += s;
-        match sp.category_role {
-            CategoryRole::Focus => prod_sec += s,
-            CategoryRole::Communication => soc_sec += s,
-            CategoryRole::Distraction => ent_sec += s,
-            CategoryRole::Neutral => oth_sec += s,
-        }
+        let ms = (sp.end_at - sp.start_at).max(0);
+        *by_cat_id.entry(&sp.category_id).or_default() += ms;
+        *by_role.entry(sp.category_role).or_default() += ms;
     }
-    let total_sec = prod_sec + soc_sec + ent_sec + oth_sec;
+    let role_sec = |role| (by_role.get(&role).copied().unwrap_or_default() / 1000) as u32;
+    let total_sec = (by_role.values().sum::<i64>() / 1000) as u32;
     let all_cats = store.list_categories()?;
     let category_totals: Vec<CategoryDurationSlice> = all_cats
         .into_iter()
         .filter_map(|c| {
-            let sec = by_cat_id.get(&c.id).copied().unwrap_or(0);
+            let sec = (by_cat_id.get(c.id.as_str()).copied().unwrap_or_default() / 1000) as u32;
             if sec == 0 && c.is_system {
                 return None;
             }
@@ -1009,37 +1014,23 @@ pub fn compute_apps_sites_view_with_live(
 
     // Attach 14-day sparkline per entity (both flat and browser-grouped views)
     let spark_start = anchor_date - Duration::days(13);
-    let (sf_ms, _) = logical_day_bounds(spark_start, tz, day_cutoff_hour);
-    let (_, st_ms) = logical_day_bounds(anchor_date, tz, day_cutoff_hour);
-    let spark_spans = build_effective_spans_with_live(store, sf_ms, st_ms, scope, live)?;
-    let mut spark_map: HashMap<String, Vec<u32>> = HashMap::new();
-    let mut grouped_spark_map: HashMap<String, Vec<u32>> = HashMap::new();
+    let days = logical_days::<14>(spark_start, tz, day_cutoff_hour);
+    let spark_spans = build_effective_spans_with_live(store, days[0].0, days[13].1, scope, live)?;
+    let mut spark_map: HashMap<String, [i64; 14]> = HashMap::new();
+    let mut grouped_spark_map: HashMap<String, [i64; 14]> = HashMap::new();
     for sp in &spark_spans {
-        let ld = logical_date_for_utc(sp.start_at, tz, day_cutoff_hour);
-        let idx = (ld - spark_start).num_days();
-        if (0..14).contains(&idx) {
-            let dur = ((sp.end_at - sp.start_at) / 1000).max(0) as u32;
-            let arr = spark_map
-                .entry(sp.entity_key.clone())
-                .or_insert_with(|| vec![0u32; 14]);
-            arr[idx as usize] += dur;
-
-            let gkey = app_grouped_key_for_span(sp);
-            let garr = grouped_spark_map
-                .entry(gkey)
-                .or_insert_with(|| vec![0u32; 14]);
-            garr[idx as usize] += dur;
+        let flat = spark_map.entry(sp.entity_key.clone()).or_default();
+        let grouped = grouped_spark_map.entry(app_grouped_key_for_span(sp)).or_default();
+        for (idx, ms) in daily_overlaps(sp, &days) {
+            flat[idx] += ms;
+            grouped[idx] += ms;
         }
     }
-    for item in &mut items {
-        item.sparkline_14d = spark_map
-            .remove(&item.key)
-            .unwrap_or_else(|| vec![0u32; 14]);
-    }
-    for item in &mut app_grouped_items {
-        item.sparkline_14d = grouped_spark_map
-            .remove(&item.key)
-            .unwrap_or_else(|| vec![0u32; 14]);
+    for (rows, totals) in [(&mut items, spark_map), (&mut app_grouped_items, grouped_spark_map)] {
+        for item in rows {
+            let daily_ms = totals.get(&item.key).copied().unwrap_or_default();
+            item.sparkline_14d = daily_ms.map(|ms| (ms / 1000) as u32).to_vec();
+        }
     }
 
     let app_grouped_total_items = app_grouped_items.len();
@@ -1047,10 +1038,10 @@ pub fn compute_apps_sites_view_with_live(
         period_label: label.to_string(),
         total_items: items.len(),
         total_sec,
-        productivity_sec: prod_sec,
-        social_sec: soc_sec,
-        entertainment_sec: ent_sec,
-        other_sec: oth_sec,
+        productivity_sec: role_sec(CategoryRole::Focus),
+        social_sec: role_sec(CategoryRole::Communication),
+        entertainment_sec: role_sec(CategoryRole::Distraction),
+        other_sec: role_sec(CategoryRole::Neutral),
         category_totals,
         items,
         app_grouped_items,
@@ -1079,9 +1070,10 @@ pub fn compute_entity_detail_for_period(
     scope: DeviceScope,
 ) -> rusqlite::Result<Option<EntityDetailViewModel>> {
     let start_30 = anchor_date - Duration::days(29);
-    let (from_30, _) = logical_day_bounds(start_30, tz, day_cutoff_hour);
-    let (_, to_now) = logical_day_bounds(anchor_date, tz, day_cutoff_hour);
-    let spans = build_effective_spans(store, from_30, to_now, scope)?;
+    let days = logical_days::<30>(start_30, tz, day_cutoff_hour);
+    let from_30 = days[0].0;
+    let (today_from, today_to) = days[29];
+    let spans = build_effective_spans(store, from_30, today_to, scope)?;
 
     let bf_opt = detect_browser_family(entity_key);
     let is_android_key = entity_key.starts_with("android:");
@@ -1124,38 +1116,23 @@ pub fn compute_entity_detail_for_period(
     let apps_meta = store.load_app_categories(&names)?;
     let categories_map = store.load_categories_map()?;
 
-    let (today_from, today_to) = logical_day_bounds(anchor_date, tz, day_cutoff_hour);
-    let week_off = anchor_date.weekday().num_days_from_monday() as i64;
-    let (week_from, _) =
-        logical_day_bounds(anchor_date - Duration::days(week_off), tz, day_cutoff_hour);
-
-    let mut today_ms = 0i64;
-    let mut week_ms = 0i64;
-    let mut all_ms = 0i64;
+    let week_start = 29 - anchor_date.weekday().num_days_from_monday() as usize;
+    let week_from = days[week_start].0;
     let mut visits_total = 0u32;
-    let mut last_30d_ms = vec![0i64; 30];
+    let mut last_30d_ms = [0i64; 30];
 
     for sp in &matching {
-        let dur_ms = (sp.end_at - sp.start_at).max(0);
-        all_ms += dur_ms;
         if sp.is_continued == 0 {
             visits_total += 1;
         }
-        let t_overlap = (sp.end_at.min(today_to) - sp.start_at.max(today_from)).max(0);
-        today_ms += t_overlap;
-        let w_overlap = (sp.end_at.min(today_to) - sp.start_at.max(week_from)).max(0);
-        week_ms += w_overlap;
-
-        let ld = logical_date_for_utc(sp.start_at, tz, day_cutoff_hour);
-        let idx = (ld - start_30).num_days();
-        if (0..30).contains(&idx) {
-            last_30d_ms[idx as usize] += dur_ms;
+        for (idx, ms) in daily_overlaps(sp, &days) {
+            last_30d_ms[idx] += ms;
         }
     }
 
-    let today_sec = (today_ms / 1000) as u32;
-    let week_sec = (week_ms / 1000) as u32;
-    let all_sec = (all_ms / 1000) as u32;
+    let today_sec = (last_30d_ms[29] / 1000) as u32;
+    let week_sec = (last_30d_ms[week_start..].iter().sum::<i64>() / 1000) as u32;
+    let all_sec = (last_30d_ms.iter().sum::<i64>() / 1000) as u32;
     let last_30d: Vec<u32> = last_30d_ms.into_iter().map(|ms| (ms / 1000) as u32).collect();
 
     let active_days_30d = last_30d.iter().filter(|&&v| v > 0).count() as u32;
@@ -1230,7 +1207,7 @@ pub fn compute_entity_detail_for_period(
     let (normalized_period, bd_from, bd_to) = match period {
         "today" => ("today", today_from, today_to),
         "week" => ("week", week_from, today_to),
-        _ => ("all", from_30, to_now),
+        _ => ("all", from_30, today_to),
     };
 
     let mut breakdown_total_ms = 0i64;
@@ -1514,7 +1491,7 @@ pub fn compute_entity_detail_for_period(
         let visits = history_visits(
             store,
             from_30,
-            to_now,
+            today_to,
             None,
             Some(&canonical_key),
             None,
@@ -2311,7 +2288,7 @@ fn app_grouped_key_for_span(sp: &EffectiveSpan) -> String {
         if let Some(ref bak) = sp.browser_app_key {
             return bak.clone();
         }
-        let bf = sp.browser_family.as_deref().unwrap_or("edge");
+        let bf = sp.browser_family.as_deref().unwrap_or("unknown");
         return synthetic_browser_key(bf);
     }
     sp.entity_key.clone()
@@ -2348,7 +2325,7 @@ pub(crate) fn aggregate_app_grouped_entities(
 
         let entry = map.entry(gkey.clone()).or_insert_with(|| {
             if is_web_into_browser {
-                let bf = sp.browser_family.as_deref().unwrap_or("edge");
+                let bf = sp.browser_family.as_deref().unwrap_or("unknown");
                 let ameta = apps_meta.get(&gkey);
                 let apreset = app_preset(&gkey);
                 let bpreset = browser_family_preset(bf);

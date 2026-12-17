@@ -1,4 +1,5 @@
 import { categoryAccent } from "../../categoryAccent";
+import { DEFAULT_DAY_CUTOFF_HOUR } from "../../dates";
 import type {
   TimelineBlock,
   TimelineBlockEntityItem,
@@ -282,6 +283,7 @@ export function computeActiveHourRange(
   dayStartMs: number,
   blocksList: TimelineBlock[][],
   nowMs?: number | null,
+  dayCutoffHour = DEFAULT_DAY_CUTOFF_HOUR,
 ): VisibleHourRange {
   let minMin = Number.POSITIVE_INFINITY;
   let maxMin = Number.NEGATIVE_INFINITY;
@@ -311,8 +313,8 @@ export function computeActiveHourRange(
   }
 
   if (!Number.isFinite(minMin) || !Number.isFinite(maxMin)) {
-    // Default working day window (08:00..21:00 if cutoff=04:00 -> offset 4..17)
-    return { startHourOffset: 4, endHourOffset: 17 };
+    // Keep the empty timeline at 08:00–21:00 in local time.
+    return { startHourOffset: Math.max(0, 8 - dayCutoffHour), endHourOffset: 21 - dayCutoffHour };
   }
 
   let startHour = Math.max(0, Math.floor(minMin / 60) - 1);

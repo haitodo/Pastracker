@@ -124,7 +124,9 @@ private fun PastrackerAndroidApp() {
     var tab by rememberSaveable { mutableStateOf(MainTab.Timeline) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var scope by rememberSaveable { mutableStateOf("all") }
-    var cutoffHour by rememberSaveable { mutableIntStateOf(uiPrefs.getInt("day_cutoff_hour", 4)) }
+    var cutoffHour by rememberSaveable {
+        mutableIntStateOf(uiPrefs.getInt("day_cutoff_hour", PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR))
+    }
 
     var headerActiveSec by remember { mutableIntStateOf(0) }
     var isPaused by remember { mutableStateOf(false) }
@@ -135,7 +137,7 @@ private fun PastrackerAndroidApp() {
 
     var categories by remember { mutableStateOf<List<CategoryDef>>(emptyList()) }
     var appsPeriod by rememberSaveable { mutableStateOf("week") }
-    var appsJson by remember { mutableStateOf<JSONObject?>(null) }
+    var appsJson by remember(scope, cutoffHour, appsPeriod) { mutableStateOf<JSONObject?>(null) }
     var historyJson by remember { mutableStateOf<JSONObject?>(null) }
     var historyLoading by remember { mutableStateOf(false) }
     var webQuery by rememberSaveable { mutableStateOf("") }

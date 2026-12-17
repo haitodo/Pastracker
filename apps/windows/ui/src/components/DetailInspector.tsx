@@ -1,4 +1,5 @@
 import { categoryAccent } from "../categoryAccent";
+import { DEFAULT_DAY_CUTOFF_HOUR } from "../dates";
 import { useEffect, useState, type ReactNode } from "react";
 import { getAppIcons, getAppIconStatus, triggerSyncNow } from "../api";
 import {
@@ -191,7 +192,7 @@ export function DetailInspector({
   detail,
   categories,
   period,
-  dayCutoffHour = 4,
+  dayCutoffHour = DEFAULT_DAY_CUTOFF_HOUR,
   onChangePeriod,
   onInspectDomain,
   headerAction,

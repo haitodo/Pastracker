@@ -1,5 +1,6 @@
 package dev.pastracker.android.ui.timeline
 
+import dev.pastracker.android.PastrackerApplication
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -301,6 +302,7 @@ object TimelineLayout {
         dayStartMs: Long,
         blocksList: List<List<TimelineBlock>>,
         nowMs: Long? = null,
+        dayCutoffHour: Int = PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR,
     ): VisibleHourRange {
         var minMin = Double.POSITIVE_INFINITY
         var maxMin = Double.NEGATIVE_INFINITY
@@ -330,7 +332,8 @@ object TimelineLayout {
         }
 
         if (!minMin.isFinite() || !maxMin.isFinite()) {
-            return VisibleHourRange(startHourOffset = 4, endHourOffset = 17)
+            // Keep the empty timeline at 08:00–21:00 in local time.
+            return VisibleHourRange(max(0, 8 - dayCutoffHour), 21 - dayCutoffHour)
         }
 
         var startHour = max(0, floor(minMin / 60.0).toInt() - 1)

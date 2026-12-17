@@ -154,7 +154,7 @@ async function loadSettings(): Promise<ExtensionSettings> {
     e2ee_master_key: cur?.e2ee_master_key ?? "",
     synced_history_policy: cur?.synced_history_policy ?? "exclude",
     initial_backfill_hours: cur?.initial_backfill_hours ?? 24,
-    day_cutoff_hour: cur?.day_cutoff_hour ?? 4,
+    day_cutoff_hour: cur?.day_cutoff_hour ?? 0,
     pause_started_at: cur?.pause_started_at ?? null,
     pause_until: cur?.pause_until ?? null,
     last_sync_at: cur?.last_sync_at ?? null,

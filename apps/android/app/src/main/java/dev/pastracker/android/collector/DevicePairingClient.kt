@@ -194,7 +194,8 @@ internal object DevicePairingClient {
             .put("app_sync_token", appSyncToken.trim())
 
         if (includeCutoffHour) {
-            obj.put("day_cutoff_hour", prefs.getInt("day_cutoff_hour", 4).coerceIn(0, 12))
+            val hour = prefs.getInt("day_cutoff_hour", PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR)
+            obj.put("day_cutoff_hour", hour.coerceIn(0, 12))
         }
 
         if (includeCfMonitor) {
@@ -303,7 +304,7 @@ internal object DevicePairingClient {
         val editor = prefs.edit().putString("ingest_endpoint", baseUrl)
         var appliedCutoff: Int? = null
         if (bundleObj.has("day_cutoff_hour") && !bundleObj.isNull("day_cutoff_hour")) {
-            val hr = bundleObj.optInt("day_cutoff_hour", 4).coerceIn(0, 12)
+            val hr = bundleObj.optInt("day_cutoff_hour", PastrackerApplication.DEFAULT_DAY_CUTOFF_HOUR).coerceIn(0, 12)
             editor.putInt("day_cutoff_hour", hr)
             appliedCutoff = hr
         }

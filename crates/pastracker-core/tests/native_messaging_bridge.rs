@@ -13,6 +13,20 @@ use pastracker_core::timeline_blocks::compute_timeline_day_view;
 use pastracker_core::{E2eeKeyring, LocalStore};
 
 #[test]
+fn native_host_defaults_to_midnight_and_preserves_the_selected_cutoff() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let ping = || {
+        let req = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        handle_native_bridge_request(&store, req, 0).unwrap().day_cutoff_hour
+    };
+    assert_eq!(ping(), Some(0));
+    store.set_kv("day_cutoff_hour", "4").unwrap();
+    assert_eq!(ping(), Some(4));
+    store.set_kv("day_cutoff_hour", "0").unwrap();
+    assert_eq!(ping(), Some(0));
+}
+
+#[test]
 fn native_messaging_frame_roundtrip_preserves_utf8_json() {
     let payload = br#"{"protocol_version":1,"type":"ping","source_id":"src-browser-test1"}"#;
     let mut pipe = Vec::new();
