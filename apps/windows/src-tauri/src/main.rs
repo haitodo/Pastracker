@@ -74,7 +74,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         .decorations(false)
         .shadow(true)
         .center()
-        .maximized(start_maximized)
+        .visible(!start_maximized)
         .theme(Some(tauri::Theme::Dark))
         .background_color(DARK_CANVAS)
         .data_directory(udf_dir)
@@ -98,8 +98,15 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.initialization_script(&boot_script);
     }
 
-    // Closing the dashboard exits this process. Save before the native window is destroyed.
     let window = builder.build()?;
+    if start_maximized {
+        // Tauri attaches the frameless resize border during build(). Maximize
+        // afterwards so it receives WM_SIZE and stops intercepting edge clicks.
+        window.maximize()?;
+        window.show()?;
+    }
+
+    // Closing the dashboard exits this process. Save before the native window is destroyed.
     let main = window.clone();
     let minimized = std::sync::atomic::AtomicBool::new(false);
     window.on_window_event(move |event| {

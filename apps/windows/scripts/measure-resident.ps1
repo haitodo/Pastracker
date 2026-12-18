@@ -35,6 +35,26 @@ public static class PastrackerTestWindow {
     public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")]
     public static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int left, top, right, bottom; }
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int x, y; }
+    [DllImport("user32.dll")]
+    private static extern IntPtr ChildWindowFromPoint(IntPtr hwnd, POINT point);
+
+    // Wait for Tauri to install the resize overlay, then hit-test the top-right
+    // pixel of the close button without moving the mouse or requiring focus.
+    public static bool? ResizeBorderAtCorner(IntPtr hwnd) {
+        var border = FindWindowEx(hwnd, IntPtr.Zero, "TAURI_DRAG_RESIZE_BORDERS", null);
+        if (border == IntPtr.Zero || !GetClientRect(hwnd, out var rect)) return null;
+        var target = ChildWindowFromPoint(hwnd, new POINT { x = rect.right - 1, y = 0 });
+        if (target == IntPtr.Zero || target == hwnd) return null;
+        return target == border;
+    }
 }
 '@
 }
@@ -93,10 +113,12 @@ function Open-DashboardFromTray {
 function Assert-DashboardMaximized([Diagnostics.Process]$Ui, [bool]$Expected) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($watch.Elapsed.TotalSeconds -lt 5 -and !$Ui.HasExited) {
-        if ([PastrackerTestWindow]::IsZoomed($Ui.MainWindowHandle) -eq $Expected) { return }
+        $zoomed = [PastrackerTestWindow]::IsZoomed($Ui.MainWindowHandle)
+        $border = [PastrackerTestWindow]::ResizeBorderAtCorner($Ui.MainWindowHandle)
+        if ($zoomed -eq $Expected -and $border -eq !$Expected) { return }
         Start-Sleep -Milliseconds 50
     }
-    throw "Expected dashboard maximized state to be $Expected"
+    throw "Expected dashboard maximized state to be $Expected (IsZoomed=$zoomed, resize border=$border)"
 }
 
 $hwnd = [IntPtr]::Zero
