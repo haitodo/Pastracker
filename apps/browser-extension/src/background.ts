@@ -205,9 +205,8 @@ async function applyNativeHostState(
       const pStart = hp.pause_started_at ?? nowMs;
       const active = await idbGetKv<ActiveWebSession>("active_web_session");
       if (active) {
-        await idbSetKv("active_web_session", null);
+        await persistSessionTransition(active, null, settings.source_id, Math.min(nowMs, pStart));
         await chrome.alarms.clear(ALARM_CHECKPOINT);
-        await persistWebSessionRows(active, settings.source_id, Math.min(nowMs, pStart), 0);
       }
       settings.pause_started_at = pStart;
       settings.pause_until = hp.pause_until ?? null;
@@ -331,13 +330,14 @@ function detectBrowserFamily(): string | null {
   return null;
 }
 
-async function persistWebSessionRows(
-  active: ActiveWebSession,
+async function persistSessionTransition(
+  active: ActiveWebSession | null,
+  next: ActiveWebSession | null,
   sourceId: string,
   endAt: number,
-  quality: number,
+  quality = 0,
 ): Promise<void> {
-  if (endAt - active.startAt < 500) return;
+  if (!active || endAt - active.startAt < 500) return idbSetKv("active_web_session", next);
   const browserFamily = detectBrowserFamily();
   const rows: PendingLogRow[] = [];
   let cur = active.startAt;
@@ -369,17 +369,16 @@ async function persistWebSessionRows(
     cur = chunkEnd;
     cont = 1;
   }
-  await idbPutPending(rows);
+  // A suspended worker must never forget the old session before its rows are durable.
+  await idbPutPending(rows, { active_web_session: next });
 }
 
 async function closeActiveSession(endAt: number, quality = 0): Promise<void> {
   const active = await idbGetKv<ActiveWebSession>("active_web_session");
   if (!active) return;
-  await idbSetKv("active_web_session", null);
-  await chrome.alarms.clear(ALARM_CHECKPOINT);
-
   const settings = await loadSettings();
-  await persistWebSessionRows(active, settings.source_id, endAt, quality);
+  await persistSessionTransition(active, null, settings.source_id, endAt, quality);
+  await chrome.alarms.clear(ALARM_CHECKPOINT);
   scheduleDebouncedLocalFlush();
 }
 
@@ -388,22 +387,12 @@ async function checkpointActiveSession(nowMs: number): Promise<void> {
   if (!active || nowMs - active.startAt < 500) return;
   const settings = await loadSettings();
 
+  const next = { ...active, lastPersistedAt: nowMs };
   if (nowMs - active.startAt >= MAX_INTERVAL_MS - 300_000) {
-    await persistWebSessionRows(active, settings.source_id, nowMs, 0);
-    const rolled: ActiveWebSession = {
-      ...active,
-      startAt: nowMs,
-      lastPersistedAt: nowMs,
-      isContinued: 1,
-    };
-    await idbSetKv("active_web_session", rolled);
-    scheduleDebouncedLocalFlush();
-    return;
+    next.startAt = nowMs;
+    next.isContinued = 1;
   }
-
-  await persistWebSessionRows(active, settings.source_id, nowMs, 0);
-  active.lastPersistedAt = nowMs;
-  await idbSetKv("active_web_session", active);
+  await persistSessionTransition(active, next, settings.source_id, nowMs);
   scheduleDebouncedLocalFlush();
 }
 
@@ -449,11 +438,6 @@ async function startSessionFromTab(
     return;
   }
 
-  const hadPrev = prev !== null;
-  if (hadPrev) {
-    await idbSetKv("active_web_session", null);
-    await persistWebSessionRows(prev, settings.source_id, nowMs, 0);
-  }
   const next: ActiveWebSession = {
     tabId: tab.id,
     windowId: tab.windowId,
@@ -465,7 +449,7 @@ async function startSessionFromTab(
     lastPersistedAt: nowMs,
     isContinued: 0,
   };
-  await idbSetKv("active_web_session", next);
+  await persistSessionTransition(prev, next, settings.source_id, nowMs);
   chrome.alarms.create(ALARM_CHECKPOINT, { periodInMinutes: 5 });
   scheduleDebouncedLocalFlush();
 }

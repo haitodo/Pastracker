@@ -4,6 +4,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 
+mod activity;
+mod history_period;
+mod intervals;
+
+use intervals::{insert_interval, overlaps};
+pub(crate) use intervals::subtract_union;
+pub use intervals::{intersect_interval_sets, subtract_interval_set, total_duration_ms, union_intervals};
+pub use history_period::history_bounds_ms;
+use activity::ActivityRows;
+pub(crate) use activity::TimelineData;
 use crate::app_names::matches_app_query;
 use crate::db::LocalStore;
 use crate::models::*;
@@ -39,9 +49,9 @@ pub(crate) struct EffectiveSpan {
     pub(crate) is_continued: u8,
 }
 
-pub(crate) fn resolve_category_meta<'a>(
+pub(crate) fn resolve_category_meta(
     cat_id: &str,
-    categories: &'a HashMap<String, CategoryDef>,
+    categories: &HashMap<String, CategoryDef>,
 ) -> (String, String, String, CategoryRole, Category) {
     if let Some(def) = categories.get(cat_id) {
         return (
@@ -113,83 +123,6 @@ pub fn parse_tz(tz_name: &str) -> Tz {
     tz_name.parse::<Tz>().unwrap_or(chrono_tz::Asia::Tokyo)
 }
 
-/// Sweep-line union of half-open intervals `[start, end)`.
-pub fn union_intervals(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-    spans.retain(|(s, e)| e > s);
-    if spans.is_empty() {
-        return Vec::new();
-    }
-    spans.sort_unstable_by_key(|&(s, e)| (s, e));
-    let mut merged = Vec::with_capacity(spans.len());
-    let mut cur = spans[0];
-    for &(s, e) in &spans[1..] {
-        if s <= cur.1 {
-            cur.1 = cur.1.max(e);
-        } else {
-            merged.push(cur);
-            cur = (s, e);
-        }
-    }
-    merged.push(cur);
-    merged
-}
-
-pub fn subtract_interval_set(base: &[(i64, i64)], cuts: &[(i64, i64)]) -> Vec<(i64, i64)> {
-    if base.is_empty() || cuts.is_empty() {
-        return base.to_vec();
-    }
-    let cuts = union_intervals(cuts.to_vec());
-    let mut out = Vec::new();
-    for &(mut bs, be) in base {
-        if be <= bs {
-            continue;
-        }
-        for &(cs, ce) in &cuts {
-            if ce <= bs {
-                continue;
-            }
-            if cs >= be {
-                break;
-            }
-            if cs > bs {
-                out.push((bs, cs));
-            }
-            bs = ce.min(be);
-            if bs >= be {
-                break;
-            }
-        }
-        if bs < be {
-            out.push((bs, be));
-        }
-    }
-    out
-}
-
-pub fn intersect_interval_sets(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
-    let a = union_intervals(a.to_vec());
-    let b = union_intervals(b.to_vec());
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let s = a[i].0.max(b[j].0);
-        let e = a[i].1.min(b[j].1);
-        if e > s {
-            out.push((s, e));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
-pub fn total_duration_ms(spans: &[(i64, i64)]) -> i64 {
-    spans.iter().map(|(s, e)| (e - s).max(0)).sum()
-}
-
 /// Build effective spans within `[from_ms, to_ms)` by clipping browser `web_sessions`
 /// against OS browser `app_sessions` and subtracting inactive/away `device_states`.
 pub(crate) fn build_effective_spans(
@@ -201,26 +134,6 @@ pub(crate) fn build_effective_spans(
     build_effective_spans_with_live(store, from_ms, to_ms, scope, None)
 }
 
-pub(crate) fn merge_live_web_sessions(
-    web_rows: &mut Vec<WebSessionRecord>,
-    store: &LocalStore,
-    from_ms: i64,
-    to_ms: i64,
-    as_of_ms: i64,
-) -> rusqlite::Result<()> {
-    for live_ws in store.load_live_web_sessions(from_ms, to_ms, as_of_ms)? {
-        if !web_rows.iter().any(|r| {
-            r.source_id == live_ws.source_id
-                && r.start_at == live_ws.start_at
-                && r.end_at >= live_ws.end_at
-        }) {
-            web_rows.retain(|r| !(r.source_id == live_ws.source_id && r.start_at == live_ws.start_at));
-            web_rows.push(live_ws);
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn build_effective_spans_with_live(
     store: &LocalStore,
     from_ms: i64,
@@ -228,81 +141,29 @@ pub(crate) fn build_effective_spans_with_live(
     scope: DeviceScope,
     live: Option<&ActivityTimelineLive>,
 ) -> rusqlite::Result<Vec<EffectiveSpan>> {
-    let mut app_rows = store.query_app_sessions(from_ms, to_ms)?;
-    let mut web_rows = store.query_web_sessions(from_ms, to_ms)?;
-    let mut state_rows = store.query_device_states(from_ms, to_ms)?;
-    let mut devices = store.load_activity_source_os()?;
-
-    if let Some(live) = live {
-        let live_end = live
-            .foreground
-            .as_ref()
-            .map(|f| f.end_at)
-            .or_else(|| live.states.iter().map(|s| s.end_at).max());
-        if let Some(as_of) = live_end {
-            merge_live_web_sessions(&mut web_rows, store, from_ms, to_ms, as_of)?;
-        }
-        if let Some(ref open) = live.foreground {
-            if open.end_at > from_ms
-                && open.start_at < to_ms
-                && !app_rows
-                    .iter()
-                    .any(|row| row.source_id == open.source_id && row.start_at == open.start_at && row.end_at >= open.end_at)
-            {
-                app_rows.retain(|row| !(row.source_id == open.source_id && row.start_at == open.start_at));
-                devices.insert(open.source_id.clone(), open.os.clone());
-                app_rows.push(open.clone());
-            }
-        }
-        for state in &live.states {
-            if state.end_at > from_ms
-                && state.start_at < to_ms
-                && !state_rows.iter().any(|row| {
-                    row.source_id == state.source_id
-                        && row.state_kind == state.state_kind
-                        && row.start_at == state.start_at
-                        && row.end_at >= state.end_at
-                })
-            {
-                state_rows.retain(|row| {
-                    !(row.source_id == state.source_id
-                        && row.state_kind == state.state_kind
-                        && row.start_at == state.start_at)
-                });
-                state_rows.push(state.clone());
-            }
-        }
-    }
-
-    build_effective_spans_from_rows(
-        store,
-        from_ms,
-        to_ms,
-        scope,
-        &app_rows,
-        &web_rows,
-        &state_rows,
-        Some(&devices),
-    )
+    let as_of = live.and_then(|snapshot| {
+        snapshot.foreground.as_ref().map(|app| app.end_at)
+            .or_else(|| snapshot.states.iter().map(|state| state.end_at).max())
+    });
+    let rows = ActivityRows::load(store, from_ms, to_ms, scope, live, as_of)?;
+    build_effective_spans_from_rows(store, from_ms, to_ms, scope, &rows, &store.load_privacy_engine())
 }
 
 /// Combine recorded browser and operating-system activity using the same rules in each view.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_effective_spans_from_rows(
+fn build_effective_spans_from_rows(
     store: &LocalStore,
     from_ms: i64,
     to_ms: i64,
     scope: DeviceScope,
-    app_rows: &[AppSessionRecord],
-    web_rows: &[WebSessionRecord],
-    state_rows: &[DeviceStateRecord],
-    state_sources: Option<&HashMap<String, String>>,
+    rows: &ActivityRows,
+    privacy: &crate::privacy::PrivacyEngine,
 ) -> rusqlite::Result<Vec<EffectiveSpan>> {
+    let app_rows = &rows.apps;
+    let web_rows = &rows.web;
+    let state_rows = &rows.states;
     let names = store.load_app_names()?;
     let apps_meta = store.load_app_categories(&names)?;
-    let domains_meta = store.load_domains_meta_map()?;
     let categories_map = store.load_categories_map()?;
-    let privacy = store.load_privacy_engine();
 
     // App activity can only be cut by inactivity on the same device.
     let mut inactive_windows = Vec::new();
@@ -325,11 +186,7 @@ pub(crate) fn build_effective_spans_from_rows(
             let os = app_os_by_source
                 .get(st.source_id.as_str())
                 .copied()
-                .or_else(|| {
-                    state_sources
-                        .and_then(|sources| sources.get(&st.source_id))
-                        .map(String::as_str)
-                });
+                .or_else(|| rows.devices.get(&st.source_id).map(String::as_str));
             if os == Some("windows") {
                 inactive_windows.push((s, e));
             }
@@ -367,7 +224,7 @@ pub(crate) fn build_effective_spans_from_rows(
             .get(row.source_id.as_str())
             .map_or(&[][..], Vec::as_slice);
         let family = detect_browser_family(&row.app_key);
-        for (s, e) in subtract_interval_set(&[clipped], mask) {
+        for (s, e) in subtract_union(&[clipped], mask) {
             if dev == "windows" && let Some(bf) = family {
                 browser_fg_by_family
                     .entry(bf.to_string())
@@ -385,7 +242,16 @@ pub(crate) fn build_effective_spans_from_rows(
     let mut effective_spans: Vec<EffectiveSpan> = Vec::new();
     let mut web_covered_by_family: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
 
-    if scope != DeviceScope::Android {
+    if !web_rows.is_empty() {
+        let domains_meta = store.load_domains_meta_map()?;
+        // Reuse the same foreground and inactivity masks for every tab.
+        if browser_fg_by_family.is_empty() {
+            known_windows = union_intervals(known_windows);
+        } else {
+            for ranges in browser_fg_by_family.values_mut() {
+                *ranges = union_intervals(std::mem::take(ranges));
+            }
+        }
         // Older pulls lost the web session's family. Prefer another record from the
         // same extension, then a single browser in the foreground during this visit.
         let source_families: HashMap<_, _> = web_rows
@@ -404,25 +270,36 @@ pub(crate) fn build_effective_spans_from_rows(
                 .or_else(|| source_families.get(w.source_id.as_str()).copied())
                 .or_else(|| {
                     let mut matches = browser_fg_by_family.iter().filter(|(_, intervals)| {
-                        intervals.iter().any(|&(s, e)| s < clipped.1 && e > clipped.0)
+                        overlaps(intervals, clipped).next().is_some()
                     });
                     let (family, _) = matches.next()?;
                     matches.next().is_none().then_some(family.as_str())
                 })
                 .unwrap_or("unknown");
             let allowed = if let Some(b_fg) = browser_fg_by_family.get(bf) {
-                intersect_interval_sets(&[clipped], b_fg)
+                overlaps(b_fg, clipped).collect()
             } else if browser_fg_by_family.is_empty() {
                 // A tab can stand in for Windows activity only where the OS has no record.
                 let cap_e = clipped.1.min(clipped.0 + 30 * 60 * 1000);
-                subtract_interval_set(&[(clipped.0, cap_e)], &known_windows)
+                subtract_union(&[(clipped.0, cap_e)], &known_windows)
             } else {
                 Vec::new()
             };
 
             // Enforce multi-profile exclusivity invariant
-            let exclusive = subtract_interval_set(&allowed, &seen_web_ranges);
+            let exclusive = subtract_union(&allowed, &seen_web_ranges);
+            if exclusive.is_empty() {
+                continue;
+            }
+            for &range in &exclusive {
+                insert_interval(&mut seen_web_ranges, range);
+            }
+            // Excluded sites still consume the time of the foreground browser.
+            web_covered_by_family.entry(bf.to_string()).or_default().extend_from_slice(&exclusive);
             let dom_norm = w.domain.to_ascii_lowercase();
+            if privacy.is_domain_excluded(&dom_norm) {
+                continue;
+            }
             let dmeta = domains_meta.get(&dom_norm);
             let dpreset = domain_preset(&dom_norm);
             let display_name = dmeta
@@ -439,7 +316,6 @@ pub(crate) fn build_effective_spans_from_rows(
                 .map(|m| m.brand_color.clone())
                 .or_else(|| dpreset.as_ref().map(|p| p.brand_color.to_string()))
                 .unwrap_or_else(|| deterministic_brand_color(&dom_norm));
-            let is_excluded_dom = privacy.is_domain_excluded(&dom_norm);
 
             let browser_app_key = browser_app_key_by_family
                 .get(bf)
@@ -447,14 +323,6 @@ pub(crate) fn build_effective_spans_from_rows(
                 .unwrap_or_else(|| synthetic_browser_key(bf));
 
             for (s, e) in exclusive {
-                seen_web_ranges.push((s, e));
-                web_covered_by_family
-                    .entry(bf.to_string())
-                    .or_default()
-                    .push((s, e));
-                if is_excluded_dom {
-                    continue;
-                }
                 effective_spans.push(EffectiveSpan {
                     record_id: w.record_id.clone(),
                     source_id: w.source_id.clone(),
@@ -480,6 +348,9 @@ pub(crate) fn build_effective_spans_from_rows(
         }
     }
 
+    for ranges in web_covered_by_family.values_mut() {
+        *ranges = union_intervals(std::mem::take(ranges));
+    }
     // Add app spans, subtracting EffectiveWeb overlay from browser app intervals so browser time is never double-counted
     for (row, family, s, e) in effective_app_pieces {
         let dev = if row.os == "android" {
@@ -493,11 +364,14 @@ pub(crate) fn build_effective_spans_from_rows(
         let residual = if dev == "windows"
             && let Some(covered) = family.and_then(|bf| web_covered_by_family.get(bf))
         {
-            subtract_interval_set(&[(s, e)], covered)
+            subtract_union(&[(s, e)], covered)
         } else {
             vec![(s, e)]
         };
 
+        if residual.is_empty() {
+            continue;
+        }
         let ameta = apps_meta.get(&row.app_key);
         let apreset = app_preset(&row.app_key);
         let display_name = names.resolve(&row.app_key, row.app_name.as_deref(), family);
@@ -634,101 +508,35 @@ pub fn compute_activity_timeline(
         return Ok(model);
     }
 
-    let mut app_rows = store.query_app_sessions(start_at, observed_end)?;
-    let mut web_rows = store.query_web_sessions(start_at, observed_end)?;
-    let mut state_rows = store.query_device_states(start_at, observed_end)?;
-    let gaps = store.query_collection_gaps(start_at, observed_end)?;
-    let mut devices = store.load_activity_source_os()?;
-    let local_os = match local_device {
-        DeviceScope::Windows => Some("windows"),
-        DeviceScope::Android => Some("android"),
-        DeviceScope::All => None,
-    };
-    let active_pause = model
-        .pause_state
-        .pause_started_at
-        .filter(|_| model.pause_state.is_paused)
-        .map(|since| (since, model.pause_state.pause_until.unwrap_or(now_ms)));
-    let mut pauses: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    for gap in gaps.iter().filter(|gap| gap.reason == "user_paused") {
-        if let Some(os) = devices.get(&gap.source_id) {
-            pauses
-                .entry(os.clone())
-                .or_default()
-                .push((gap.start_at, gap.end_at));
-        }
-    }
-    if let Some(os) = local_os {
-        let bounds = pauses.entry(os.to_string()).or_default();
-        bounds.extend(store.load_paused_intervals(start_at)?);
-        bounds.extend(active_pause);
-    }
-
+    let TimelineData {
+        spans,
+        states: state_rows,
+        devices,
+        gaps,
+        local_os,
+        active_pause,
+        pauses,
+        live_app,
+        live_states,
+        privacy,
+    } = TimelineData::load(
+        store, start_at, observed_end, scope, local_device, &model.pause_state, live.as_ref(),
+    )?;
     let day_is_current = now_ms < end_at;
-    let mut live_app = None;
-    let mut live_states = HashSet::new();
-    if let Some(live) = live {
-        merge_live_web_sessions(&mut web_rows, store, start_at, observed_end, observed_end)?;
-        if let Some(open) = live.foreground.filter(|open| {
-            !app_rows
-                .iter()
-                .any(|row| row.source_id == open.source_id && row.start_at == open.start_at && row.end_at >= open.end_at)
-        }) {
-            app_rows.retain(|row| !(row.source_id == open.source_id && row.start_at == open.start_at));
-            devices.insert(open.source_id.clone(), open.os.clone());
-            live_app = Some((open.source_id.clone(), open.record_id.clone(), open.end_at));
-            app_rows.push(open);
-        }
-        for state in live.states {
-            if !state_rows.iter().any(|row| {
-                row.source_id == state.source_id
-                    && row.state_kind == state.state_kind
-                    && row.start_at == state.start_at
-            }) {
-                live_states.insert(state.record_id.clone());
-                state_rows.push(state);
-            }
-        }
-    }
     let pause_bounds = |device: Option<&str>| {
         device
             .and_then(|os| pauses.get(os))
             .map_or(&[][..], Vec::as_slice)
     };
-
-    let privacy = store.load_privacy_engine();
-    let spans = build_effective_spans_from_rows(
-        store,
-        start_at,
-        observed_end,
-        scope,
-        &app_rows,
-        &web_rows,
-        &state_rows,
-        Some(&devices),
-    )?;
     let mut windows = Vec::new();
     let mut android = Vec::new();
     for span in spans {
-        let (kind, detail_title, url) = if let Some(url) = &span.url {
-            let result = privacy.sanitize_web(url, span.detail_title.as_deref());
-            if result.dropped {
-                continue;
-            }
-            (ActivityTimelineEntryKind::Website, result.title, result.url)
+        let kind = if span.url.is_some() {
+            ActivityTimelineEntryKind::Website
         } else {
-            let result = privacy.sanitize_app(
-                &span.device,
-                &span.entity_key,
-                span.detail_title.as_deref(),
-                detect_browser_family(&span.entity_key).is_some(),
-            );
-            if result.dropped {
-                continue;
-            }
-            (ActivityTimelineEntryKind::App, result.window_title, None)
+            ActivityTimelineEntryKind::App
         };
-        let unpaused = subtract_interval_set(
+        let unpaused = subtract_union(
             &[(span.start_at, span.end_at)],
             pause_bounds(Some(&span.device)),
         );
@@ -740,8 +548,8 @@ pub fn compute_activity_timeline(
             }
             let is_current = day_is_current
                 && !model.pause_state.is_paused
-                && live_app.as_ref().is_some_and(|(source_id, id, live_end)| {
-                    span.source_id == *source_id && span.record_id == *id && end == *live_end
+                && live_app.as_ref().is_some_and(|app| {
+                    span.source_id == app.source_id && span.record_id == app.record_id && end == app.end_at
                 });
             model.entries.push(ActivityTimelineEntry {
                 id: format!("span:{}:{}:{}", span.source_id, span.record_id, start),
@@ -751,8 +559,8 @@ pub fn compute_activity_timeline(
                 device: Some(span.device.clone()),
                 entity_key: Some(span.entity_key.clone()),
                 display_name: span.display_name.clone(),
-                detail_title: detail_title.clone(),
-                url: url.clone(),
+                detail_title: span.detail_title.clone(),
+                url: span.url.clone(),
                 brand_color: span.brand_color.clone(),
                 category_id: Some(span.category_id.clone()),
                 category_name: Some(span.category_name.clone()),
@@ -839,12 +647,12 @@ pub fn compute_activity_timeline(
         let device = devices
             .get(&state.source_id)
             .map(String::as_str)
-            .or_else(|| if live { local_os } else { None });
+            .or(if live { local_os } else { None });
         let start = state.start_at.max(start_at);
         let end = state.end_at.min(observed_end);
         if end > start && timeline_device_matches(scope, device) {
             for (piece_start, piece_end) in
-                subtract_interval_set(&[(start, end)], pause_bounds(device))
+                subtract_union(&[(start, end)], pause_bounds(device))
             {
                 model.entries.push(timeline_interruption(
                     format!(
@@ -1091,10 +899,10 @@ pub fn compute_entity_detail_for_period(
                     && s.entity_type == "website"
                     && s.browser_family.as_deref() == Some(bf)
                 {
-                    if let Some(url) = &s.url {
-                        if privacy.sanitize_web(url, s.detail_title.as_deref()).dropped {
-                            return false;
-                        }
+                    if let Some(url) = &s.url
+                        && privacy.sanitize_web(url, s.detail_title.as_deref()).dropped
+                    {
+                        return false;
                     }
                     return true;
                 }
@@ -1136,11 +944,7 @@ pub fn compute_entity_detail_for_period(
     let last_30d: Vec<u32> = last_30d_ms.into_iter().map(|ms| (ms / 1000) as u32).collect();
 
     let active_days_30d = last_30d.iter().filter(|&&v| v > 0).count() as u32;
-    let avg_daily_30d_sec = if active_days_30d > 0 {
-        all_sec / active_days_30d
-    } else {
-        0
-    };
+    let avg_daily_30d_sec = all_sec.checked_div(active_days_30d).unwrap_or_default();
 
     // Resolve canonical header metadata
     let first = matching[0];
@@ -1283,10 +1087,10 @@ pub fn compute_entity_detail_for_period(
                     .url
                     .as_deref()
                     .map(|u| privacy.sanitize_web(u, sp.detail_title.as_deref()));
-                if let Some(ref res) = san {
-                    if res.dropped {
-                        continue;
-                    }
+                if let Some(ref res) = san
+                    && res.dropped
+                {
+                    continue;
                 }
                 breakdown_total_ms += dur_ms;
                 let dom = san
@@ -1397,10 +1201,10 @@ pub fn compute_entity_detail_for_period(
                 .url
                 .as_deref()
                 .map(|u| privacy.sanitize_web(u, sp.detail_title.as_deref()));
-            if let Some(ref res) = san {
-                if res.dropped {
-                    continue;
-                }
+            if let Some(ref res) = san
+                && res.dropped
+            {
+                continue;
             }
             breakdown_total_ms += dur_ms;
             let clean_url = san
@@ -2013,7 +1817,7 @@ pub fn coalesce_app_title_sessions(
 pub fn enrich_history_search_items(
     store: &LocalStore,
     groups: Vec<Vec<WebVisitRecord>>,
-    app_sessions: Vec<CoalescedAppTitleSession>,
+    mut app_sessions: Vec<CoalescedAppTitleSession>,
     query: Option<&str>,
     from_ms: i64,
     to_ms: i64,
@@ -2025,12 +1829,28 @@ pub fn enrich_history_search_items(
     let mut enriched_web = enrich_web_visit_records(
         store, groups.into_iter().flatten().collect(), from_ms, to_ms, tz, day_cutoff_hour,
     )?.into_iter();
-    let app_names = store.load_app_names()?;
-    let apps_meta = store.load_app_categories(&app_names)?;
+    let (app_names, apps_meta) = if app_sessions.is_empty() {
+        Default::default()
+    } else {
+        let names = store.load_app_names()?;
+        let meta = store.load_app_categories(&names)?;
+        (names, meta)
+    };
     let q_lower = query
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
 
+    // Clip local and archived sessions before joining them, so gaps don't
+    // acquire active time. A grouped cloud hit already carries its net use.
+    app_sessions.retain_mut(|app| {
+        app.start_at = app.start_at.max(from_ms);
+        app.end_at = app.end_at.min(to_ms);
+        if app.start_at >= app.end_at {
+            return false;
+        }
+        app.active_ms = app.active_ms.min(app.end_at - app.start_at);
+        true
+    });
     let coalesced_apps = coalesce_app_title_sessions(app_sessions);
 
     let mut items: Vec<HistorySearchItemView> =
@@ -2161,6 +1981,9 @@ pub fn search_unified_history(
     day_cutoff_hour: u8,
     limit: usize,
 ) -> rusqlite::Result<Vec<HistorySearchItemView>> {
+    if limit == 0 || to_ms <= from_ms {
+        return Ok(Vec::new());
+    }
     let kind_norm = kind_filter.trim().to_ascii_lowercase();
     let has_domain = domain_filter
         .map(str::trim)
@@ -2276,11 +2099,15 @@ pub(crate) fn aggregate_ranked_entities(
         })
         .collect();
 
-    list.sort_by(|a, b| b.duration_sec.cmp(&a.duration_sec));
+    rank_by_duration(&mut list);
+    list
+}
+
+fn rank_by_duration(list: &mut [RankedEntitySummary]) {
+    list.sort_by_key(|item| Reverse(item.duration_sec));
     for (idx, item) in list.iter_mut().enumerate() {
         item.rank = idx + 1;
     }
-    list
 }
 
 fn app_grouped_key_for_span(sp: &EffectiveSpan) -> String {
@@ -2451,10 +2278,7 @@ pub(crate) fn aggregate_app_grouped_entities(
         })
         .collect();
 
-    list.sort_by(|a, b| b.duration_sec.cmp(&a.duration_sec));
-    for (idx, item) in list.iter_mut().enumerate() {
-        item.rank = idx + 1;
-    }
+    rank_by_duration(&mut list);
     Ok(list)
 }
 
@@ -2503,15 +2327,15 @@ fn format_page_title(
             return clean;
         }
     }
-    if let Some(u) = url {
-        if let Ok(parsed) = url::Url::parse(u) {
-            let path = parsed.path();
-            if !path.is_empty() && path != "/" {
-                if let Some(q) = parsed.query() {
-                    return format!("{path}?{q}");
-                }
-                return path.to_string();
+    if let Some(u) = url
+        && let Ok(parsed) = url::Url::parse(u)
+    {
+        let path = parsed.path();
+        if !path.is_empty() && path != "/" {
+            if let Some(q) = parsed.query() {
+                return format!("{path}?{q}");
             }
+            return path.to_string();
         }
     }
     domain.to_string()

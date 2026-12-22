@@ -135,6 +135,17 @@ pub struct AppSessionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveWebSessionPayload {
+    pub url: String,
+    pub domain: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub start_at: i64,
+    #[serde(default)]
+    pub is_continued: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebSessionRecord {
     pub record_id: String,
     pub source_id: String,

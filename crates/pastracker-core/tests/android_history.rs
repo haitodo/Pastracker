@@ -107,6 +107,33 @@ fn search_uses_android_labels_packages_and_share_intents_without_collecting_titl
 }
 
 #[test]
+fn app_history_clips_each_use_before_combining_sessions_across_a_cutoff() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let cutoff = 19 * 3_600_000; // 04:00 JST
+    store
+        .enqueue_and_cache_batch(
+            "phone",
+            "android",
+            None,
+            &[
+                app("before", KEY, None, cutoff - 10_000),
+                app("crossing", KEY, None, cutoff - 6_000),
+                app("after", KEY, None, cutoff + 20_000),
+            ],
+        )
+        .unwrap();
+    let rows = search_unified_history(
+        &store, cutoff, cutoff + 25_000, None, None, "app", None, Tokyo, 4, 20,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].logical_date, "1970-01-02");
+    assert_eq!((rows[0].start_at, rows[0].end_at), (cutoff, cutoff + 25_000));
+    assert_eq!(rows[0].active_sec, 9);
+    assert_eq!(rows[0].gap_sec, Some(16));
+}
+
+#[test]
 fn app_history_separates_net_use_from_gaps_without_counting_adjacent_checkpoints() {
     let store = LocalStore::open_in_memory().unwrap();
     let start = (3 * 60 + 11) * 60_000; // 12:11 JST
@@ -126,6 +153,33 @@ fn app_history_separates_net_use_from_gaps_without_counting_adjacent_checkpoints
     assert_eq!(rows[0].time_label, "12:11–12:18");
     assert_eq!(rows[0].active_sec, 60);
     assert_eq!(rows[0].gap_sec, Some(360));
+}
+
+#[test]
+fn older_windows_titles_and_custom_names_survive_the_candidate_limit() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let editor = "windows:exe:editor.exe";
+    let mut sessions = vec![app("old", editor, Some("Résumé.txt"), 10_000)];
+    for i in 1..=310 {
+        sessions.push(app(
+            &format!("recent-{i}"),
+            "windows:exe:other.exe",
+            Some("Unrelated"),
+            10_000 + i * 20_000,
+        ));
+    }
+    store
+        .enqueue_and_cache_batch("pc", "windows", None, &sessions)
+        .unwrap();
+    store.set_app_custom_name(editor, Some("編集ツール"), 100_000).unwrap();
+    for query in ["RÉSUMÉ", "編集ツール"] {
+        let items = search_unified_history(
+            &store, 0, 9_000_000, Some(query), None, "app", Some(0), Tokyo, 4, 1,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1, "{query}");
+        assert_eq!(items[0].record_id, "old");
+    }
 }
 
 #[test]
@@ -251,13 +305,13 @@ fn encrypted_android_history_merges_hot_archived_and_unsynced_sessions() {
             ],
         )
         .unwrap();
-    let search = |origin, query| {
+    let search_from = |from_ms, origin, query| {
         SansIoSync::merge_and_enrich_cloud_history_with_psta(
             &store,
             Some(&ring),
             Some(&cloud),
             &archives,
-            0,
+            from_ms,
             5_000_000,
             "app",
             query,
@@ -270,6 +324,7 @@ fn encrypted_android_history_merges_hot_archived_and_unsynced_sessions() {
         .unwrap()
         .items
     };
+    let search = |origin, query| search_from(0, origin, query);
     let hits = search(Some(1), None);
     assert_eq!(
         hits.iter()
@@ -282,6 +337,10 @@ fn encrypted_android_history_merges_hot_archived_and_unsynced_sessions() {
             .all(|h| h.origin_kind == 1 && h.active_sec == 10)
     );
     assert_eq!(hits[1].gap_sec, Some(60));
+    let clipped = search_from(6_000, Some(1), None);
+    assert_eq!(clipped[2].record_id, "cold");
+    assert_eq!(clipped[2].start_at, 6_000);
+    assert_eq!(clipped[2].active_sec, 5);
     assert_eq!(search(None, Some("メモ帳")).len(), 2);
     assert!(search(Some(0), None).is_empty());
     assert!(search(None, Some("unrelated")).is_empty());

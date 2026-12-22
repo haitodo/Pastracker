@@ -103,11 +103,11 @@ impl CloudflareUsageReport {
             let weight = (elapsed as f64 / (6 * HOUR) as f64).clamp(0.3, 0.85);
             rate = weight * rate + (1.0 - weight) * typical;
         }
-        if metric.id == "d1_rows_written" {
-            if let Some(recent) = self.recent_writes_per_hour {
-                // Cap the effect of an isolated burst (e.g. a bulk backfill).
-                rate = rate * 0.75 + (recent / HOUR as f64).min(rate * 2.) * 0.25;
-            }
+        if metric.id == "d1_rows_written"
+            && let Some(recent) = self.recent_writes_per_hour
+        {
+            // Cap the effect of an isolated burst (e.g. a bulk backfill).
+            rate = rate * 0.75 + (recent / HOUR as f64).min(rate * 2.) * 0.25;
         }
         if rate <= 0. || metric.free_limit == 0 {
             return None;
@@ -259,18 +259,18 @@ impl CloudflareUsageReport {
                 };
                 let mut level = m.status.as_str();
                 let mut reason = format!("{} を {} 使用中", m.label, percent(m.usage_pct));
-                if m.unit != "bytes" && m.usage_pct < 100. {
-                    if let Some((pct, hours)) = self.forecast(m) {
-                        if m.id == "d1_rows_written" {
-                            o.note("翌朝9時の書込予測", percent(pct));
+                if m.unit != "bytes"
+                    && m.usage_pct < 100.
+                    && let Some((pct, hours)) = self.forecast(m)
+                {
+                    if m.id == "d1_rows_written" {
+                        o.note("翌朝9時の書込予測", percent(pct));
+                    }
+                    if pct >= 100. {
+                        if level != "critical" {
+                            level = if hours <= 1. { "critical" } else { "warning" };
                         }
-                        if pct >= 100. {
-                            if level != "critical" {
-                                level = if hours <= 1. { "critical" } else { "warning" };
-                            }
-                            reason =
-                                format!("{} が約{hours:.1}時間後に上限に達する見込み", m.label);
-                        }
+                        reason = format!("{} が約{hours:.1}時間後に上限に達する見込み", m.label);
                     }
                 }
                 if level != "ok" {
@@ -375,15 +375,16 @@ impl CloudflareUsageReport {
             }
             if let Some(at) = s.analytics_at {
                 o.note("Worker Analytics 更新", stamp(at));
-            } else if graph.is_some() && s.r2_enabled {
-                if let Some(r2) = metric("r2_storage") {
-                    let diff = r2.account_used.saturating_sub(s.r2_compressed_bytes);
-                    if diff > 0 {
-                        o.note(
-                            "R2 アカウントとの差",
-                            format!("{:.1} MB", diff as f64 / 1e6),
-                        );
-                    }
+            } else if graph.is_some()
+                && s.r2_enabled
+                && let Some(r2) = metric("r2_storage")
+            {
+                let diff = r2.account_used.saturating_sub(s.r2_compressed_bytes);
+                if diff > 0 {
+                    o.note(
+                        "R2 アカウントとの差",
+                        format!("{:.1} MB", diff as f64 / 1e6),
+                    );
                 }
             }
             if s.analytics_failed {

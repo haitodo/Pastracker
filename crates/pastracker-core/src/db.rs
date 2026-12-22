@@ -20,7 +20,7 @@ pub(crate) fn url_text_matches_query(url: &str, q_lower: &str) -> bool {
 mod app_catalog;
 pub use app_catalog::LocalAppIconRow;
 use app_catalog::NameSource;
-use crate::app_names::{observed_name, AppNameResolver};
+use crate::app_names::{AppNameResolver, matches_app_query, observed_name};
 use crate::id::{deterministic_record_id, deterministic_session_id};
 use crate::models::*;
 use crate::presets::{
@@ -33,6 +33,11 @@ const LOCAL_DB_SCHEMA_VERSION: i32 = 12;
 pub const LOCAL_CACHE_RETENTION_MS: i64 = 30 * 86_400_000;
 pub const LIVE_WEB_SESSION_STALE_MS: i64 = 390_000; // 6.5m cap (5m MV3 checkpoint + 90s grace)
 pub const MAX_CACHED_PSTA_BYTES: i64 = 32 * 1024 * 1024; // 32 MB local LRU cache for cold PSTA v1 blobs
+
+/// Source ID, optional browser family and records waiting for assignment.
+pub type PendingSourceBatch = (String, Option<String>, Vec<IngestRecord>);
+/// Batch ID, source ID, optional browser family and records to retry.
+pub type InflightBatch = (String, String, Option<String>, Vec<IngestRecord>);
 
 pub struct LocalStore {
     conn: Connection,
@@ -794,26 +799,25 @@ impl LocalStore {
                     cur = chunk_end;
                     cont = 1;
                 }
-            } else if cp.kind == "device_state" {
-                if let Some((sk, st)) = cp.key.split_once(':') {
-                    let mut cur = cp.start_at;
-                    let mut cont = cp.is_continued;
-                    while cur < cp.last_checkpoint_at {
-                        let chunk_end = (cur + MAX_INTERVAL_MS).min(cp.last_checkpoint_at);
-                        let rec_id =
-                            deterministic_session_id(source_id, "device_state", &cp.key, cur);
-                        recovered.push(IngestRecord::DeviceState {
-                            record_id: rec_id,
-                            state_kind: sk.to_string(),
-                            state: st.to_string(),
-                            start_at: cur,
-                            end_at: chunk_end,
-                            quality: cp.quality.max(1),
-                            is_continued: cont,
-                        });
-                        cur = chunk_end;
-                        cont = 1;
-                    }
+            } else if cp.kind == "device_state"
+                && let Some((sk, st)) = cp.key.split_once(':')
+            {
+                let mut cur = cp.start_at;
+                let mut cont = cp.is_continued;
+                while cur < cp.last_checkpoint_at {
+                    let chunk_end = (cur + MAX_INTERVAL_MS).min(cp.last_checkpoint_at);
+                    let rec_id = deterministic_session_id(source_id, "device_state", &cp.key, cur);
+                    recovered.push(IngestRecord::DeviceState {
+                        record_id: rec_id,
+                        state_kind: sk.to_string(),
+                        state: st.to_string(),
+                        start_at: cur,
+                        end_at: chunk_end,
+                        quality: cp.quality.max(1),
+                        is_continued: cont,
+                    });
+                    cur = chunk_end;
+                    cont = 1;
                 }
             }
         }
@@ -893,35 +897,35 @@ impl LocalStore {
             } else {
                 st.pause_until.unwrap_or(now_ms).min(now_ms)
             };
-            if let Some(start_at) = st.pause_started_at {
-                if end_at > start_at {
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO paused_intervals (start_at, end_at) VALUES (?1, ?2)",
-                        params![start_at, end_at],
-                    )?;
-                    let mut cur = start_at;
-                    let mut cont = 0u8;
-                    while cur < end_at {
-                        let chunk_end = (cur + MAX_INTERVAL_MS).min(end_at);
-                        let rec_id = deterministic_session_id(
-                            source_id,
-                            "collection_gap",
-                            "all:user_paused",
-                            cur,
-                        );
-                        let gap = IngestRecord::CollectionGap {
-                            record_id: rec_id,
-                            stream_kind: "all".to_string(),
-                            reason: "user_paused".to_string(),
-                            start_at: cur,
-                            end_at: chunk_end,
-                            quality: 0,
-                            is_continued: cont,
-                        };
-                        self.enqueue_and_cache(source_id, os, None, &gap)?;
-                        cur = chunk_end;
-                        cont = 1;
-                    }
+            if let Some(start_at) = st.pause_started_at
+                && end_at > start_at
+            {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO paused_intervals (start_at, end_at) VALUES (?1, ?2)",
+                    params![start_at, end_at],
+                )?;
+                let mut cur = start_at;
+                let mut cont = 0u8;
+                while cur < end_at {
+                    let chunk_end = (cur + MAX_INTERVAL_MS).min(end_at);
+                    let rec_id = deterministic_session_id(
+                        source_id,
+                        "collection_gap",
+                        "all:user_paused",
+                        cur,
+                    );
+                    let gap = IngestRecord::CollectionGap {
+                        record_id: rec_id,
+                        stream_kind: "all".to_string(),
+                        reason: "user_paused".to_string(),
+                        start_at: cur,
+                        end_at: chunk_end,
+                        quality: 0,
+                        is_continued: cont,
+                    };
+                    self.enqueue_and_cache(source_id, os, None, &gap)?;
+                    cur = chunk_end;
+                    cont = 1;
                 }
             }
             st = PauseState {
@@ -1246,7 +1250,7 @@ impl LocalStore {
     pub fn load_inflight_batch_with_source(
         &self,
         default_source_id: &str,
-    ) -> rusqlite::Result<Option<(String, String, Option<String>, Vec<IngestRecord>)>> {
+    ) -> rusqlite::Result<Option<InflightBatch>> {
         let row: Option<(String, Option<String>, Option<String>)> = self
             .conn
             .query_row(
@@ -1300,7 +1304,7 @@ impl LocalStore {
         &self,
         default_source_id: &str,
         limit: usize,
-    ) -> rusqlite::Result<Option<(String, Option<String>, Vec<IngestRecord>)>> {
+    ) -> rusqlite::Result<Option<PendingSourceBatch>> {
         self.remove_pending_browser_replays()?;
         let head: Option<(Option<String>, Option<String>)> = self
             .conn
@@ -1349,7 +1353,7 @@ impl LocalStore {
         &self,
         default_source_id: &str,
         max_batches: usize,
-    ) -> rusqlite::Result<Vec<(String, String, Option<String>, Vec<IngestRecord>)>> {
+    ) -> rusqlite::Result<Vec<InflightBatch>> {
         let mut head_stmt = self.conn.prepare_cached(
             "SELECT assigned_batch_id, MIN(COALESCE(source_id, '')), MAX(browser_family)
              FROM pending_logs
@@ -1395,7 +1399,7 @@ impl LocalStore {
         default_source_id: &str,
         max_sources: usize,
         limit_per_source: usize,
-    ) -> rusqlite::Result<Vec<(String, Option<String>, Vec<IngestRecord>)>> {
+    ) -> rusqlite::Result<Vec<PendingSourceBatch>> {
         self.remove_pending_browser_replays()?;
         let mut src_stmt = self.conn.prepare_cached(
             "SELECT COALESCE(NULLIF(source_id, ''), ?1) AS eff_sid, MAX(browser_family)
@@ -1796,12 +1800,8 @@ impl LocalStore {
         &self,
         source_id: &str,
         browser_family: &str,
-        url: &str,
-        domain: &str,
-        title: Option<&str>,
-        start_at: i64,
+        session: ActiveWebSessionPayload,
         checkpoint_at: i64,
-        is_continued: u8,
     ) -> rusqlite::Result<()> {
         let slot = format!("web_active:{source_id}");
         self.save_active_checkpoint(&ActiveSessionCheckpoint {
@@ -1809,14 +1809,14 @@ impl LocalStore {
             source_id: source_id.to_string(),
             os: "windows".to_string(),
             kind: "web_session".to_string(),
-            key: url.to_string(),
-            display_name: title.map(str::to_string),
+            key: session.url,
+            display_name: session.title,
             browser_family: Some(browser_family.to_string()),
-            window_title: Some(domain.to_string()),
-            start_at,
+            window_title: Some(session.domain),
+            start_at: session.start_at,
             last_checkpoint_at: checkpoint_at,
             quality: 0,
-            is_continued,
+            is_continued: session.is_continued,
         })
     }
 
@@ -2629,30 +2629,55 @@ impl LocalStore {
                AND os = ?4
                AND (os = 'android' OR trim(window_title) != '')
                AND (?5 IS NULL OR app_key IN (SELECT value FROM json_each(?5)))
-             ORDER BY start_at DESC
-             LIMIT ?6",
+             ORDER BY start_at DESC",
         )?;
-        // Keep independent candidate windows. A busy PC must not hide an older
-        // Android match (or vice versa) before display names are resolved.
+        // Limit matches per OS, not scanned rows. Windows titles and custom
+        // names need the same Unicode matching as the final result list.
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
         let mut rows = Vec::new();
         for (origin, os) in [(0, "windows"), (1, "android")] {
             if origin_kind.is_some_and(|k| k != origin) {
                 continue;
             }
             let mut packages = None;
-            if os == "android" && let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-                let keys = self.matching_android_keys(q)?;
-                if keys.is_empty() {
-                    continue;
+            let mut windows_filter = None;
+            if let Some(q) = query {
+                if os == "android" {
+                    let keys = self.matching_android_keys(q)?;
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    packages = Some(serde_json::Value::from(keys).to_string());
+                } else {
+                    windows_filter = Some((self.load_app_names()?, q.to_lowercase()));
                 }
-                packages = Some(serde_json::Value::from(keys).to_string());
             }
-            let matches = stmt.query_map(
-                params![from_ms - MAX_INTERVAL_MS, to_ms, from_ms, os, packages, limit as i64],
-                Self::read_app_session,
-            )?;
-            for row in matches {
-                rows.push(row?);
+            let mut candidates = stmt.query(params![
+                from_ms - MAX_INTERVAL_MS, to_ms, from_ms, os, packages
+            ])?;
+            // Borrow text directly from the cursor for rejected rows. Most
+            // consecutive sessions share a small set of app names.
+            let mut name_matches: HashMap<String, (Option<String>, bool)> = HashMap::new();
+            let start = rows.len();
+            while rows.len() - start < limit {
+                let Some(row) = candidates.next()? else { break };
+                if let Some((names, q)) = &windows_filter {
+                    let key = row.get_ref(3)?.as_str()?;
+                    let observed = row.get_ref(4)?.as_str_or_null()?;
+                    let matches_name = match name_matches.get(key) {
+                        Some((last, matched)) if last.as_deref() == observed => *matched,
+                        _ => {
+                            let name = names.resolve(key, observed, detect_browser_family(key));
+                            let matched = matches_app_query(key, &name, None, q);
+                            name_matches.insert(key.to_owned(), (observed.map(str::to_owned), matched));
+                            matched
+                        }
+                    };
+                    if !matches_name && !row.get_ref(5)?.as_str()?.to_lowercase().contains(q) {
+                        continue;
+                    }
+                }
+                rows.push(Self::read_app_session(row)?);
             }
         }
         Ok(rows)
@@ -2819,39 +2844,206 @@ impl LocalStore {
             let days_since_epoch = (base + jst_offset_ms).div_euclid(86_400_000);
             let weekday_mon0 = (days_since_epoch + 3).rem_euclid(7);
             let is_weekend = weekday_mon0 >= 5;
-            let day_var = ((day_back * 7 + 3) % 5) as i64;
+            let day_var = (day_back * 7 + 3) % 5;
             let week_shift = if day_back >= 7 { 1 } else { 0 };
             let h = |hr: i64, min: i64| base + hr * 3_600_000 + min * 60_000;
 
-            let blocks: Vec<(&str, &str, &str, Option<&str>, Option<&str>, i64, i64)> =
-                if is_weekend {
-                    vec![
-                        ("windows", "windows:exe:<pf>/microsoft/edge/application/msedge.exe", "Microsoft Edge", Some("edge"), None, h(10, 10), h(11, 20)),
-                        ("windows", "windows:exe:<localappdata>/obsidian/obsidian.exe", "Obsidian", None, Some("週次ふりかえりノート"), h(11, 25), h(12, 15)),
-                        ("windows", "windows:exe:<localappdata>/programs/microsoft vs code/code.exe", "Visual Studio Code", None, Some("pastracker-core - 個人開発"), h(14, 15), h(15, 50 - day_var * 5)),
-                        ("windows", "windows:exe:<pf>/microsoft/edge/application/msedge.exe", "Microsoft Edge", Some("edge"), None, h(15, 50 - day_var * 5), h(17, 10)),
-                        ("android", "android:com.google.android.youtube", "YouTube", None, None, h(13, 0), h(13, 45)),
-                        ("android", "android:jp.naver.line.android", "LINE", None, None, h(18, 10), h(18, 30)),
-                        ("android", "android:com.twitter.android", "X", None, None, h(21, 5), h(21, 40)),
-                    ]
-                } else {
-                    vec![
-                        ("windows", "windows:exe:<localappdata>/programs/microsoft vs code/code.exe", "Visual Studio Code", None, Some("timeline_blocks.rs - Pastracker"), h(8, 50 + day_var * 2), h(9, 45)),
-                        ("windows", "windows:exe:<localappdata>/microsoft/windowsterminal/wt.exe", "Windows Terminal", None, Some("cargo test --workspace"), h(9, 45), h(10, 0)),
-                        ("windows", "windows:exe:<pf>/microsoft/edge/application/msedge.exe", "Microsoft Edge", Some("edge"), None, h(10, 0), h(10, 48 - week_shift * 6)),
-                        ("windows", "windows:exe:<localappdata>/programs/microsoft vs code/code.exe", "Visual Studio Code", None, Some("analytics.rs - Pastracker"), h(10, 50), h(12, 5 - day_var * 3)),
-                        ("windows", "windows:exe:<localappdata>/slack/app/slack.exe", "Slack", None, Some("#product-dev"), h(12, 5 - day_var * 3), h(12, 22)),
-                        ("windows", "windows:exe:<localappdata>/zoom/bin/zoom.exe", "Zoom", None, Some("設計定例ミーティング"), h(13, 15), h(13, 55)),
-                        ("windows", "windows:exe:<localappdata>/figma/figma.exe", "Figma", None, Some("Pastracker Timeline UI"), h(14, 0), h(14, 55 + day_var * 4)),
-                        ("windows", "windows:exe:<pf>/microsoft/edge/application/msedge.exe", "Microsoft Edge", Some("edge"), None, h(14, 55 + day_var * 4), h(15, 38 + day_var * 2)),
-                        ("windows", "windows:exe:<localappdata>/programs/microsoft vs code/code.exe", "Visual Studio Code", None, Some("TimelineCanvasDay.tsx - Pastracker"), h(15, 42 + day_var * 2), h(17, 25 - day_var * 4)),
-                        ("windows", "windows:exe:<localappdata>/obsidian/obsidian.exe", "Obsidian", None, Some("今日の学びメモ"), h(17, 28 - day_var * 4), h(17, 55)),
-                        ("windows", "windows:exe:<localappdata>/slack/app/slack.exe", "Slack", None, Some("日報共有"), h(17, 55), h(18, 12)),
-                        ("android", "android:com.google.android.youtube", "YouTube", None, None, h(12, 30), h(13, 2)),
-                        ("android", "android:jp.naver.line.android", "LINE", None, None, h(15, 25), h(15, 40)),
-                        ("android", "android:com.twitter.android", "X", None, None, h(19, 10), h(19, 36)),
-                    ]
-                };
+            let blocks = if is_weekend {
+                vec![
+                    (
+                        "windows",
+                        "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+                        "Microsoft Edge",
+                        Some("edge"),
+                        None,
+                        h(10, 10),
+                        h(11, 20),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/obsidian/obsidian.exe",
+                        "Obsidian",
+                        None,
+                        Some("週次ふりかえりノート"),
+                        h(11, 25),
+                        h(12, 15),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+                        "Visual Studio Code",
+                        None,
+                        Some("pastracker-core - 個人開発"),
+                        h(14, 15),
+                        h(15, 50 - day_var * 5),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+                        "Microsoft Edge",
+                        Some("edge"),
+                        None,
+                        h(15, 50 - day_var * 5),
+                        h(17, 10),
+                    ),
+                    (
+                        "android",
+                        "android:com.google.android.youtube",
+                        "YouTube",
+                        None,
+                        None,
+                        h(13, 0),
+                        h(13, 45),
+                    ),
+                    (
+                        "android",
+                        "android:jp.naver.line.android",
+                        "LINE",
+                        None,
+                        None,
+                        h(18, 10),
+                        h(18, 30),
+                    ),
+                    (
+                        "android",
+                        "android:com.twitter.android",
+                        "X",
+                        None,
+                        None,
+                        h(21, 5),
+                        h(21, 40),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+                        "Visual Studio Code",
+                        None,
+                        Some("timeline_blocks.rs - Pastracker"),
+                        h(8, 50 + day_var * 2),
+                        h(9, 45),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/microsoft/windowsterminal/wt.exe",
+                        "Windows Terminal",
+                        None,
+                        Some("cargo test --workspace"),
+                        h(9, 45),
+                        h(10, 0),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+                        "Microsoft Edge",
+                        Some("edge"),
+                        None,
+                        h(10, 0),
+                        h(10, 48 - week_shift * 6),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+                        "Visual Studio Code",
+                        None,
+                        Some("analytics.rs - Pastracker"),
+                        h(10, 50),
+                        h(12, 5 - day_var * 3),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/slack/app/slack.exe",
+                        "Slack",
+                        None,
+                        Some("#product-dev"),
+                        h(12, 5 - day_var * 3),
+                        h(12, 22),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/zoom/bin/zoom.exe",
+                        "Zoom",
+                        None,
+                        Some("設計定例ミーティング"),
+                        h(13, 15),
+                        h(13, 55),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/figma/figma.exe",
+                        "Figma",
+                        None,
+                        Some("Pastracker Timeline UI"),
+                        h(14, 0),
+                        h(14, 55 + day_var * 4),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<pf>/microsoft/edge/application/msedge.exe",
+                        "Microsoft Edge",
+                        Some("edge"),
+                        None,
+                        h(14, 55 + day_var * 4),
+                        h(15, 38 + day_var * 2),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/programs/microsoft vs code/code.exe",
+                        "Visual Studio Code",
+                        None,
+                        Some("TimelineCanvasDay.tsx - Pastracker"),
+                        h(15, 42 + day_var * 2),
+                        h(17, 25 - day_var * 4),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/obsidian/obsidian.exe",
+                        "Obsidian",
+                        None,
+                        Some("今日の学びメモ"),
+                        h(17, 28 - day_var * 4),
+                        h(17, 55),
+                    ),
+                    (
+                        "windows",
+                        "windows:exe:<localappdata>/slack/app/slack.exe",
+                        "Slack",
+                        None,
+                        Some("日報共有"),
+                        h(17, 55),
+                        h(18, 12),
+                    ),
+                    (
+                        "android",
+                        "android:com.google.android.youtube",
+                        "YouTube",
+                        None,
+                        None,
+                        h(12, 30),
+                        h(13, 2),
+                    ),
+                    (
+                        "android",
+                        "android:jp.naver.line.android",
+                        "LINE",
+                        None,
+                        None,
+                        h(15, 25),
+                        h(15, 40),
+                    ),
+                    (
+                        "android",
+                        "android:com.twitter.android",
+                        "X",
+                        None,
+                        None,
+                        h(19, 10),
+                        h(19, 36),
+                    ),
+                ]
+            };
 
             for (idx, (os, app_key, app_name, bf, title, s, e)) in blocks.into_iter().enumerate() {
                 let eff_e = if day_back == 0 { e.min(now_ms) } else { e };

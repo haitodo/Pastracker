@@ -110,10 +110,6 @@ export async function getWeekTimelineView(
   });
 }
 
-export async function listCategories(): Promise<CategoryDef[]> {
-  return invoke<CategoryDef[]>("cmd_list_categories");
-}
-
 export async function upsertCategory(params: {
   id?: string | null;
   name: string;

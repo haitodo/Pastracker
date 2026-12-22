@@ -245,6 +245,73 @@ const BROWSER_HEARTBEAT_INTERVAL_MS: i64 = 4 * 3_600_000;
 const BROWSER_ACTIVE_WINDOW_MS: i64 = 24 * 3_600_000;
 const MAX_MULTI_INGEST_BATCHES: usize = 8;
 
+struct EncryptedSourceBatch {
+    batch_id: String,
+    source_id: String,
+    browser_family: Option<String>,
+    records: Vec<EncryptedIngestRecord>,
+    through_at: i64,
+}
+
+/// Metadata can be omitted only after its first occurrence in the same batch.
+/// Start with fresh sets for each source, including when rebuilding a retry.
+#[derive(Default)]
+struct BatchEncoder {
+    web_index: HashSet<String>,
+    title_tags: HashSet<String>,
+    app_meta: HashSet<(String, i32)>,
+    title_ciphers: HashSet<String>,
+    url_ciphers: HashSet<String>,
+}
+
+impl BatchEncoder {
+    fn encode(
+        &mut self,
+        keyring: &E2eeKeyring,
+        host_os: &str,
+        browser_family: Option<&str>,
+        record: &IngestRecord,
+    ) -> Result<EncryptedIngestRecord, String> {
+        let mut encoded = SansIoSync::encrypt_ingest_record(
+            keyring,
+            host_os,
+            browser_family,
+            record,
+            &mut self.web_index,
+            &mut self.title_tags,
+        )?;
+        match &mut encoded {
+            EncryptedIngestRecord::AppSession {
+                app_tag,
+                enc_app_meta,
+                name_priority,
+                title_tag,
+                enc_window_title,
+                ..
+            } => {
+                if !self.app_meta.insert((app_tag.clone(), *name_priority)) {
+                    *enc_app_meta = None;
+                }
+                if let Some(tag) = title_tag
+                    && !self.title_ciphers.insert(tag.clone())
+                {
+                    *enc_window_title = None;
+                }
+            }
+            EncryptedIngestRecord::WebSession {
+                url_tag, enc_url, ..
+            }
+            | EncryptedIngestRecord::WebVisit {
+                url_tag, enc_url, ..
+            } if !self.url_ciphers.insert(url_tag.clone()) => {
+                enc_url.clear();
+            }
+            _ => {}
+        }
+        Ok(encoded)
+    }
+}
+
 fn ingest_record_end_ts(rec: &IngestRecord) -> i64 {
     match rec {
         IngestRecord::AppSession { end_at, .. }
@@ -635,48 +702,7 @@ impl SansIoSync {
     ) -> Result<Option<PreparedHttpRequest>, String> {
         let max_records = record_limit(store, sync_mode);
 
-        let mut seen_web_index = HashSet::new();
-        let mut seen_title_tags = HashSet::new();
-        let mut seen_app_meta: HashSet<(String, i32)> = HashSet::new();
-        let mut seen_title_ciphers: HashSet<String> = HashSet::new();
-        let mut seen_url_ciphers: HashSet<String> = HashSet::new();
-
-        let strip_batch_dups = |rec: &mut EncryptedIngestRecord,
-                                seen_app: &mut HashSet<(String, i32)>,
-                                seen_title: &mut HashSet<String>,
-                                seen_url: &mut HashSet<String>| {
-            match rec {
-                EncryptedIngestRecord::AppSession {
-                    app_tag,
-                    enc_app_meta,
-                    name_priority,
-                    title_tag,
-                    enc_window_title,
-                    ..
-                } => {
-                    if !seen_app.insert((app_tag.clone(), *name_priority)) {
-                        *enc_app_meta = None;
-                    }
-                    if let Some(tt) = title_tag {
-                        if !seen_title.insert(tt.clone()) {
-                            *enc_window_title = None;
-                        }
-                    }
-                }
-                EncryptedIngestRecord::WebSession {
-                    url_tag, enc_url, ..
-                }
-                | EncryptedIngestRecord::WebVisit {
-                    url_tag, enc_url, ..
-                } => {
-                    if !seen_url.insert(url_tag.clone()) {
-                        enc_url.clear();
-                    }
-                }
-                _ => {}
-            }
-        };
-
+        let mut encoder = BatchEncoder::default();
         let (batch_id, eff_source_id, opt_bf, enc_records) = if let Some((bid, sid, bf, plain_recs)) =
             store
                 .load_inflight_batch_with_source(source_id)
@@ -684,20 +710,7 @@ impl SansIoSync {
         {
             let mut out = Vec::with_capacity(plain_recs.len());
             for rec in &plain_recs {
-                let mut enc_rec = Self::encrypt_ingest_record(
-                    keyring,
-                    host_os,
-                    bf.as_deref(),
-                    rec,
-                    &mut seen_web_index,
-                    &mut seen_title_tags,
-                )?;
-                strip_batch_dups(
-                    &mut enc_rec,
-                    &mut seen_app_meta,
-                    &mut seen_title_ciphers,
-                    &mut seen_url_ciphers,
-                );
+                let enc_rec = encoder.encode(keyring, host_os, bf.as_deref(), rec)?;
                 out.push(enc_rec);
             }
             (bid, sid, bf, out)
@@ -713,20 +726,7 @@ impl SansIoSync {
             let mut approx_bytes = 1024usize;
             let mut assigned_ids: Vec<String> = Vec::new();
             for rec in pending {
-                let mut enc_rec = Self::encrypt_ingest_record(
-                    keyring,
-                    host_os,
-                    next_bf.as_deref(),
-                    &rec,
-                    &mut seen_web_index,
-                    &mut seen_title_tags,
-                )?;
-                strip_batch_dups(
-                    &mut enc_rec,
-                    &mut seen_app_meta,
-                    &mut seen_title_ciphers,
-                    &mut seen_url_ciphers,
-                );
+                let enc_rec = encoder.encode(keyring, host_os, next_bf.as_deref(), &rec)?;
                 let serialized_len = serde_json::to_string(&enc_rec).map(|s| s.len()).unwrap_or(512);
                 if !bounded.is_empty() && approx_bytes + serialized_len > MAX_BATCH_JSON_BYTES {
                     break;
@@ -978,53 +978,11 @@ impl SansIoSync {
         // Suspend has only one HTTP opportunity before the system sleeps.
         let separate = !suspending && max_per_source <= 10;
 
-        let strip_dups = |rec: &mut EncryptedIngestRecord,
-                          seen_app: &mut HashSet<(String, i32)>,
-                          seen_title: &mut HashSet<String>,
-                          seen_url: &mut HashSet<String>| {
-            match rec {
-                EncryptedIngestRecord::AppSession {
-                    app_tag,
-                    enc_app_meta,
-                    name_priority,
-                    title_tag,
-                    enc_window_title,
-                    ..
-                } => {
-                    if !seen_app.insert((app_tag.clone(), *name_priority)) {
-                        *enc_app_meta = None;
-                    }
-                    if let Some(tt) = title_tag {
-                        if !seen_title.insert(tt.clone()) {
-                            *enc_window_title = None;
-                        }
-                    }
-                }
-                EncryptedIngestRecord::WebSession {
-                    url_tag, enc_url, ..
-                }
-                | EncryptedIngestRecord::WebVisit {
-                    url_tag, enc_url, ..
-                } => {
-                    if !seen_url.insert(url_tag.clone()) {
-                        enc_url.clear();
-                    }
-                }
-                _ => {}
-            }
-        };
-
         let inflights = store
             .load_inflight_batches_all(host_source_id, 4)
             .map_err(|e| format!("load_inflight_batches_all: {e}"))?;
 
-        let mut source_chunks: Vec<(
-            String,
-            String,
-            Option<String>,
-            Vec<EncryptedIngestRecord>,
-            i64,
-        )> = Vec::new();
+        let mut source_chunks = Vec::new();
         let mut total_approx_bytes = 2048usize;
         let mut remaining = max_per_source;
 
@@ -1035,33 +993,22 @@ impl SansIoSync {
                     break;
                 }
                 remaining = remaining.saturating_sub(plain_recs.len());
-                let mut seen_web_index = HashSet::new();
-                let mut seen_title_tags = HashSet::new();
-                let mut seen_app_meta = HashSet::new();
-                let mut seen_title_ciphers = HashSet::new();
-                let mut seen_url_ciphers = HashSet::new();
+                let mut encoder = BatchEncoder::default();
                 let mut out = Vec::with_capacity(plain_recs.len());
                 let mut max_rec_ts = 0i64;
                 for rec in &plain_recs {
                     max_rec_ts = max_rec_ts.max(ingest_record_end_ts(rec));
-                    let mut enc_rec = Self::encrypt_ingest_record(
-                        keyring,
-                        host_os,
-                        opt_bf.as_deref(),
-                        rec,
-                        &mut seen_web_index,
-                        &mut seen_title_tags,
-                    )?;
-                    strip_dups(
-                        &mut enc_rec,
-                        &mut seen_app_meta,
-                        &mut seen_title_ciphers,
-                        &mut seen_url_ciphers,
-                    );
+                    let enc_rec = encoder.encode(keyring, host_os, opt_bf.as_deref(), rec)?;
                     out.push(enc_rec);
                 }
                 if !out.is_empty() {
-                    source_chunks.push((bid, sid, opt_bf, out, max_rec_ts));
+                    source_chunks.push(EncryptedSourceBatch {
+                        batch_id: bid,
+                        source_id: sid,
+                        browser_family: opt_bf,
+                        records: out,
+                        through_at: max_rec_ts,
+                    });
                 }
             }
         } else {
@@ -1077,31 +1024,14 @@ impl SansIoSync {
                     (separate || total_approx_bytes >= MAX_BATCH_JSON_BYTES || pending.len() > remaining)) {
                     break;
                 }
-                let mut seen_web_index = HashSet::new();
-                let mut seen_title_tags = HashSet::new();
-                let mut seen_app_meta = HashSet::new();
-                let mut seen_title_ciphers = HashSet::new();
-                let mut seen_url_ciphers = HashSet::new();
+                let mut encoder = BatchEncoder::default();
                 let mut bounded = Vec::with_capacity(pending.len());
                 let mut assigned_ids = Vec::with_capacity(pending.len());
                 let mut max_rec_ts = 0i64;
 
                 for rec in pending.into_iter().take(remaining) {
                     let rec_ts = ingest_record_end_ts(&rec);
-                    let mut enc_rec = Self::encrypt_ingest_record(
-                        keyring,
-                        host_os,
-                        opt_bf.as_deref(),
-                        &rec,
-                        &mut seen_web_index,
-                        &mut seen_title_tags,
-                    )?;
-                    strip_dups(
-                        &mut enc_rec,
-                        &mut seen_app_meta,
-                        &mut seen_title_ciphers,
-                        &mut seen_url_ciphers,
-                    );
+                    let enc_rec = encoder.encode(keyring, host_os, opt_bf.as_deref(), &rec)?;
                     let item_len = serde_json::to_string(&enc_rec)
                         .map(|s| s.len())
                         .unwrap_or(512);
@@ -1121,7 +1051,13 @@ impl SansIoSync {
                         .assign_batch_id(&bid, &assigned_ids)
                         .map_err(|e| format!("assign_batch_id: {e}"))?;
                     remaining -= bounded.len();
-                    source_chunks.push((bid, sid, opt_bf, bounded, max_rec_ts));
+                    source_chunks.push(EncryptedSourceBatch {
+                        batch_id: bid,
+                        source_id: sid,
+                        browser_family: opt_bf,
+                        records: bounded,
+                        through_at: max_rec_ts,
+                    });
                 }
             }
 
@@ -1137,7 +1073,7 @@ impl SansIoSync {
             if reference_now_ms > 0 && source_chunks.len() < MAX_MULTI_INGEST_BATCHES {
                 let included_sids: HashSet<String> = source_chunks
                     .iter()
-                    .map(|(_, sid, _, _, _)| sid.clone())
+                    .map(|chunk| chunk.source_id.clone())
                     .collect();
                 let has_open_browser_alert = store.load_remote_health_alerts().iter().any(|a| {
                     a.alert_key.starts_with("browser_cross_mismatch:")
@@ -1161,7 +1097,7 @@ impl SansIoSync {
                     }
                 }
                 let mut candidates: Vec<_> = latest_by_family.into_values().collect();
-                candidates.sort_by(|a, b| b.last_through_at.cmp(&a.last_through_at));
+                candidates.sort_by_key(|src| std::cmp::Reverse(src.last_through_at));
                 for src in candidates {
                     if source_chunks.len() >= MAX_MULTI_INGEST_BATCHES
                         || (separate && !source_chunks.is_empty())
@@ -1185,13 +1121,13 @@ impl SansIoSync {
                             || src.last_through_at - last_cloud >= BROWSER_HEARTBEAT_INTERVAL_MS))
                         || has_open_browser_alert;
                     if needs_heartbeat {
-                        source_chunks.push((
-                            new_batch_id(),
-                            src.source_id,
-                            Some(src.browser_family),
-                            Vec::new(),
-                            src.last_through_at,
-                        ));
+                        source_chunks.push(EncryptedSourceBatch {
+                            batch_id: new_batch_id(),
+                            source_id: src.source_id,
+                            browser_family: Some(src.browser_family),
+                            records: Vec::new(),
+                            through_at: src.last_through_at,
+                        });
                     }
                 }
             }
@@ -1212,7 +1148,14 @@ impl SansIoSync {
         let mut total_records = 0usize;
         let mut host_cov_opt = Some(host_coverage);
 
-        for (bid, sid, opt_bf, enc_records, max_rec_ts) in source_chunks {
+        for chunk in source_chunks {
+            let EncryptedSourceBatch {
+                batch_id: bid,
+                source_id: sid,
+                browser_family: opt_bf,
+                records: enc_records,
+                through_at: max_rec_ts,
+            } = chunk;
             let (source_type, source_name, browser_tag, eff_coverage, browser_cov_ts) =
                 if sid == host_source_id {
                     (
@@ -1333,10 +1276,10 @@ impl SansIoSync {
                 .finalize_committed_batch(&exp.batch_id, &got.rejected, now_ms)
                 .map_err(|e| format!("finalize_committed_batch: {e}"))?;
             remember_batch_limit(store, now_ms, got.batch_records);
-            if let Some(through_at) = exp.browser_coverage_through_at {
-                if through_at > 0 {
-                    let _ = store.mark_browser_cloud_covered(&exp.source_id, through_at);
-                }
+            if let Some(through_at) = exp.browser_coverage_through_at
+                && through_at > 0
+            {
+                let _ = store.mark_browser_cloud_covered(&exp.source_id, through_at);
             }
         }
         Ok(resp)
@@ -2076,10 +2019,10 @@ impl SansIoSync {
                 None => None,
             };
 
-            if let Some(ref d) = d_lower {
-                if !crate::web_history::domain_matches_filter(&dom, d) {
-                    continue;
-                }
+            if let Some(ref d) = d_lower
+                && !crate::web_history::domain_matches_filter(&dom, d)
+            {
+                continue;
             }
             if let Some(ref q) = q_lower {
                 let hay_dom = dom.to_lowercase();

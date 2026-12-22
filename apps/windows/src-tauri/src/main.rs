@@ -271,7 +271,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_dashboard_shown,
             commands::cmd_get_timeline_day_view,
             commands::cmd_get_week_timeline_view,
-            commands::cmd_list_categories,
             commands::cmd_upsert_category,
             commands::cmd_delete_category,
             commands::cmd_reorder_categories,

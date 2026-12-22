@@ -6,8 +6,8 @@ use crate::ui_process::ResidentClient;
 
 use chrono::NaiveDate;
 use pastracker_core::analytics::{
-    compute_apps_sites_view_with_live, compute_entity_detail_for_period, logical_date_for_utc,
-    parse_tz, search_unified_history,
+    compute_apps_sites_view_with_live, compute_entity_detail_for_period, history_bounds_ms,
+    logical_date_for_utc, parse_tz, search_unified_history,
 };
 use pastracker_core::cf_analytics::{
     CloudflareMonitorConfig, CloudflareUsageReport, load_cached_usage_report, load_monitor_config,
@@ -177,12 +177,6 @@ pub async fn cmd_get_week_timeline_view(
 }
 
 #[tauri::command]
-pub fn cmd_list_categories(state: State<'_, AppState>) -> Result<Vec<CategoryDef>, String> {
-    let store = state.store.lock().map_err(|_| "store lock poisoned".to_string())?;
-    store.list_categories().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub fn cmd_upsert_category(
     state: State<'_, AppState>,
     id: Option<String>,
@@ -319,15 +313,11 @@ pub async fn cmd_search_unified_history(
     tauri::async_runtime::spawn_blocking(move || {
         let store = LocalStore::open(&path).map_err(|e| e.to_string())?;
         let now_ms = now_utc_ms();
-        let to_ms = now_ms + 60_000;
-        let from_ms = match days {
-            Some(d) if d > 0 => now_ms - d.clamp(1, 3_650) * 86_400_000,
-            _ => 0,
-        };
         let tz = parse_tz("Asia/Tokyo");
+        let (from_ms, to_ms) = history_bounds_ms(now_ms, days.unwrap_or_default(), tz, day_cutoff_hour);
         let kind_str = kind.as_deref().unwrap_or("all");
 
-        if !use_cloud {
+        let search_local = || {
             let items = search_unified_history(
                 &store,
                 from_ms,
@@ -341,10 +331,13 @@ pub async fn cmd_search_unified_history(
                 200,
             )
             .map_err(|e| e.to_string())?;
-            return Ok(UnifiedHistorySearchResponse {
+            Ok(UnifiedHistorySearchResponse {
                 items,
                 r2_partitions_scanned: 0,
-            });
+            })
+        };
+        if !use_cloud {
+            return search_local();
         }
 
         let endpoint = store
@@ -355,23 +348,7 @@ pub async fn cmd_search_unified_history(
         let app_tok = load_secret(CRED_APP_SYNC_TOKEN_KEY).ok().flatten();
 
         if endpoint.trim().is_empty() || app_tok.is_none() {
-            let items = search_unified_history(
-                &store,
-                from_ms,
-                to_ms,
-                Some(&query),
-                domain.as_deref(),
-                kind_str,
-                origin_kind,
-                tz,
-                day_cutoff_hour,
-                200,
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(UnifiedHistorySearchResponse {
-                items,
-                r2_partitions_scanned: 0,
-            });
+            return search_local();
         }
 
         cloud.search_cloud_unified_history(
@@ -1191,10 +1168,10 @@ pub async fn cmd_poll_approval_wait(
     .await
     .map_err(|e| e.to_string())??;
 
-    if !matches!(result.status.as_str(), "pending" | "awaiting_approval") {
-        if let Ok(mut guard) = state.pending_approval.lock() {
-            *guard = None;
-        }
+    if !matches!(result.status.as_str(), "pending" | "awaiting_approval")
+        && let Ok(mut guard) = state.pending_approval.lock()
+    {
+        *guard = None;
     }
     if result.applied.is_some() {
         collector.settings_changed();

@@ -1433,6 +1433,109 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(await pull("src-android", 3)).toEqual([]);
   });
 
+  async function setupHistorySearch() {
+    const { env, raw, appToken } = await setupEnv();
+    raw.exec(`
+      INSERT INTO devices (device_id, name, os, device_type, registered_at, last_seen_at)
+        VALUES ('pc', 'PC', 'windows', 'desktop', 0, 0);
+      INSERT INTO sources (source_no, source_id, device_id, source_type, name, created_at)
+        VALUES (1, 'browser', 'pc', 'browser_ext', 'Browser', 0),
+               (2, 'desktop', 'pc', 'windows_os', 'Desktop', 0);
+      INSERT INTO apps (app_id, app_tag, updated_at) VALUES (1, zeroblob(16), 0);
+    `);
+    const search = async (params: string) => {
+      const res = await worker.fetch(new Request(
+        "https://test/v1/history/search?" + params,
+        { headers: { authorization: "Bearer " + appToken } },
+      ), env);
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    return { env, raw, search };
+  }
+
+  it("limits history by event time even when over 1500 pages and titles match", async () => {
+    const { env, raw, search } = await setupHistorySearch();
+    raw.exec(`
+      WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 1502)
+      INSERT INTO web_pages (page_id, url_tag, domain_tag, enc_url, bf0)
+        SELECT n, randomblob(16), zeroblob(16), zeroblob(17), n <= 1501 FROM ids;
+      INSERT INTO app_titles (title_id, title_tag, app_id, enc_title, bf0)
+        SELECT page_id, url_tag, 1, enc_url, bf0 FROM web_pages;
+      INSERT INTO web_visits (source_no, visited_at, record_id, page_id)
+        SELECT 1, page_id, url_tag, page_id FROM web_pages WHERE page_id IN (1, 1501, 1502);
+      INSERT INTO app_sessions (source_no, start_at, end_at, record_id, app_id, title_id)
+        SELECT 2, title_id, title_id + 1, title_tag, 1, title_id
+        FROM app_titles WHERE title_id IN (1, 1501, 1502);
+    `);
+
+    const batch = vi.spyOn(env.DB, "batch");
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const params = "skip_r2=1&limit=1";
+    expect(await search(params + "&bf=1")).toMatchObject({
+      web_items: [{ visited_at: 1501 }], app_items: [{ start_at: 1501 }],
+    });
+    expect(batch).toHaveBeenCalledTimes(1);
+    const plans = prepare.mock.calls.flatMap(([sql]) =>
+      raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => row.detail),
+    ).join("\n");
+    expect(plans).toContain("idx_web_visits_page_time");
+    expect(plans).toContain("idx_app_sessions_title_time");
+    expect(await search(params + "&bf=1&domain_tag=" + "00".repeat(16))).toMatchObject({
+      web_items: [{ visited_at: 1501 }], app_items: [],
+    });
+    expect(await search(params + "&bf=1&domain_tag=" + "11".repeat(16))).toMatchObject({
+      web_items: [], app_items: [],
+    });
+    expect(await search(params)).toMatchObject({
+      web_items: [{ visited_at: 1502 }], app_items: [{ start_at: 1502 }],
+    });
+  });
+
+  it("continues a Windows title search if a full page coalesces to too few results", async () => {
+    const { raw, search } = await setupHistorySearch();
+    raw.exec(`
+      WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 91)
+      INSERT INTO app_titles (title_id, title_tag, app_id, enc_title, bf0)
+        SELECT n, randomblob(16), 1, zeroblob(17), 1 FROM ids;
+      WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 300)
+      INSERT INTO app_sessions (source_no, start_at, end_at, record_id, app_id, title_id)
+        SELECT 2, n * 2000, n * 2000 + 1000, randomblob(16), 1, 1 FROM ids;
+      INSERT INTO app_sessions (source_no, start_at, end_at, record_id, app_id, title_id)
+        VALUES (2, 1, 1001, zeroblob(16), 1, 91);
+    `);
+    const params = "kind=app&bf=1&limit=2&skip_r2=1";
+    const latest = { start_at: 2000, end_at: 601000, active_ms: 300000 };
+    expect(await search(params)).toMatchObject({ app_items: [latest, { start_at: 1 }] });
+    // Do not skip a distinct record at the same timestamp as the last row of the page.
+    raw.exec("UPDATE app_sessions SET start_at=2000, end_at=3000 WHERE title_id=91");
+    expect(await search(params)).toMatchObject({ app_items: [latest, { start_at: 2000 }] });
+  });
+
+  it("clips sessions before merging active time across D1 and R2", async () => {
+    const { env, raw, search } = await setupHistorySearch();
+    raw.exec(`
+      INSERT INTO app_titles (title_id, title_tag, app_id, enc_title, last_seen_day)
+        VALUES (1, zeroblob(16), 1, zeroblob(17), 99999);
+      INSERT INTO app_sessions (source_no, start_at, end_at, record_id, app_id, title_id)
+        VALUES (2, 1000, 11000, randomblob(16), 1, 1),
+               (2, 21000, 31000, randomblob(16), 1, 1);
+    `);
+    const params = "kind=app&from=6000&to=26000";
+    const clipped = { start_at: 6000, end_at: 26000, active_ms: 10000 };
+    expect(await search(params + "&stream_blobs=1")).toMatchObject({ app_items: [clipped] });
+    expect(await search("kind=app&from=11000&to=21000")).toMatchObject({ app_items: [] });
+    expect(await archiveColdPartitions(env)).toMatchObject({ archived_records: 2 });
+    expect(await search(params)).toMatchObject({ app_items: [clipped], r2_partitions_scanned: 1 });
+    expect(await search("kind=app&from=11000&to=21000")).toMatchObject({ app_items: [] });
+    // A late D1 session falls inside the gap between the archived intervals.
+    raw.exec(`
+      INSERT INTO app_sessions (source_no, start_at, end_at, record_id, app_id, title_id)
+        VALUES (2, 15000, 17000, randomblob(16), 1, 1);
+    `);
+    expect(await search(params)).toMatchObject({ app_items: [{ ...clipped, active_ms: 12000 }] });
+  });
+
   it("searches encrypted Android usage and shared URLs in D1 and archived history", async () => {
     const { env, raw, appToken, keyring } = await setupEnv(true);
     const now = Date.now();
@@ -1468,7 +1571,7 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
     expect(await ingest.json()).toMatchObject({ accepted_count: 4, rejected: [] });
     const search = async (params: string) => {
       const res = await worker.fetch(new Request(
-        `https://app.example.com/v1/history/search?from=0&${params}`,
+        `https://app.example.com/v1/history/search?${params}`,
         { headers: { authorization: `Bearer ${appToken}` } },
       ), env);
       expect(res.status).toBe(200);
@@ -1489,6 +1592,10 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
       const all = await search("kind=all&android_apps=1");
       expect(all.app_items).toHaveLength(2);
       expect(all.web_items).toMatchObject([{ record_id: "share", origin_kind: 1 }]);
+      const range = await search(`${named}&from=${at + 5000}&to=${at + 25000}`);
+      expect(range.app_items).toMatchObject([{
+        start_at: at + 5000, end_at: at + 25000, active_ms: 10000,
+      }]);
       expect(await search("kind=all&android_apps=1&origin_kind=0")).toMatchObject({ app_items: [], web_items: [] });
       expect((await search("kind=web&android_apps=1&origin_kind=1")).web_items).toHaveLength(1);
       expect((await search("kind=app")).app_items).toEqual([]);
@@ -1882,16 +1989,6 @@ describe("Zero-Knowledge E2EE Cloudflare Workers API + D1 Hot Tier + R2 Cold Tie
         name: "pull_window_seek_web_sessions",
         sql: "SELECT record_id, page_id, start_at, end_at FROM web_sessions WHERE source_no = ?1 AND start_at >= ?2 AND start_at <= ?3",
         params: [1, now - 3600_000, now],
-      },
-      {
-        name: "search_stage2_web_visits_by_page_id",
-        sql: "SELECT record_id, visited_at FROM web_visits WHERE page_id IN (?1, ?2) AND visited_at >= ?3 AND visited_at < ?4 ORDER BY visited_at DESC LIMIT 50",
-        params: [1, 2, 0, now],
-      },
-      {
-        name: "search_stage2_app_sessions_partial_title_idx",
-        sql: "SELECT record_id, start_at, end_at FROM app_sessions WHERE title_id IS NOT NULL AND title_id IN (?1, ?2) AND start_at > ?3 AND start_at < ?4 AND end_at > ?5 ORDER BY start_at DESC LIMIT 50",
-        params: [1, 2, 0, now, 0],
       },
       {
         name: "export_pk_seek_app_sessions",

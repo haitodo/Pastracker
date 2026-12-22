@@ -10,13 +10,63 @@ import {
   type DeviceScope,
   type HistorySearchItemView,
   type HistorySearchKind,
+  type UnifiedHistorySearchResponse,
 } from "../types";
+
+type SearchStatus = "loading" | "ready" | "failed";
+type SearchResult = UnifiedHistorySearchResponse & { status: SearchStatus };
 
 export interface HistoryHeaderSummary {
   count: number;
-  loading: boolean;
+  status: SearchStatus;
   useCloud: boolean;
   r2PartitionsScanned: number;
+}
+
+export async function loadHistory(params: Parameters<typeof searchUnifiedHistory>[0]): Promise<SearchResult> {
+  try {
+    const response = await searchUnifiedHistory(params);
+    return { ...response, status: "ready" };
+  } catch {
+    // IPC errors can contain raw server responses. Keep them out of UI state.
+    return { status: "failed", items: [], r2_partitions_scanned: 0 };
+  }
+}
+
+export function HistorySearchNotice({
+  status, useCloud, onRetry, onReset,
+}: {
+  status: SearchStatus;
+  useCloud: boolean;
+  onRetry: () => void;
+  onReset?: () => void;
+}) {
+  if (status === "failed") {
+    return (
+      <div className="card list-empty">
+        <div role="alert">履歴を検索できませんでした。</div>
+        <div className="list-empty-actions">
+          <button type="button" className="pill-btn" onClick={onRetry}>再試行</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="card list-empty">
+      <div role="status">
+        {status === "loading"
+          ? "履歴を検索しています..."
+          : useCloud
+            ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
+            : "直近キャッシュに一致する履歴が見つかりません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"}
+      </div>
+      {status === "ready" && onReset && (
+        <div className="list-empty-actions">
+          <button type="button" className="pill-btn" onClick={onReset}>絞り込みをリセット</button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface Props {
@@ -59,12 +109,14 @@ export function WebHistoryView({
   const [domainFilter, setDomainFilter] = useState<string | null>(null);
   // days === 0 means All-Time Hybrid Cloud (D1 hot + R2 cold + local unsynced)
   const [days, setDays] = useState(30);
-  const [items, setItems] = useState<HistorySearchItemView[]>([]);
-  const [r2PartitionsScanned, setR2PartitionsScanned] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<SearchResult>({
+    status: "loading", items: [], r2_partitions_scanned: 0,
+  });
+  const { status, items, r2_partitions_scanned: r2PartitionsScanned } = result;
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [immediateSeq, setImmediateSeq] = useState(0);
+  const searchNow = () => setImmediateSeq((n) => n + 1);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const onSummaryChangeRef = useRef(onSummaryChange);
@@ -91,12 +143,12 @@ export function WebHistoryView({
 
   useEffect(() => {
     let cancelled = false;
+    setResult((prev) => prev.status === "loading" ? prev : { ...prev, status: "loading" });
     // Local SQLite is <2ms so 120ms feels instant; Cloud search uses 700ms debounce (0ms on Enter) to protect D1 rows_read
     const debounceMs = !useCloud ? 120 : query.trim().length > 0 ? 700 : 120;
     const timer = setTimeout(
-      () => {
-        setLoading(true);
-        searchUnifiedHistory({
+      async () => {
+        const next = await loadHistory({
           query,
           kind: kindFilter,
           domain: domainFilter,
@@ -104,20 +156,8 @@ export function WebHistoryView({
           originKind,
           dayCutoffHour,
           useCloud,
-        })
-          .then((res) => {
-            if (cancelled) return;
-            setItems(res.items);
-            setR2PartitionsScanned(res.r2_partitions_scanned);
-          })
-          .catch(() => {
-            if (cancelled) return;
-            setItems([]);
-            setR2PartitionsScanned(0);
-          })
-          .finally(() => {
-            if (!cancelled) setLoading(false);
-          });
+        });
+        if (!cancelled) setResult(next);
       },
       immediateSeq > 0 ? 0 : debounceMs,
     );
@@ -130,11 +170,11 @@ export function WebHistoryView({
   useEffect(() => {
     onSummaryChangeRef.current?.({
       count: items.length,
-      loading,
+      status,
       useCloud,
       r2PartitionsScanned,
     });
-  }, [items.length, loading, useCloud, r2PartitionsScanned]);
+  }, [items.length, status, useCloud, r2PartitionsScanned]);
 
   const handleCopyText = async (recordId: string, text: string) => {
     const ok = await copyTextToClipboard(text);
@@ -182,9 +222,7 @@ export function WebHistoryView({
                 setQuery(e.target.value);
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  setImmediateSeq((n) => n + 1);
-                }
+                if (e.key === "Enter") searchNow();
               }}
             />
             {query && (
@@ -294,22 +332,12 @@ export function WebHistoryView({
       {/* Main Scrollable History List */}
       <div className="tab-scroll">
         {items.length === 0 ? (
-          <div className="card list-empty">
-            <div>
-              {loading
-                ? "履歴を検索しています..."
-                : useCloud
-                  ? "一致する履歴が見つかりません（全期間検索には設定画面で pst_app_* トークンを登録してください）。"
-                  : "直近キャッシュに一致する履歴が見つかりません。「全期間」に切り替えるとクラウド保管分も横断検索できます。"}
-            </div>
-            {!loading && hasActiveFilters && (
-              <div className="list-empty-actions">
-                <button type="button" className="pill-btn" onClick={resetFilters}>
-                  絞り込みをリセット
-                </button>
-              </div>
-            )}
-          </div>
+          <HistorySearchNotice
+            status={status}
+            useCloud={useCloud}
+            onRetry={searchNow}
+            onReset={hasActiveFilters ? resetFilters : undefined}
+          />
         ) : (
           <div className="card history-table">
             {Array.from(grouped.entries()).map(([date, rows]) => (

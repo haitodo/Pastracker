@@ -1,7 +1,9 @@
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectionMode } from "../src/connection";
-import { idbAddPausedInterval, idbGetKv, idbListPending, idbPendingCount, idbPutPending } from "../src/idb";
+import {
+  idbAddPausedInterval, idbAssignBatch, idbGetKv, idbListPending, idbPendingCount, idbPutPending,
+} from "../src/idb";
 
 const cloud = {
   ingest_endpoint: "https://example.invalid",
@@ -31,6 +33,7 @@ async function startWorker(initial?: Record<string, unknown>, database = new IDB
     search: vi.fn(async () => []),
     getVisits: vi.fn(async () => []),
   };
+  const getLastFocused = vi.fn(async (): Promise<Partial<chrome.windows.Window> | null> => null);
   vi.stubGlobal("chrome", {
     storage: { local: {
       get: async () => ({ pastracker_settings: structuredClone(settings) }),
@@ -53,7 +56,7 @@ async function startWorker(initial?: Record<string, unknown>, database = new IDB
       query: async () => [], onActivated: listen("activate"), onUpdated: listen("update"),
       onRemoved: listen("remove"),
     },
-    windows: { onFocusChanged: listen("focus"), getLastFocused: async () => null },
+    windows: { onFocusChanged: listen("focus"), getLastFocused },
   });
   await import("../src/background");
   const message = (type: string, fields?: object) =>
@@ -63,7 +66,14 @@ async function startWorker(initial?: Record<string, unknown>, database = new IDB
     listeners.get(name)(data);
     await message("GET_KEY_ID");
   };
-  return { send, request, history, event, message, alarms, settings: () => settings };
+  const installWithTab = async () => {
+    getLastFocused.mockResolvedValueOnce({
+      focused: true,
+      tabs: [{ active: true, id: 1, windowId: 2, url: "https://example.org/" } as chrome.tabs.Tab],
+    });
+    await event("install");
+  };
+  return { send, request, history, event, installWithTab, message, alarms, settings: () => settings };
 }
 
 function visit(id: number) {
@@ -76,6 +86,7 @@ function visit(id: number) {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -416,6 +427,67 @@ describe("Windows browser integration", () => {
     expect(app.settings()?.connection_mode).toBe("auto");
     expect(app.alarms.has("retry_windows")).toBe(false);
     expect(await idbPendingCount()).toBe(0);
+  });
+
+  it("keeps the active session and alarm if preparing its final row fails", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const app = await startWorker({ ...cloud, connection_mode: "cloud_only" });
+    const start = Date.now();
+    await app.installWithTab();
+    vi.setSystemTime(start + 1000);
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("cannot create record ID"));
+    await app.event("idle", "locked");
+    expect(await idbGetKv("active_web_session")).toMatchObject({ startAt: start });
+    expect(app.alarms.has("session_checkpoint")).toBe(true);
+    expect(await idbPendingCount()).toBe(0);
+    await app.event("idle", "locked");
+    expect(await idbGetKv("active_web_session")).toBeNull();
+    expect(app.alarms.has("session_checkpoint")).toBe(false);
+    expect(await idbListPending()).toMatchObject([{ payload: { start_at: start, end_at: start + 1000 } }]);
+  });
+
+  it("retries a lost cloud ACK intact and then sends the final session after a worker restart", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const db = new IDBFactory();
+    const app = await startWorker({ ...cloud, connection_mode: "cloud_only" }, db);
+    const start = Date.now();
+    await app.installWithTab();
+    vi.setSystemTime(start + 1000);
+    app.request.mockRejectedValueOnce(new Error("offline"));
+    expect(await app.message("SYNC_NOW")).toMatchObject({ error: "offline" });
+    const original = JSON.parse(app.request.mock.calls[0][1].body);
+    vi.setSystemTime(start + 2000);
+    app.request.mockRejectedValueOnce(new Error("offline"));
+    expect(await app.message("SYNC_NOW")).toMatchObject({ error: "offline" });
+    vi.setSystemTime(start + 3000);
+    await app.event("idle", "locked");
+    expect(await idbGetKv("active_web_session")).toBeNull();
+    const restarted = await startWorker(app.settings(), db);
+    expect(await restarted.message("SYNC_NOW")).toMatchObject({ synced: 2 });
+    const [retry, final] = restarted.request.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(retry.batch_id).toBe(original.batch_id);
+    expect(final.batch_id).not.toBe(original.batch_id);
+    const record_id = original.records[0].record_id;
+    expect(retry.records).toMatchObject([{ record_id, end_at: start + 1000 }]);
+    expect(final.records).toMatchObject([{ record_id, end_at: start + 3000 }]);
+    expect(await idbPendingCount()).toBe(0);
+  });
+
+  it("uses the latest merged checkpoint when a cloud batch is confirmed uncommitted", async () => {
+    await startWorker();
+    const row = {
+      ...visit(1), kind: "web_session",
+      payload: { record_id: "1", end_at: 10, quality: 1, title: null },
+    };
+    await idbPutPending([row]);
+    await idbAssignBatch("batch", ["1"]);
+    await idbPutPending([{ ...row, payload: { ...row.payload, end_at: 20, quality: 0, title: "Title" } }]);
+    await idbPutPending([{ ...row, payload: { ...row.payload, end_at: 30 } }]);
+    expect((await idbListPending())[0].payload).toEqual(row.payload);
+    await idbAssignBatch(null, ["1"]);
+    expect(await idbListPending()).toMatchObject([{
+      assigned_batch_id: null, payload: { end_at: 30, quality: 0, title: "Title" },
+    }]);
   });
 
   it("confirms an interrupted cloud batch before splitting and retries a lost ACK intact", async () => {

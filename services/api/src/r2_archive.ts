@@ -1133,7 +1133,9 @@ export async function queryArchivedPstaPartitions(
 
   return {
     webItems,
-    appItems: coalesceEncryptedAppTitleItems(rawAppHits).slice(0, opts.limit),
+    // Keep individual intervals until D1 and R2 are deduplicated. A late
+    // hot record can occupy a gap between two otherwise adjacent cold hits.
+    appItems: rawAppHits,
     partitionsScanned,
   };
 }

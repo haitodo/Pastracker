@@ -29,6 +29,36 @@ interface Props {
   onSummaryChange?: (summary: AppsFilterSummary) => void;
 }
 
+export function appsRanking(
+  data: AppsSitesViewModel,
+  groupMode: "app" | "flat",
+  catFilter: string,
+  search: string,
+) {
+  const source = groupMode === "app" && data.app_grouped_items?.length
+    ? data.app_grouped_items
+    : data.items;
+  const query = search.trim().toLowerCase();
+  const hasActiveFilter = catFilter !== "all" || query.length > 0;
+  const items = !hasActiveFilter ? source : source.filter((item) => {
+    // Legacy categories describe a role shared by many custom categories.
+    const category = data.category_totals?.length ? item.category_id ?? item.category : item.category;
+    if (catFilter !== "all" && category !== catFilter) return false;
+    return !query ||
+      item.display_name.toLowerCase().includes(query) ||
+      item.key.toLowerCase().includes(query) ||
+      item.grouped_top_sites?.some((site) => site.toLowerCase().includes(query));
+  });
+  const summary: AppsFilterSummary = {
+    visibleCount: items.length,
+    totalCount: source.length,
+    visibleSec: hasActiveFilter ? items.reduce((acc, it) => acc + it.duration_sec, 0) : data.total_sec,
+    totalSec: data.total_sec,
+    filtered: hasActiveFilter,
+  };
+  return { items, summary };
+}
+
 export function AppsSitesView({
   data,
   period,
@@ -57,47 +87,14 @@ export function AppsSitesView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const hasGrouped = Boolean(data.app_grouped_items && data.app_grouped_items.length > 0);
-  const sourceItems = groupMode === "app" && hasGrouped ? data.app_grouped_items! : data.items;
-
-  const filtered = useMemo(
-    () =>
-      sourceItems.filter((it) => {
-        if (catFilter !== "all") {
-          const itemCat = it.category_id ?? it.category;
-          if (itemCat !== catFilter && it.category !== catFilter) return false;
-        }
-        if (search.trim()) {
-          const q = search.trim().toLowerCase();
-          const topSitesMatch = (it.grouped_top_sites ?? []).some((s) =>
-            s.toLowerCase().includes(q),
-          );
-          return (
-            it.display_name.toLowerCase().includes(q) ||
-            it.key.toLowerCase().includes(q) ||
-            topSitesMatch
-          );
-        }
-        return true;
-      }),
-    [sourceItems, catFilter, search],
-  );
-
-  const hasActiveFilter = catFilter !== "all" || search.trim().length > 0;
-  const visibleSec = useMemo(
-    () => filtered.reduce((acc, it) => acc + it.duration_sec, 0),
-    [filtered],
+  const { items: filtered, summary } = useMemo(
+    () => appsRanking(data, groupMode, catFilter, search),
+    [data, groupMode, catFilter, search],
   );
 
   useEffect(() => {
-    onSummaryChangeRef.current?.({
-      visibleCount: filtered.length,
-      totalCount: sourceItems.length,
-      visibleSec,
-      totalSec: data.total_sec,
-      filtered: hasActiveFilter,
-    });
-  }, [filtered.length, sourceItems.length, visibleSec, data.total_sec, hasActiveFilter]);
+    onSummaryChangeRef.current?.(summary);
+  }, [summary]);
 
   const categoryChips =
     data.category_totals && data.category_totals.length > 0
@@ -237,7 +234,7 @@ export function AppsSitesView({
               </button>
             );
           })}
-          {hasActiveFilter && (
+          {summary.filtered && (
             <button type="button" className="filterbar-reset-btn" onClick={resetFilters}>
               リセット
             </button>
@@ -267,7 +264,7 @@ export function AppsSitesView({
                 ? "この期間に記録されたアプリ・サイトはありません。"
                 : "条件に一致するアプリ・サイトはありません。"}
             </div>
-            {hasActiveFilter && (
+            {summary.filtered && (
               <div className="list-empty-actions">
                 <button type="button" className="pill-btn" onClick={resetFilters}>
                   絞り込みをリセット

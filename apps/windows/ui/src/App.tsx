@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -9,11 +11,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
-  getAppsSitesView,
   getLastPullAt,
   getSystemStatus,
-  getTimelineDayView,
-  listCategories,
   pendingBootNames,
   readBootCutoffHour,
   readBootTimelineSnapshot,
@@ -25,7 +24,7 @@ import {
   watchDashboardSync,
 } from "./api";
 import { refreshSyncedAppIcons } from "./iconCache";
-import { refreshWhileVisible } from "./liveRefresh";
+import { createTabRefresh, refreshWhileVisible } from "./liveRefresh";
 import {
   ActivityTimelinePanel,
   type TimelineHeaderSummary,
@@ -34,7 +33,7 @@ import type { DisplayTimelineBlock } from "./components/timeline/timelineLayout"
 import { DetailPanel, type DetailSelection } from "./components/DetailPanel";
 import { InspectorPlaceholder } from "./components/InspectorPlaceholder";
 import { MoonIcon, NavTabIcon, SettingsIcon, SunIcon } from "./components/NavIcons";
-import { SettingsModal, type SettingsSection } from "./components/SettingsModal";
+import type { SettingsSection } from "./components/SettingsModal";
 import { TitleBar } from "./components/TitleBar";
 import { CategoryManagerModal } from "./components/timeline/CategoryManagerModal";
 import { TimelineBlockInspector } from "./components/timeline/TimelineBlockInspector";
@@ -65,6 +64,10 @@ import {
 import { AppsSitesView, type AppsFilterSummary } from "./views/AppsSitesView";
 import { WebHistoryView, type HistoryHeaderSummary } from "./views/WebHistoryView";
 import "./views/timeline.css";
+
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then(({ SettingsModal }) => ({ default: SettingsModal })),
+);
 
 const navigation = [
   ["timeline", "タイムライン"],
@@ -98,7 +101,7 @@ export function App() {
   const [dayCutoffHour, setDayCutoffHour] = useState<number>(() => readBootCutoffHour());
 
   // Rust initialization_script からの 0-RTT 初期タイムラインスナップショット
-  const [bootTimeline] = useState<TimelineDayViewModel | null>(() => readBootTimelineSnapshot());
+  const [bootTimeline, setBootTimeline] = useState(readBootTimelineSnapshot);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>(() => ({
     activeSec: bootTimeline?.active_sec ?? 0,
     isPaused: bootTimeline?.pause_state.is_paused ?? false,
@@ -365,50 +368,36 @@ export function App() {
     if (cats.length > 0) setCategories(cats);
   }, []);
 
-  const refreshActiveTab = useCallback(async () => {
-    try {
-      if (tab !== "timeline") {
-        const [todayTimeline, cats] = await Promise.all([
-          getTimelineDayView(null, dayCutoffHour, scope),
-          listCategories().catch(() => [] as CategoryDef[]),
-        ]);
-        setLiveStatus({
-          activeSec: todayTimeline.active_sec,
-          isPaused: todayTimeline.pause_state.is_paused,
-          startLabel: todayTimeline.summary.start_label,
-        });
-        if (cats.length > 0) {
-          setCategories(cats);
-        } else if (todayTimeline.categories.length > 0) {
-          setCategories(todayTimeline.categories);
-        }
-        if (tab === "apps") {
-          setAppsData(await getAppsSitesView(null, appsPeriod, dayCutoffHour, scope));
-        }
-      }
-    } catch {
-      // Tauri ランタイム外でのプレビュー時は無視
-    }
-  }, [dayCutoffHour, scope, tab, appsPeriod]);
-
-  useEffect(() => {
-    void refreshActiveTab();
-  }, [refreshActiveTab]);
-
+  // An edit or sync may finish after the user has changed tabs or filters.
+  const refreshActiveTab = useRef<(() => Promise<void>) | null>(null);
   const refreshAfterChange = useCallback(async () => {
     setRefreshTick((t) => t + 1);
-    await refreshActiveTab();
-  }, [refreshActiveTab]);
+    await refreshActiveTab.current?.();
+  }, []);
 
-  const latestRefresh = useRef(refreshAfterChange);
   useEffect(() => {
-    latestRefresh.current = refreshAfterChange;
-  }, [refreshAfterChange]);
+    if (tab === "timeline") return; // ActivityTimelinePanel owns its refresh loop.
+    const { refresh, cancel } = createTabRefresh({
+      dayCutoffHour, scope,
+      appsPeriod: tab === "apps" ? appsPeriod : null,
+      onToday: handleTodaySnapshot,
+      onApps: setAppsData,
+    });
+    refreshActiveTab.current = refresh;
+    void refresh();
+    const stop = tab === "apps" ? refreshWhileVisible(refreshAfterChange) : undefined;
+    return () => {
+      stop?.();
+      cancel();
+      refreshActiveTab.current = null;
+    };
+  }, [tab, appsPeriod, dayCutoffHour, scope, handleTodaySnapshot, refreshAfterChange]);
+
   useEffect(() => {
     let active = true;
     void pendingBootNames()
       ?.then(() => {
-        if (active) void latestRefresh.current();
+        if (active) void refreshAfterChange();
       })
       .catch(() => {
         /* The regular 30s refresh still runs. */
@@ -416,14 +405,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
-
-  // Refresh foreground live metrics every 30s on Apps tab ONLY while window is open
-  // (Timeline tab manages its own 30s live refresh loop)
-  useEffect(() => {
-    if (tab !== "apps") return;
-    return refreshWhileVisible(refreshAfterChange);
-  }, [tab, refreshAfterChange]);
+  }, [refreshAfterChange]);
 
   // Refresh immediately on completion. Checking the local cursor on restore
   // also covers a sync that finished while the WebView was suspended.
@@ -434,7 +416,7 @@ export function App() {
       if (lastPull !== undefined && next && next !== lastPull) {
         refreshSyncedAppIcons();
         setQuotaRevision(v => v + 1);
-        void latestRefresh.current();
+        void refreshAfterChange();
       }
       lastPull = next;
     };
@@ -446,11 +428,17 @@ export function App() {
       stopWatching?.();
       stopChecking();
     };
-  }, []);
+  }, [refreshAfterChange]);
 
   const changeTab = useCallback(
     (next: NavTab) => {
       if (next === tab) return;
+      // Never hydrate a remounted timeline from the original startup snapshot.
+      setBootTimeline(null);
+      setTimelineSummary(null);
+      setAppsData(null);
+      setAppsSummary(null);
+      setHistorySummary(null);
       setSelection(null);
       setSelectedBlock(null);
       setTab(next);
@@ -598,18 +586,19 @@ export function App() {
         </span>
       );
     }
-    if (tab === "apps" && appsData) {
-      if (appsSummary?.filtered) {
+    if (tab === "apps" && appsSummary) {
+      if (appsSummary.filtered) {
         return `${appsSummary.visibleCount}/${appsSummary.totalCount}件 · ${formatDuration(appsSummary.visibleSec)}`;
       }
-      return `${appsData.total_items}件 · ${formatDuration(appsData.total_sec)}`;
+      return `${appsSummary.totalCount}件 · ${formatDuration(appsSummary.totalSec)}`;
     }
     if (tab === "history" && historySummary) {
-      if (historySummary.loading) return "検索中…";
+      if (historySummary.status === "loading") return "検索中…";
+      if (historySummary.status === "failed") return "検索失敗";
       return `${historySummary.count}件${historySummary.useCloud ? " · クラウド横断" : ""}`;
     }
     return null;
-  }, [appsData, appsSummary, historySummary, tab, timelineSummary]);
+  }, [appsSummary, historySummary, tab, timelineSummary]);
 
   const showingBlockInspector = tab === "timeline" && !selection && selectedBlock !== null;
   const inspectorMode = showingBlockInspector ? "block" : selection ? "detail" : "empty";
@@ -881,24 +870,26 @@ export function App() {
 
       {/* 左下から開く2ペイン設定ウィンドウ */}
       {settingsState.open && (
-        <SettingsModal
-          initialSection={settingsState.section}
-          theme={theme}
-          dayCutoffHour={dayCutoffHour}
-          sidebarDefaults={sidebarState.defaults}
-          sidebarWidths={sidebarState.widths}
-          onChangeTheme={setTheme}
-          onChangeDayCutoff={(hr) => void handleChangeDayCutoff(hr)}
-          onChangeSidebarDefault={handleChangeSidebarDefault}
-          onResetSidebarDefaults={handleResetSidebarDefaults}
-          onSynced={(alerts) => {
-            setSyncNotice(null);
-            refreshSyncedAppIcons();
-            setHealthAlerts(alerts);
-            void refreshAfterChange();
-          }}
-          onClose={closeSettings}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            initialSection={settingsState.section}
+            theme={theme}
+            dayCutoffHour={dayCutoffHour}
+            sidebarDefaults={sidebarState.defaults}
+            sidebarWidths={sidebarState.widths}
+            onChangeTheme={setTheme}
+            onChangeDayCutoff={(hr) => void handleChangeDayCutoff(hr)}
+            onChangeSidebarDefault={handleChangeSidebarDefault}
+            onResetSidebarDefaults={handleResetSidebarDefaults}
+            onSynced={(alerts) => {
+              setSyncNotice(null);
+              refreshSyncedAppIcons();
+              setHealthAlerts(alerts);
+              void refreshAfterChange();
+            }}
+            onClose={closeSettings}
+          />
+        </Suspense>
       )}
     </div>
   );

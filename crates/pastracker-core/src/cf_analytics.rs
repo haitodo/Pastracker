@@ -1422,10 +1422,11 @@ pub fn parse_graphql_usage_response(
         });
     }
 
-    if let Some(ref cs) = cloud_storage {
-        if cs.r2_cap_reached {
-            bump_overall("warning");
-            alerts.push(CfQuotaAlert {
+    if let Some(ref cs) = cloud_storage
+        && cs.r2_cap_reached
+    {
+        bump_overall("warning");
+        alerts.push(CfQuotaAlert {
                 level: "warning".to_string(),
                 metric_id: "r2_hard_cap".to_string(),
                 title: "R2 $0 課金防止ハードブレーキ作動中".to_string(),
@@ -1434,7 +1435,6 @@ pub fn parse_graphql_usage_response(
                 }),
             });
         }
-    }
 
     if !warnings.is_empty() {
         warnings.dedup();
@@ -1690,16 +1690,16 @@ pub fn load_cached_usage_report(
     if !config.has_api_token || config.account_id.is_empty() {
         return build_fallback_usage_report(config, now_ms, cloud_storage, None);
     }
-    if let Some(json) = store.get_kv(KV_CF_USAGE_SNAPSHOT_JSON).ok().flatten() {
-        if let Ok(mut rep) = serde_json::from_str::<CloudflareUsageReport>(&json) {
-            rep.is_cached = true;
-            rep.configured = !config.account_id.trim().is_empty() && config.has_api_token;
-            rep.account_id_masked = mask_account_id(&config.account_id);
-            if cloud_storage.is_some() {
-                rep.cloud_storage = cloud_storage;
-            }
-            return rep.with_overview(now_ms);
+    if let Some(json) = store.get_kv(KV_CF_USAGE_SNAPSHOT_JSON).ok().flatten()
+        && let Ok(mut rep) = serde_json::from_str::<CloudflareUsageReport>(&json)
+    {
+        rep.is_cached = true;
+        rep.configured = !config.account_id.trim().is_empty() && config.has_api_token;
+        rep.account_id_masked = mask_account_id(&config.account_id);
+        if cloud_storage.is_some() {
+            rep.cloud_storage = cloud_storage;
         }
+        return rep.with_overview(now_ms);
     }
     build_fallback_usage_report(config, now_ms, cloud_storage, None)
 }

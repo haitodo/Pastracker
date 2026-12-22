@@ -279,21 +279,21 @@ fn apply_paired_credentials(
             applied_cutoff = Some(clamped);
         }
 
-        if let Some(cf) = bundle.cf_monitor.as_ref() {
-            if !cf.account_id.trim().is_empty() {
-                if let Some(tok) = cf.api_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    save_secret(CRED_CF_ANALYTICS_TOKEN_KEY, tok)?;
-                }
-                save_monitor_config(
-                    &store,
-                    &cf.account_id,
-                    cf.d1_database_id.as_deref(),
-                    cf.r2_bucket_name.as_deref(),
-                    cf.worker_script_name.as_deref(),
-                    cf.billable_enabled,
-                )?;
-                applied_cf = true;
+        if let Some(cf) = bundle.cf_monitor.as_ref()
+            && !cf.account_id.trim().is_empty()
+        {
+            if let Some(tok) = cf.api_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                save_secret(CRED_CF_ANALYTICS_TOKEN_KEY, tok)?;
             }
+            save_monitor_config(
+                &store,
+                &cf.account_id,
+                cf.d1_database_id.as_deref(),
+                cf.r2_bucket_name.as_deref(),
+                cf.worker_script_name.as_deref(),
+                cf.billable_enabled,
+            )?;
+            applied_cf = true;
         }
     }
 
@@ -316,32 +316,36 @@ fn apply_paired_credentials(
     })
 }
 
+struct PairingPeer<'a> {
+    public_key: &'a str,
+    device_id: &'a str,
+    device_name: &'a str,
+    os: &'a str,
+    os_version: Option<&'a str>,
+    device_type: &'a str,
+    source_id: &'a str,
+    source_type: &'a str,
+}
+
 fn provision_and_encrypt_for_peer(
     store: &LocalStore,
     base_url: &str,
     auth_header: &str,
     session_id: &str,
-    peer_public_key: &str,
-    device_id: &str,
-    device_name: &str,
-    os: &str,
-    os_version: Option<&str>,
-    device_type: &str,
-    source_id: &str,
-    source_type: &str,
+    peer: PairingPeer<'_>,
     include_cutoff_hour: bool,
     include_cf_monitor: bool,
 ) -> Result<(i64, String, String), String> {
     let prov_url = format!("{base_url}/v1/admin/devices/provision");
     let prov_body = serde_json::json!({
-        "device_id": device_id,
-        "device_name": device_name,
-        "os": os,
-        "os_version": os_version,
-        "device_type": device_type,
-        "source_id": source_id,
-        "source_type": source_type,
-        "source_name": device_name,
+        "device_id": peer.device_id,
+        "device_name": peer.device_name,
+        "os": peer.os,
+        "os_version": peer.os_version,
+        "device_type": peer.device_type,
+        "source_id": peer.source_id,
+        "source_type": peer.source_type,
+        "source_name": peer.device_name,
         "issue_app_sync_token": true,
     })
     .to_string();
@@ -377,7 +381,7 @@ fn provision_and_encrypt_for_peer(
         Some(prov.ingest_token),
         Some(new_app_token),
     )?;
-    let enc = encrypt_approval_bundle(session_id, peer_public_key, &bundle)?;
+    let enc = encrypt_approval_bundle(session_id, peer.public_key, &bundle)?;
     Ok((prov.source_no, enc.peer_public_key, enc.enc_bundle))
 }
 
@@ -502,14 +506,16 @@ impl WindowsCloud {
             &base_url,
             &auth,
             session_id,
-            &peer_req.peer_public_key,
-            &peer_req.device_id,
-            &peer_req.device_name,
-            &peer_req.os,
-            peer_req.os_version.as_deref(),
-            &peer_req.device_type,
-            &peer_req.source_id,
-            &peer_req.source_type,
+            PairingPeer {
+                public_key: &peer_req.peer_public_key,
+                device_id: &peer_req.device_id,
+                device_name: &peer_req.device_name,
+                os: &peer_req.os,
+                os_version: peer_req.os_version.as_deref(),
+                device_type: &peer_req.device_type,
+                source_id: &peer_req.source_id,
+                source_type: &peer_req.source_type,
+            },
             include_cutoff_hour,
             include_cf_monitor,
         )?;
@@ -738,15 +744,10 @@ impl WindowsCloud {
     ) -> Result<String, String> {
         let (store, base_url, app_token) = require_configured_admin(self)?;
         let auth = format!("Bearer {app_token}");
-        let device_type = if req_info.os == "android" {
-            "mobile"
+        let (device_type, source_type) = if req_info.os == "android" {
+            ("mobile", "android_usage")
         } else {
-            "desktop"
-        };
-        let source_type = if req_info.os == "android" {
-            "android_usage"
-        } else {
-            "windows_os"
+            ("desktop", "windows_os")
         };
         let device_id = format!("{}-{}", req_info.os, req_info.source_id);
 
@@ -755,14 +756,16 @@ impl WindowsCloud {
             &base_url,
             &auth,
             &req_info.session_id,
-            &req_info.peer_public_key,
-            &device_id,
-            &req_info.device_name,
-            &req_info.os,
-            None,
-            device_type,
-            &req_info.source_id,
-            source_type,
+            PairingPeer {
+                public_key: &req_info.peer_public_key,
+                device_id: &device_id,
+                device_name: &req_info.device_name,
+                os: &req_info.os,
+                os_version: None,
+                device_type,
+                source_id: &req_info.source_id,
+                source_type,
+            },
             include_cutoff_hour,
             include_cf_monitor,
         )?;

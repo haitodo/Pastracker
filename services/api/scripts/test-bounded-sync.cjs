@@ -41,12 +41,15 @@ async function test() {
       record_id:randomUUID(),kind:"app_session",start_at:old,end_at:old+2000,
       app_tag:randomBytes(16).toString("hex"),title_tag:randomBytes(16).toString("hex"),
       enc_app_meta:randomBytes(200).toString("base64url"),enc_window_title:randomBytes(900).toString("base64url"),
+      title_bf:[i===0?1:0,0,0,0,0,0,0,0],
       title_pbits_b64:randomBytes(72).toString("base64url"),
     }));
     const post={schema_version:3,batches:[{source_id:"local-win",batch_id:randomUUID(),records}]};
     const ack = await call("v2/ingest",post,token_once);
     assert.equal(ack.results[0].accepted_count,81);
     assert.equal((await call("v2/ingest",post,token_once)).results[0].status,"already_committed");
+    const hits=await call("v1/history/search?bf=1&skip_r2=1");
+    assert.deepEqual(hits.app_items.map(item=>item.record_id),[records[0].record_id]);
     const ids=new Set();
     let cursor="";
     for(let i=0;i<20;i++) {

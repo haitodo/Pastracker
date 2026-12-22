@@ -125,11 +125,11 @@ impl AndroidUsageStateMachine {
 
     pub fn on_event(&mut self, ev: &AndroidRawEvent, privacy: &PrivacyEngine) {
         let ts = ev.timestamp_ms;
-        if let Some(last) = self.last_alive_ms {
-            if ts < last {
-                // Out-of-order monotonic guard
-                return;
-            }
+        if let Some(last) = self.last_alive_ms
+            && ts < last
+        {
+            // Out-of-order monotonic guard
+            return;
         }
 
         match ev.event_type {
@@ -164,14 +164,14 @@ impl AndroidUsageStateMachine {
             EVT_DEVICE_STARTUP => {
                 if let Some(off_ts) = self.power_off_since.take() {
                     self.emit_device_state("power", "off", off_ts, ts, 0);
-                } else if let Some(last_alive) = self.last_alive_ms {
-                    if ts > last_alive {
-                        self.force_close_app(last_alive, 2, privacy);
-                        self.flush_pending_merge(privacy);
-                        self.close_display_and_lock(last_alive, 2);
-                        self.emit_device_state("power", "unknown", last_alive, ts, 2);
-                        self.emit_gap("app", "unexpected_reboot", last_alive, ts, 2);
-                    }
+                } else if let Some(last_alive) = self.last_alive_ms
+                    && ts > last_alive
+                {
+                    self.force_close_app(last_alive, 2, privacy);
+                    self.flush_pending_merge(privacy);
+                    self.close_display_and_lock(last_alive, 2);
+                    self.emit_device_state("power", "unknown", last_alive, ts, 2);
+                    self.emit_gap("app", "unexpected_reboot", last_alive, ts, 2);
                 }
                 self.resumed_components.clear();
                 self.visible_components.clear();
@@ -208,27 +208,26 @@ impl AndroidUsageStateMachine {
                 self.visible_components.remove(&comp);
                 self.reconcile_after_pause(ts, privacy);
             }
-            EVT_FLUSH_TO_DISK | _ => {
-                // Only updates last_alive_ms witness
-            }
+            // Flush events and unknown event types only update last_alive_ms.
+            _ => {}
         }
         self.last_alive_ms = Some(ts);
     }
 
     /// Flush all completed (and checkpoint-split active) records up to `until_ms`.
     pub fn drain_emitted(&mut self, until_ms: i64, privacy: &PrivacyEngine) -> Vec<IngestRecord> {
-        if let Some(open) = self.open_app.as_ref() {
-            if until_ms > open.start_at {
-                // Emit an Upsert-Supersede snapshot of the open session keeping `start_at` intact
-                // so subsequent flushes or final screen-off extend the exact same row in-place!
-                self.emit_app_session_filtered(
-                    &open.package_name.clone(),
-                    open.start_at,
-                    until_ms,
-                    open.quality,
-                    privacy,
-                );
-            }
+        if let Some(open) = self.open_app.as_ref()
+            && until_ms > open.start_at
+        {
+            // Emit an Upsert-Supersede snapshot of the open session keeping `start_at` intact
+            // so subsequent flushes or final screen-off extend the exact same row in-place!
+            self.emit_app_session_filtered(
+                &open.package_name.clone(),
+                open.start_at,
+                until_ms,
+                open.quality,
+                privacy,
+            );
         }
         self.flush_pending_merge(privacy);
         std::mem::take(&mut self.emitted)
@@ -266,10 +265,11 @@ impl AndroidUsageStateMachine {
     }
 
     fn switch_open_app(&mut self, pkg: &str, ts: i64, quality: u8, privacy: &PrivacyEngine) {
-        if let Some(cur) = self.open_app.as_ref() {
-            if cur.package_name == pkg && cur.quality == quality {
-                return;
-            }
+        if let Some(cur) = self.open_app.as_ref()
+            && cur.package_name == pkg
+            && cur.quality == quality
+        {
+            return;
         }
         self.force_close_app(ts, 0, privacy);
         self.open_app = Some(OpenAppSession {
@@ -302,11 +302,11 @@ impl AndroidUsageStateMachine {
     }
 
     fn force_close_app(&mut self, ts: i64, override_quality: u8, privacy: &PrivacyEngine) {
-        if let Some(open) = self.open_app.take() {
-            if ts > open.start_at {
-                let q = open.quality.max(override_quality);
-                self.queue_merged_app(open.package_name, open.start_at, ts, q, privacy);
-            }
+        if let Some(open) = self.open_app.take()
+            && ts > open.start_at
+        {
+            let q = open.quality.max(override_quality);
+            self.queue_merged_app(open.package_name, open.start_at, ts, q, privacy);
         }
     }
 
@@ -389,35 +389,47 @@ impl AndroidUsageStateMachine {
     }
 
     fn transition_display(&mut self, next_state: &str, ts: i64) {
-        if let Some((prev_state, prev_ts)) = self.display_state_since.replace((next_state.to_string(), ts)) {
-            if prev_state != next_state && ts > prev_ts {
-                self.emit_device_state("display", &prev_state, prev_ts, ts, 0);
-            }
+        if let Some((prev_state, prev_ts)) = self
+            .display_state_since
+            .replace((next_state.to_string(), ts))
+            && prev_state != next_state
+            && ts > prev_ts
+        {
+            self.emit_device_state("display", &prev_state, prev_ts, ts, 0);
         }
     }
 
     fn transition_lock(&mut self, next_state: &str, ts: i64) {
-        if let Some((prev_state, prev_ts)) = self.lock_state_since.replace((next_state.to_string(), ts)) {
-            if prev_state != next_state && ts > prev_ts {
-                self.emit_device_state("lock", &prev_state, prev_ts, ts, 0);
-            }
+        if let Some((prev_state, prev_ts)) =
+            self.lock_state_since.replace((next_state.to_string(), ts))
+            && prev_state != next_state
+            && ts > prev_ts
+        {
+            self.emit_device_state("lock", &prev_state, prev_ts, ts, 0);
         }
     }
 
     fn close_display_and_lock(&mut self, ts: i64, quality: u8) {
-        if let Some((prev_state, prev_ts)) = self.display_state_since.take() {
-            if ts > prev_ts {
-                self.emit_device_state("display", &prev_state, prev_ts, ts, quality);
-            }
+        if let Some((prev_state, prev_ts)) = self.display_state_since.take()
+            && ts > prev_ts
+        {
+            self.emit_device_state("display", &prev_state, prev_ts, ts, quality);
         }
-        if let Some((prev_state, prev_ts)) = self.lock_state_since.take() {
-            if ts > prev_ts {
-                self.emit_device_state("lock", &prev_state, prev_ts, ts, quality);
-            }
+        if let Some((prev_state, prev_ts)) = self.lock_state_since.take()
+            && ts > prev_ts
+        {
+            self.emit_device_state("lock", &prev_state, prev_ts, ts, quality);
         }
     }
 
-    fn emit_device_state(&mut self, kind: &str, state: &str, start_at: i64, end_at: i64, quality: u8) {
+    fn emit_device_state(
+        &mut self,
+        kind: &str,
+        state: &str,
+        start_at: i64,
+        end_at: i64,
+        quality: u8,
+    ) {
         if end_at <= start_at {
             return;
         }

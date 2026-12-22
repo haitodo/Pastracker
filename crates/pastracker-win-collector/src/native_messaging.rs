@@ -79,10 +79,10 @@ pub fn normalize_extension_id(raw: &str) -> Result<String, String> {
 }
 
 pub fn resolve_nmhost_exe_path() -> PathBuf {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            return dir.join(NMHOST_EXE_NAME);
-        }
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        return dir.join(NMHOST_EXE_NAME);
     }
     PathBuf::from(NMHOST_EXE_NAME)
 }

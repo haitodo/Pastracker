@@ -4,6 +4,80 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
+test("history distinguishes failed searches from empty results and retries without disclosing IPC errors", async (t) => {
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { loadHistory, HistorySearchNotice } = await vite.ssrLoadModule("/src/views/WebHistoryView.tsx");
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      async invoke(cmd, args) {
+        calls.push({ cmd, args });
+        if (calls.length === 1) throw new Error("HTTP 500 private-response");
+        return { items: [], r2_partitions_scanned: 0 };
+      },
+    },
+  };
+  t.after(() => { delete globalThis.window; });
+  const filters = {
+    query: "メモ", kind: "web", domain: "example.org", days: 90,
+    originKind: 1, dayCutoffHour: 4, useCloud: true,
+  };
+  const search = () => loadHistory(filters);
+  const failed = await search();
+  assert.deepEqual(failed, { status: "failed", items: [], r2_partitions_scanned: 0 });
+  const notice = (status) => HistorySearchNotice({
+    status, useCloud: true, onRetry: search, onReset: () => assert.fail("unexpected reset"),
+  });
+  const error = notice(failed.status);
+  const html = renderToStaticMarkup(error);
+  assert.match(html, /role="alert">履歴を検索できませんでした。/);
+  assert.match(html, /<button[^>]*>再試行<\/button>/);
+  assert.doesNotMatch(html, /private-response|見つかりません|リセット/);
+  assert.doesNotMatch(renderToStaticMarkup(notice("loading")), /再試行|見つかりません/);
+  const retry = error.props.children[1].props.children;
+  const empty = await retry.props.onClick();
+  assert.deepEqual(calls, Array(2).fill({ cmd: "cmd_search_unified_history", args: filters }));
+  assert.equal(empty.status, "ready");
+  const emptyHtml = renderToStaticMarkup(notice(empty.status));
+  assert.match(emptyHtml, /一致する履歴が見つかりません/);
+  assert.doesNotMatch(emptyHtml, /再試行|role="alert"/);
+});
+
+test("app ranking counts visible groups and keeps custom categories separate from legacy roles", async (t) => {
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { appsRanking } = await vite.ssrLoadModule("/src/views/AppsSitesView.tsx");
+  const data = {
+    total_items: 2, total_sec: 90,
+    category_totals: [{ category_id: "other" }, { category_id: "custom" }],
+    items: [
+      { key: "a", display_name: "Alpha", category: "other", category_id: "custom", duration_sec: 60 },
+      { key: "b", display_name: "Beta", category: "other", category_id: "other", duration_sec: 30 },
+    ],
+    app_grouped_items: [
+      { key: "app", display_name: "Browser", grouped_top_sites: ["Example.com"], duration_sec: 90 },
+    ],
+  };
+  const grouped = appsRanking(data, "app", "all", "");
+  assert.equal(grouped.items, data.app_grouped_items);
+  assert.equal(grouped.summary.totalCount, 1);
+  assert.equal(appsRanking(data, "app", "all", "  EXAMPLE ").summary.visibleCount, 1);
+  const filtered = appsRanking(data, "flat", "other", "");
+  assert.deepEqual(filtered.items, [data.items[1]]);
+  assert.deepEqual(filtered.summary, {
+    visibleCount: 1, totalCount: 2, visibleSec: 30, totalSec: 90, filtered: true,
+  });
+  const legacy = { ...data, category_totals: undefined };
+  assert.equal(appsRanking(legacy, "flat", "other", "").summary.visibleCount, 2);
+});
+
 test("integrated titlebar replaces PT logo and hosts shared cross-tab controls, while all tabs share unified filter bars", async (t) => {
   const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },

@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      ANDROID_BUILD_TOOLS: '36.0.0'
       PASTRACKER_MAVEN_CENTRAL_URL: https://maven-central.storage-download.googleapis.com/maven2/
     outputs:
       release_version: ${{ steps.release.outputs.version_name }}
@@ -36,7 +37,7 @@ jobs:
       - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+          packages: 'platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }} ndk;28.2.13676358'
 
       - name: Add the Android Rust target
         run: rustup target add --toolchain stable aarch64-linux-android
@@ -103,7 +104,7 @@ jobs:
           trap 'rm -f -- "$keystore"' EXIT
           printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$keystore"
 
-          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          apksigner="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
           apk_dir=app/build/outputs/apk/release
           "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias pastracker-release \
             --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --key-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD \

@@ -244,49 +244,47 @@ impl PrivacyEngine {
 
         // Query parameter filtering
         let mut kept_pairs: Vec<String> = Vec::new();
-        if !drop_all_query {
-            if let Some(raw_query) = parsed.query() {
-                let pairs: Vec<(&str, Option<&str>)> = raw_query
-                    .split('&')
-                    .filter(|s| !s.is_empty())
-                    .map(|part| match part.split_once('=') {
-                        Some((k, v)) => (k, Some(v)),
-                        None => (part, None),
-                    })
-                    .collect();
+        if !drop_all_query && let Some(raw_query) = parsed.query() {
+            let pairs: Vec<(&str, Option<&str>)> = raw_query
+                .split('&')
+                .filter(|s| !s.is_empty())
+                .map(|part| match part.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (part, None),
+                })
+                .collect();
 
-                let should_strip_all = pairs.iter().any(|(rk, _)| {
+            let should_strip_all = pairs.iter().any(|(rk, _)| {
+                let dk = decode_query_component(rk).to_ascii_lowercase();
+                self.rules
+                    .sensitive_params
+                    .strip_entire_query_on_keys
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&dk))
+            });
+
+            if should_strip_all {
+                actions.push("strip:presigned_query".to_string());
+            } else {
+                for (rk, rv) in pairs {
                     let dk = decode_query_component(rk).to_ascii_lowercase();
-                    self.rules
-                        .sensitive_params
-                        .strip_entire_query_on_keys
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&dk))
-                });
-
-                if should_strip_all {
-                    actions.push("strip:presigned_query".to_string());
-                } else {
-                    for (rk, rv) in pairs {
-                        let dk = decode_query_component(rk).to_ascii_lowercase();
-                        if self.is_tracking_param(&dk) {
-                            actions.push(format!("strip:tracking:{dk}"));
+                    if self.is_tracking_param(&dk) {
+                        actions.push(format!("strip:tracking:{dk}"));
+                        continue;
+                    }
+                    if self.is_sensitive_param(&dk) {
+                        actions.push(format!("strip:sensitive_key:{dk}"));
+                        continue;
+                    }
+                    if let Some(raw_val) = rv {
+                        let dv = decode_query_component(raw_val);
+                        if self.is_secret_value(&dv) {
+                            actions.push(format!("strip:secret_value:{dk}"));
                             continue;
                         }
-                        if self.is_sensitive_param(&dk) {
-                            actions.push(format!("strip:sensitive_key:{dk}"));
-                            continue;
-                        }
-                        if let Some(raw_val) = rv {
-                            let dv = decode_query_component(raw_val);
-                            if self.is_secret_value(&dv) {
-                                actions.push(format!("strip:secret_value:{dk}"));
-                                continue;
-                            }
-                            kept_pairs.push(format!("{rk}={raw_val}"));
-                        } else {
-                            kept_pairs.push(rk.to_string());
-                        }
+                        kept_pairs.push(format!("{rk}={raw_val}"));
+                    } else {
+                        kept_pairs.push(rk.to_string());
                     }
                 }
             }
@@ -312,11 +310,11 @@ impl PrivacyEngine {
             }
             out_url = clean;
         }
-        if !self.rules.defaults.strip_all_fragments {
-            if let Some(frag) = parsed.fragment() {
-                out_url.push('#');
-                out_url.push_str(frag);
-            }
+        if !self.rules.defaults.strip_all_fragments
+            && let Some(frag) = parsed.fragment()
+        {
+            out_url.push('#');
+            out_url.push_str(frag);
         }
         let out_url = truncate_chars(&out_url, self.rules.defaults.max_url_length);
         let clean_title = raw_title

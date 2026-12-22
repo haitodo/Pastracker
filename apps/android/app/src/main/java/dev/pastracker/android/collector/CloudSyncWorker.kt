@@ -425,8 +425,8 @@ class CloudSyncWorker(
 
             val baseUrl = NativeBridge.nativeNormalizeCloudBaseUrl(rawEndpoint)
             val masterKey = loadOrInitMasterKey(context)
-            val fromMs = if (days <= 0) 0L else nowMs - days.coerceIn(1, 3650).toLong() * 86_400_000L
-            val toMs = nowMs + 60_000L
+            val (fromMs, toMs) = NativeBridge.nativeHistoryBoundsMs(nowMs, days, dayCutoffHour)
+                ?: return searchLocal()
             val searchUrl = NativeBridge.nativeBuildCloudHistorySearchUrlV2(
                 dbPath,
                 masterKey,

@@ -642,13 +642,13 @@ pub(crate) fn search_psta_with_app_names(
             let mut tags = Vec::with_capacity(2);
             let mut push_tag = |candidate: &str| {
                 let hex_tag = keyring.domain_tag_hex(candidate);
-                if let Ok(raw) = hex::decode(hex_tag) {
-                    if raw.len() >= 16 {
-                        let mut arr = [0u8; 16];
-                        arr.copy_from_slice(&raw[..16]);
-                        if !tags.contains(&arr) {
-                            tags.push(arr);
-                        }
+                if let Ok(raw) = hex::decode(hex_tag)
+                    && raw.len() >= 16
+                {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&raw[..16]);
+                    if !tags.contains(&arr) {
+                        tags.push(arr);
                     }
                 }
             };
@@ -686,10 +686,10 @@ pub(crate) fn search_psta_with_app_names(
                 continue;
             };
             let dom = extract_domain_from_url(&url);
-            if let Some(ref dl) = d_lower {
-                if !crate::web_history::domain_matches_filter(&dom, dl) {
-                    continue;
-                }
+            if let Some(ref dl) = d_lower
+                && !crate::web_history::domain_matches_filter(&dom, dl)
+            {
+                continue;
             }
             let page_title = p.enc_title.as_deref().and_then(|ct| {
                 decrypt_scoped_str(keyring, &format!("v1:page_title:{url_tag_hex}"), ct)
@@ -774,12 +774,19 @@ pub(crate) fn search_psta_with_app_names(
             }
             let flags = d.bytes[off + 1];
             let visit_idx = ev_u32(d.bytes, off + 44);
-            let origin_visit_id = d.pool.get(visit_idx as usize).and_then(|id| std::str::from_utf8(id).ok());
-            let origin_kind = if origin_visit_id == Some("android_share") { 1 } else { (flags >> 3) & 0x03 };
-            if let Some(ok_filter) = origin_kind_filter {
-                if origin_kind != ok_filter {
-                    continue;
-                }
+            let origin_visit_id = d
+                .pool
+                .get(visit_idx as usize)
+                .and_then(|id| std::str::from_utf8(id).ok());
+            let origin_kind = if origin_visit_id == Some("android_share") {
+                1
+            } else {
+                (flags >> 3) & 0x03
+            };
+            if let Some(ok_filter) = origin_kind_filter
+                && origin_kind != ok_filter
+            {
+                continue;
             }
             let Some(src) = d.sources.get(ev_u16(d.bytes, off + 2) as usize) else {
                 continue;
@@ -800,12 +807,12 @@ pub(crate) fn search_psta_with_app_names(
                 page.page_title.clone()
             };
 
-            if !page.page_matches_query {
-                if let Some(ref q) = q_lower {
-                    let hay = eff_title.as_deref().unwrap_or("").to_lowercase();
-                    if !hay.contains(q) {
-                        continue;
-                    }
+            if !page.page_matches_query
+                && let Some(ref q) = q_lower
+            {
+                let hay = eff_title.as_deref().unwrap_or("").to_lowercase();
+                if !hay.contains(q) {
+                    continue;
                 }
             }
 

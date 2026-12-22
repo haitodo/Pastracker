@@ -12,13 +12,13 @@ import {
   type Bloom256,
   type Env,
   MAX_ENC_ICON_META_BYTES,
+  MAX_INTERVAL_MS,
   PARTITION_BF_MASK,
   allocateMetaSequenceBlock,
   base64UrlToBytes,
   blobToBytes,
   bytesToBase64Url,
   bytesToHex,
-  chunkArray,
   decodeIdBlob,
   hexToBytes,
   jsonResponse,
@@ -660,20 +660,16 @@ export async function handleSyncPushMeta(req: Request, env: Env): Promise<Respon
 
 function parseBloomQueryParams(u: URL): {
   qBf: Bloom256;
-  hasBfMask: boolean;
   qPbits: number[];
 } {
   const bfRaw = (u.searchParams.get("bf") ?? "").trim();
   const qBf: Bloom256 = [0, 0, 0, 0, 0, 0, 0, 0];
-  let hasBfMask = false;
   if (bfRaw) {
     const parts = bfRaw.split(",");
     for (let i = 0; i < 8 && i < parts.length; i++) {
       const n = Number(parts[i]);
       if (Number.isFinite(n)) {
-        const u32 = n >>> 0;
-        qBf[i] = u32;
-        if (u32 !== 0) hasBfMask = true;
+        qBf[i] = n >>> 0;
       }
     }
   }
@@ -688,7 +684,7 @@ function parseBloomQueryParams(u: URL): {
       }
     }
   }
-  return { qBf, hasBfMask, qPbits };
+  return { qBf, qPbits };
 }
 
 function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): EncryptedVisitSearchItem[] {
@@ -716,6 +712,8 @@ function decodeD1WebVisitRows(rows: readonly Record<string, unknown>[]): Encrypt
 
 function decodeD1AppTitleRows(
   rows: readonly Record<string, unknown>[],
+  fromMs: number,
+  toMs: number,
 ): EncryptedAppTitleSearchItem[] {
   const out: EncryptedAppTitleSearchItem[] = [];
   for (const r of rows) {
@@ -724,8 +722,9 @@ function decodeD1AppTitleRows(
     const encWt = unpack(r.enc_window_title);
     const encIngMeta = unpack(r.enc_ingest_meta);
     if (!atag || ((!ttag || !encWt) && (r.os !== "android" || !encIngMeta))) continue;
-    const sAt = Number(r.start_at);
-    const eAt = Number(r.end_at);
+    const sAt = Math.max(fromMs, Number(r.start_at));
+    const eAt = Math.min(toMs, Number(r.end_at));
+    if (sAt >= eAt) continue;
     out.push({
       record_id: decodeIdBlob(r.record_id),
       source_id: String(r.source_id),
@@ -736,22 +735,32 @@ function decodeD1AppTitleRows(
       enc_window_title: encWt ? bytesToBase64Url(encWt) : null,
       start_at: sAt,
       end_at: eAt,
-      active_ms: Math.max(0, eAt - sAt),
+      active_ms: eAt - sAt,
     });
   }
   return out;
 }
 
-/**
- * Two-Stage Zero-Knowledge History Search (`GET /v1/history/search` & `GET /v2/history/search`):
- *   - Stage 1: Resolves matching dictionary IDs (`web_pages` + `app_titles`) first.
- *     If 0 IDs match, skips querying the large fact table (`web_visits` / `app_sessions`) completely!
- *   - Stage 2: Seeks `idx_web_visits_page_time(page_id, visited_at)` and partial index
- *     `idx_app_sessions_title_time(title_id, start_at) WHERE title_id IS NOT NULL` (0 full scans!).
- *   - Cold Tier: Filters `archive_manifests` by 4 KB `partition_bf`. When `stream_blobs=1`, returns
- *     `matched_manifests` so native Rust streams & caches raw `PSTA v1` blobs with 0 ms Worker CPU.
- *     When `skip_r2=1` (e.g. empty query tab switch), skips cold R2 reads entirely.
- */
+const MAX_WINDOWS_SEARCH_PAGES = 4;
+
+// Keep matching IDs in D1. Limiting dictionary rows before the time filter
+// can discard the newest events, and chunking IDs multiplies the result cap.
+// Unfiltered searches use the (source_no, time) primary keys instead.
+function dictionaryFilter(binds: unknown[], bf: Bloom256, domainTag?: Uint8Array | null): string {
+  const parts: string[] = [];
+  if (domainTag) {
+    binds.push(domainTag);
+    parts.push(`domain_tag = ?${binds.length}`);
+  }
+  for (const [index, mask] of bf.entries()) {
+    if (!mask) continue;
+    binds.push(mask);
+    const param = `?${binds.length}`;
+    parts.push(`(bf${index} & ${param}) = ${param}`);
+  }
+  return parts.join(" AND ");
+}
+
 export async function handleSearchHistory(req: Request, env: Env): Promise<Response> {
   const u = new URL(req.url);
   const fromMs = Number(u.searchParams.get("from") ?? "0");
@@ -764,7 +773,7 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
   const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit") ?? "120")));
   const streamBlobs = u.searchParams.get("stream_blobs") === "1";
   const skipR2 = u.searchParams.get("skip_r2") === "1";
-  const { qBf, hasBfMask, qPbits } = parseBloomQueryParams(u);
+  const { qBf, qPbits } = parseBloomQueryParams(u);
 
   const includeWeb = kindParam !== "app";
   const allowApps = kindParam !== "web" && domainTagBlob === null;
@@ -777,231 +786,109 @@ export async function handleSearchHistory(req: Request, env: Env): Promise<Respo
     ? (u.searchParams.get("android_tags") ?? "").split(",").filter((t) => /^[0-9a-f]{32}$/.test(t))
     : [];
 
-  const sourcesRes = await env.DB.prepare(`SELECT source_no, source_type FROM sources`).all<{
-    source_no: number;
-    source_type: string;
-  }>();
-  const sourceNos = sourcesRes.results.map((s) => s.source_no);
-
   const rawAppScanCap = Math.min(2000, Math.max(limit * 6, 300));
+  const factStmts: Array<{ kind: "web" | "windows" | "android"; stmt: D1PreparedStatement }> = [];
+  if (includeWeb) {
+    // Local share intents on Android have origin_kind 0 in the raw event log.
+    const webOrigin = "CASE WHEN wv.origin_visit_id = 'android_share' THEN 1 ELSE wv.origin_kind END";
+    const binds: unknown[] = [fromMs, toMs, originKind, limit];
+    const filter = dictionaryFilter(binds, qBf, domainTagBlob);
+    const seek = filter
+      ? `wv.page_id IN (SELECT page_id FROM web_pages WHERE ${filter})`
+      : "wv.source_no IN (SELECT source_no FROM sources)";
+    factStmts.push({
+      kind: "web",
+      stmt: env.DB.prepare(
+        `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
+                COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
+                wv.visited_at, ${webOrigin} AS origin_kind, wv.origin_visit_id
+         FROM web_visits wv
+         JOIN web_pages wp ON wp.page_id = wv.page_id
+         JOIN sources s ON s.source_no = wv.source_no
+         WHERE ${seek}
+           AND wv.visited_at >= ?1 AND wv.visited_at < ?2
+           AND (?3 IS NULL OR ${webOrigin} = ?3)
+         ORDER BY wv.visited_at DESC
+         LIMIT ?4`,
+      ).bind(...binds),
+    });
+  }
+
+  const windowsPage = (before?: Record<string, unknown>) => {
+    const binds: unknown[] = [fromMs - MAX_INTERVAL_MS, toMs, fromMs, rawAppScanCap];
+    // Complete the time cursor with the other two primary key columns so
+    // simultaneous events from the same or different sources are not lost.
+    if (before) binds.push(before.start_at, before.source_no, blobToBytes(before.record_id));
+    const filter = dictionaryFilter(binds, qBf);
+    const seek = filter
+      ? `a.title_id IN (SELECT title_id FROM app_titles WHERE ${filter})`
+      : "a.source_no IN (SELECT source_no FROM sources)";
+    return env.DB.prepare(
+      `SELECT a.record_id, a.source_no, s.source_id, d.os,
+              ap.app_tag, hex(ap.enc_ingest_meta) AS enc_ingest_meta,
+              at.title_tag, hex(at.enc_title) AS enc_window_title,
+              a.start_at, a.end_at
+       FROM app_sessions a
+       JOIN app_titles at ON at.title_id = a.title_id
+       JOIN apps ap ON ap.app_id = a.app_id
+       JOIN sources s ON s.source_no = a.source_no
+       JOIN devices d ON d.device_id = s.device_id
+       WHERE ${seek}
+         AND a.title_id IS NOT NULL
+         AND d.os = 'windows'
+         AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
+         ${before ? "AND (a.start_at, a.source_no, a.record_id) < (?5, ?6, ?7)" : ""}
+       ORDER BY a.start_at DESC, a.source_no DESC, a.record_id DESC
+       LIMIT ?4`,
+    ).bind(...binds);
+  };
+  if (includeTitles) factStmts.push({ kind: "windows", stmt: windowsPage() });
+
+  if (includeAndroid) {
+    // Seek by Android source and time. App names and package IDs stay on the client.
+    // One JSON bind keeps broad package searches below D1's parameter limit.
+    const tags = androidTags.length ? JSON.stringify(androidTags.map((t) => t.toUpperCase())) : null;
+    factStmts.push({
+      kind: "android",
+      stmt: env.DB.prepare(
+        `SELECT a.record_id, s.source_id, 'android' AS os,
+                ap.app_tag, ap.enc_ingest_meta, a.start_at, a.end_at
+         FROM app_sessions a
+         JOIN apps ap ON ap.app_id = a.app_id
+         JOIN sources s ON s.source_no = a.source_no
+         WHERE a.source_no IN (SELECT source_no FROM sources WHERE source_type = 'android_usage')
+           AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
+           AND (?4 IS NULL OR a.app_id IN (
+             SELECT app_id FROM apps WHERE hex(app_tag) IN (SELECT value FROM json_each(?4))
+           ))
+         ORDER BY a.start_at DESC
+         LIMIT ?5`,
+      ).bind(fromMs - MAX_INTERVAL_MS, toMs, fromMs, tags, rawAppScanCap),
+    });
+  }
+
   let d1WebItems: EncryptedVisitSearchItem[] = [];
-  let d1AppRaw: EncryptedAppTitleSearchItem[] = [];
-
-  if (sourceNos.length > 0 && (includeWeb || includeApp)) {
-    const filterWebByDict = includeWeb && (hasBfMask || domainTagBlob !== null);
-    const filterAppByDict = includeTitles && hasBfMask;
-
-    // Stage 1: Dictionary pre-resolution
-    const dictStmts: D1PreparedStatement[] = [];
-    if (filterWebByDict) {
-      const binds: unknown[] = [];
-      const parts: string[] = [];
-      if (domainTagBlob) {
-        binds.push(domainTagBlob);
-        parts.push(`domain_tag = ?${binds.length}`);
+  const d1AppRaw: EncryptedAppTitleSearchItem[] = [];
+  if (factStmts.length > 0) {
+    const results = await env.DB.batch<Record<string, unknown>>(factStmts.map((f) => f.stmt));
+    for (const [i, result] of results.entries()) {
+      const kind = factStmts[i]!.kind;
+      if (kind === "web") {
+        d1WebItems = decodeD1WebVisitRows(result.results);
+        continue;
       }
-      for (let k = 0; k < 8; k++) {
-        const mask = qBf[k]!;
-        if (mask !== 0) {
-          binds.push(mask);
-          parts.push(`(bf${k} & ?${binds.length}) = ?${binds.length}`);
+      let rows = result.results;
+      const items = decodeD1AppTitleRows(rows, fromMs, toMs);
+      // A full page of short sessions may represent just one title. Bound
+      // extra D1 reads and ciphertext decoding even for very dense timelines.
+      if (kind === "windows") {
+        for (let page = 1; page < MAX_WINDOWS_SEARCH_PAGES && rows.length === rawAppScanCap; page++) {
+          if (coalesceEncryptedAppTitleItems(items).length >= limit) break;
+          rows = (await windowsPage(rows.at(-1)).all<Record<string, unknown>>()).results;
+          items.push(...decodeD1AppTitleRows(rows, fromMs, toMs));
         }
       }
-      dictStmts.push(
-        env.DB.prepare(`SELECT page_id FROM web_pages WHERE ${parts.join(" AND ")} LIMIT 1500`).bind(
-          ...binds,
-        ),
-      );
-    }
-    if (filterAppByDict) {
-      const binds: unknown[] = [];
-      const parts: string[] = [];
-      for (let k = 0; k < 8; k++) {
-        const mask = qBf[k]!;
-        if (mask !== 0) {
-          binds.push(mask);
-          parts.push(`(bf${k} & ?${binds.length}) = ?${binds.length}`);
-        }
-      }
-      dictStmts.push(
-        env.DB.prepare(`SELECT title_id FROM app_titles WHERE ${parts.join(" AND ")} LIMIT 1500`).bind(
-          ...binds,
-        ),
-      );
-    }
-
-    let matchedPageIds: number[] | null = null;
-    let matchedTitleIds: number[] | null = null;
-    if (dictStmts.length > 0) {
-      const dictRes = await env.DB.batch(dictStmts);
-      let dIdx = 0;
-      if (filterWebByDict) {
-        matchedPageIds = (dictRes[dIdx++]!.results as Array<{ page_id: number }>).map(
-          (r) => r.page_id,
-        );
-      }
-      if (filterAppByDict) {
-        matchedTitleIds = (dictRes[dIdx++]!.results as Array<{ title_id: number }>).map(
-          (r) => r.title_id,
-        );
-      }
-    }
-
-    // Stage 2: Pinpoint index seek on fact tables (short-circuits immediately if 0 dictionary hits!)
-    const factStmts: Array<{ kind: "web" | "app"; stmt: D1PreparedStatement }> = [];
-
-    if (includeWeb) {
-      // Local share intents on Android have origin_kind 0 in the raw event log.
-      const webOrigin = "CASE WHEN wv.origin_visit_id = 'android_share' THEN 1 ELSE wv.origin_kind END";
-      if (matchedPageIds !== null) {
-        for (const idChunk of chunkArray(matchedPageIds, 90)) {
-          const binds: unknown[] = [fromMs, toMs, originKind];
-          const idPh = idChunk.map((pid) => {
-            binds.push(pid);
-            return `?${binds.length}`;
-          });
-          binds.push(limit);
-          factStmts.push({
-            kind: "web",
-            stmt: env.DB.prepare(
-              `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
-                      COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                      wv.visited_at, ${webOrigin} AS origin_kind, wv.origin_visit_id
-               FROM web_visits wv
-               JOIN web_pages wp ON wp.page_id = wv.page_id
-               JOIN sources s ON s.source_no = wv.source_no
-               WHERE wv.page_id IN (${idPh.join(",")})
-                 AND wv.visited_at >= ?1 AND wv.visited_at < ?2
-                 AND (?3 IS NULL OR ${webOrigin} = ?3)
-               ORDER BY wv.visited_at DESC
-               LIMIT ?${binds.length}`,
-            ).bind(...binds),
-          });
-        }
-      } else {
-        const binds: unknown[] = [fromMs, toMs, originKind];
-        const srcPh = sourceNos.map((sno) => {
-          binds.push(sno);
-          return `?${binds.length}`;
-        });
-        binds.push(limit);
-        factStmts.push({
-          kind: "web",
-          stmt: env.DB.prepare(
-            `SELECT wv.record_id, s.source_id, wp.url_tag, wp.domain_tag, wp.enc_url,
-                    COALESCE(wv.enc_title, wp.enc_title) AS enc_title,
-                    wv.visited_at, ${webOrigin} AS origin_kind, wv.origin_visit_id
-             FROM web_visits wv
-             JOIN web_pages wp ON wp.page_id = wv.page_id
-             JOIN sources s ON s.source_no = wv.source_no
-             WHERE wv.source_no IN (${srcPh.join(",")})
-               AND wv.visited_at >= ?1 AND wv.visited_at < ?2
-               AND (?3 IS NULL OR ${webOrigin} = ?3)
-             ORDER BY wv.visited_at DESC
-             LIMIT ?${binds.length}`,
-          ).bind(...binds),
-        });
-      }
-    }
-
-    if (includeTitles) {
-      if (matchedTitleIds !== null) {
-        // Uses `idx_app_sessions_title_time(title_id, start_at) WHERE title_id IS NOT NULL`!
-        for (const idChunk of chunkArray(matchedTitleIds, 90)) {
-          const binds: unknown[] = [fromMs - 86_400_000, toMs, fromMs];
-          const idPh = idChunk.map((tid) => {
-            binds.push(tid);
-            return `?${binds.length}`;
-          });
-          binds.push(rawAppScanCap);
-          factStmts.push({
-            kind: "app",
-            stmt: env.DB.prepare(
-              `SELECT a.record_id, s.source_id, d.os,
-                      ap.app_tag, ap.enc_ingest_meta,
-                      at.title_tag, at.enc_title AS enc_window_title,
-                      a.start_at, a.end_at
-               FROM app_sessions a
-               JOIN app_titles at ON at.title_id = a.title_id
-               JOIN apps ap ON ap.app_id = a.app_id
-               JOIN sources s ON s.source_no = a.source_no
-               JOIN devices d ON d.device_id = s.device_id
-               WHERE a.title_id IS NOT NULL
-                 AND d.os = 'windows'
-                 AND a.title_id IN (${idPh.join(",")})
-                 AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
-               ORDER BY a.start_at DESC
-               LIMIT ?${binds.length}`,
-            ).bind(...binds),
-          });
-        }
-      } else {
-        const binds: unknown[] = [fromMs - 86_400_000, toMs, fromMs];
-        const srcPh = sourceNos.map((sno) => {
-          binds.push(sno);
-          return `?${binds.length}`;
-        });
-        binds.push(rawAppScanCap);
-        factStmts.push({
-          kind: "app",
-          stmt: env.DB.prepare(
-            `SELECT a.record_id, s.source_id, d.os,
-                    ap.app_tag, ap.enc_ingest_meta,
-                    at.title_tag, at.enc_title AS enc_window_title,
-                    a.start_at, a.end_at
-             FROM app_sessions a
-             JOIN app_titles at ON at.title_id = a.title_id
-             JOIN apps ap ON ap.app_id = a.app_id
-             JOIN sources s ON s.source_no = a.source_no
-             JOIN devices d ON d.device_id = s.device_id
-             WHERE a.source_no IN (${srcPh.join(",")})
-               AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
-               AND a.title_id IS NOT NULL
-               AND d.os = 'windows'
-             ORDER BY a.start_at DESC
-             LIMIT ?${binds.length}`,
-          ).bind(...binds),
-        });
-      }
-    }
-
-    if (includeAndroid && sourcesRes.results.some((s) => s.source_type === "android_usage")) {
-      // Seek by Android source and time. App names and package IDs stay on the client.
-      // One JSON bind keeps broad package searches below D1's parameter limit.
-      const tags = androidTags.length ? JSON.stringify(androidTags.map((t) => t.toUpperCase())) : null;
-      factStmts.push({
-        kind: "app",
-        stmt: env.DB.prepare(
-          `SELECT a.record_id, s.source_id, 'android' AS os,
-                  ap.app_tag, ap.enc_ingest_meta, a.start_at, a.end_at
-           FROM app_sessions a
-           JOIN apps ap ON ap.app_id = a.app_id
-           JOIN sources s ON s.source_no = a.source_no
-           WHERE a.source_no IN (SELECT source_no FROM sources WHERE source_type = 'android_usage')
-             AND a.start_at > ?1 AND a.start_at < ?2 AND a.end_at > ?3
-             AND (?4 IS NULL OR a.app_id IN (
-               SELECT app_id FROM apps WHERE hex(app_tag) IN (SELECT value FROM json_each(?4))
-             ))
-           ORDER BY a.start_at DESC
-           LIMIT ?5`,
-        ).bind(fromMs - 86_400_000, toMs, fromMs, tags, rawAppScanCap),
-      });
-    }
-
-    if (factStmts.length > 0) {
-      const factRes = await env.DB.batch(factStmts.map((f) => f.stmt));
-      for (let i = 0; i < factStmts.length; i++) {
-        const rows = (factRes[i]?.results ?? []) as Record<string, unknown>[];
-        if (factStmts[i]!.kind === "web") {
-          d1WebItems.push(...decodeD1WebVisitRows(rows));
-        } else {
-          d1AppRaw.push(...decodeD1AppTitleRows(rows));
-        }
-      }
-      if (d1WebItems.length > limit) {
-        d1WebItems.sort((a, b) => b.visited_at - a.visited_at);
-        d1WebItems = d1WebItems.slice(0, limit);
-      }
+      d1AppRaw.push(...items);
     }
   }
 

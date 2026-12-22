@@ -129,6 +129,8 @@ object NativeBridge {
         nowMs: Long,
     ): String
 
+    external fun nativeHistoryBoundsMs(nowMs: Long, days: Int, dayCutoffHour: Int): LongArray?
+
     external fun nativeSearchUnifiedHistoryLocalV2Json(
         dbPath: String,
         query: String,

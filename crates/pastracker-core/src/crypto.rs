@@ -424,7 +424,7 @@ pub fn pad_utf8_bucket(raw: &[u8]) -> Vec<u8> {
 }
 
 pub fn unpad_utf8_bucket(bytes: &[u8]) -> Result<&[u8], String> {
-    if bytes.len() < 32 || bytes.len() % 32 != 0 {
+    if bytes.len() < 32 || !bytes.len().is_multiple_of(32) {
         return Err("invalid padded utf8 envelope length".to_string());
     }
     let mut end = bytes.len();
@@ -675,8 +675,10 @@ mod tests {
 
         let pbits_raw = URL_SAFE_NO_PAD.decode(&pbits_b64).unwrap();
         let mut partition_bf = vec![0u8; PARTITION_BF_BYTES];
-        for pair in pbits_raw.chunks_exact(2) {
-            let bit = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+        let (pairs, remainder) = pbits_raw.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for &pair in pairs {
+            let bit = u16::from_le_bytes(pair) as usize;
             partition_bf[bit >> 3] |= 1u8 << (bit & 7);
         }
 

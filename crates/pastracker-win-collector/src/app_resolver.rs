@@ -37,10 +37,11 @@ pub fn normalize_win32_exe_path(raw_path: &str) -> String {
     let segs: Vec<String> = norm
         .split('/')
         .map(|seg| {
-            if let Some(rest) = seg.strip_prefix("app-") {
-                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    return "app".to_string();
-                }
+            if let Some(rest) = seg.strip_prefix("app-")
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                return "app".to_string();
             }
             seg.to_string()
         })

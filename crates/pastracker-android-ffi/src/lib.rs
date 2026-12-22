@@ -3,12 +3,13 @@
 
 use chrono::{NaiveDate, Utc};
 use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jlongArray, jstring};
 use jni::JNIEnv;
 
 use pastracker_core::analytics::{
     compute_activity_timeline, compute_apps_sites_view, compute_entity_detail,
-    compute_entity_detail_for_period, logical_date_for_utc, parse_tz, search_unified_history,
+    compute_entity_detail_for_period, history_bounds_ms, logical_date_for_utc, parse_tz,
+    search_unified_history,
 };
 use pastracker_core::android_events::AndroidUsageStateMachine;
 use pastracker_core::cf_analytics::{
@@ -742,6 +743,28 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSetAp
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeHistoryBoundsMs(
+    env: JNIEnv,
+    _class: JClass,
+    now_ms: jlong,
+    days: jint,
+    day_cutoff_hour: jint,
+) -> jlongArray {
+    let (from, to) = history_bounds_ms(
+        now_ms,
+        i64::from(days),
+        parse_tz("Asia/Tokyo"),
+        day_cutoff_hour.clamp(0, 12) as u8,
+    );
+    env.new_long_array(2)
+        .and_then(|bounds| {
+            env.set_long_array_region(&bounds, 0, &[from, to])?;
+            Ok(bounds.into_raw())
+        })
+        .unwrap_or(core::ptr::null_mut())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearchUnifiedHistoryLocalV2Json(
@@ -766,19 +789,15 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearc
         None
     };
     let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
-    let from_ms = if days <= 0 {
-        0
-    } else {
-        now_ms - (days.clamp(1, 3_650) as i64) * 86_400_000
-    };
     let tz = parse_tz("Asia/Tokyo");
+    let (from_ms, to_ms) = history_bounds_ms(now_ms, i64::from(days), tz, cutoff);
 
     let out = LocalStore::open(&path)
         .and_then(|s| {
             search_unified_history(
                 &s,
                 from_ms,
-                now_ms + 60_000,
+                to_ms,
                 Some(&q),
                 dom.as_deref(),
                 &k,
@@ -831,7 +850,7 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeBuild
         return to_jstring(&mut env, "");
     };
     let skip_r2 = q.trim().is_empty() && dom.is_none();
-    let store = LocalStore::open(&read_jstr(&mut env, &db_path)).ok();
+    let store = LocalStore::open(read_jstr(&mut env, &db_path)).ok();
     let url = SansIoSync::build_cloud_history_search_url_v2(
         &keyring,
         &norm_base,
@@ -864,19 +883,15 @@ pub extern "system" fn Java_dev_pastracker_android_core_NativeBridge_nativeSearc
     let q = read_jstr(&mut env, &query);
     let k = read_jstr(&mut env, &kind);
     let cutoff = day_cutoff_hour.clamp(0, 12) as u8;
-    let from_ms = if days <= 0 {
-        0
-    } else {
-        now_ms - (days.clamp(1, 3_650) as i64) * 86_400_000
-    };
     let tz = parse_tz("Asia/Tokyo");
+    let (from_ms, to_ms) = history_bounds_ms(now_ms, i64::from(days), tz, cutoff);
 
     let out = LocalStore::open(&path)
         .and_then(|s| {
             search_unified_history(
                 &s,
                 from_ms,
-                now_ms + 60_000,
+                to_ms,
                 Some(&q),
                 None,
                 &k,

@@ -68,16 +68,14 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
 });
 
 fn strip_amazon_lang_prefix(path: &str) -> &str {
-    if let Some(rest) = path.strip_prefix("/-/") {
-        if let Some((lang, _)) = rest.split_once('/') {
-            if (2..=7).contains(&lang.len())
-                && lang
-                    .bytes()
-                    .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
-            {
-                return &path[3 + lang.len()..];
-            }
-        }
+    if let Some(rest) = path.strip_prefix("/-/")
+        && let Some((lang, _)) = rest.split_once('/')
+        && (2..=7).contains(&lang.len())
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+    {
+        return &path[3 + lang.len()..];
     }
     path
 }
@@ -181,10 +179,13 @@ pub(crate) fn url_host(raw: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-fn match_rule<'a>(
-    host: &str,
-    path: &'a str,
-) -> Option<(&'static SiteRule, Option<Cow<'a, str>>, Option<String>)> {
+struct RuleMatch<'a> {
+    rule: &'static SiteRule,
+    path: Cow<'a, str>,
+    injected_pair: Option<String>,
+}
+
+fn match_rule<'a>(host: &str, path: &'a str) -> Option<RuleMatch<'a>> {
     for rule in &RULES.rules {
         if !rule.hosts.iter().any(|h| h == host) {
             continue;
@@ -195,38 +196,50 @@ fn match_rule<'a>(
                     let Some(asin) = amazon_product_id(path) else {
                         continue;
                     };
-                    return Some((rule, Some(Cow::Owned(format!("/dp/{asin}"))), None));
+                    return Some(RuleMatch {
+                        rule,
+                        path: Cow::Owned(format!("/dp/{asin}")),
+                        injected_pair: None,
+                    });
                 }
                 "youtube_short" => {
                     let Some(vid) = youtube_short_id(path) else {
                         continue;
                     };
-                    return Some((
+                    return Some(RuleMatch {
                         rule,
-                        Some(Cow::Borrowed("/watch")),
-                        Some(format!("v={vid}")),
-                    ));
+                        path: Cow::Borrowed("/watch"),
+                        injected_pair: Some(format!("v={vid}")),
+                    });
                 }
                 "x_status" => {
                     let Some(clean) = x_status_path(path) else {
                         continue;
                     };
-                    return Some((rule, Some(Cow::Borrowed(clean)), None));
+                    return Some(RuleMatch {
+                        rule,
+                        path: Cow::Borrowed(clean),
+                        injected_pair: None,
+                    });
                 }
                 _ => continue,
             }
         }
-        if let Some(exact) = rule.path_exact.as_deref() {
-            if path != exact {
-                continue;
-            }
+        if let Some(exact) = rule.path_exact.as_deref()
+            && path != exact
+        {
+            continue;
         }
-        if let Some(prefix) = rule.path_prefix.as_deref() {
-            if !path.starts_with(prefix) {
-                continue;
-            }
+        if let Some(prefix) = rule.path_prefix.as_deref()
+            && !path.starts_with(prefix)
+        {
+            continue;
         }
-        return Some((rule, None, None));
+        return Some(RuleMatch {
+            rule,
+            path: Cow::Borrowed(path),
+            injected_pair: None,
+        });
     }
     None
 }
@@ -248,28 +261,25 @@ pub(crate) fn canonical_url(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed(raw);
     }
 
-    let (rule_opt, rewritten_path, injected_pair) = match matched {
-        Some((rule, p, inj)) => (Some(rule), p, inj),
-        None => (None, None, None),
-    };
-
-    let final_host = rule_opt
-        .and_then(|rule| rule.canonical_host.as_deref())
+    let final_host = matched
+        .as_ref()
+        .and_then(|m| m.rule.canonical_host.as_deref())
         .or(aliased_host)
         .unwrap_or(host);
 
-    let final_path = rewritten_path.as_deref().unwrap_or(path);
+    let final_path = matched.as_ref().map_or(path, |m| m.path.as_ref());
 
     let mut pairs: Vec<Cow<'_, str>> = Vec::new();
-    if let Some(rule) = rule_opt {
-        if let Some(inj) = injected_pair {
+    if let Some(ref matched) = matched {
+        let rule = matched.rule;
+        if let Some(inj) = &matched.injected_pair {
             let inj_key = inj.split_once('=').map_or(inj.as_str(), |(k, _)| k);
             let already_has = query
                 .split('&')
                 .filter(|s| !s.is_empty())
                 .any(|p| p.split_once('=').map_or(p, |(k, _)| k).eq_ignore_ascii_case(inj_key));
             if !already_has {
-                pairs.push(Cow::Owned(inj));
+                pairs.push(Cow::Borrowed(inj));
             }
         }
         for pair in query.split('&').filter(|s| !s.is_empty()) {
@@ -330,11 +340,12 @@ fn strip_path_page_suffix(path: &str) -> (&str, bool) {
     } else {
         path
     };
-    if let Some((prefix, num)) = trimmed.rsplit_once("/page/") {
-        if (1..=9).contains(&num.len()) && num.bytes().all(|b| b.is_ascii_digit()) {
-            let base = if prefix.is_empty() { "/" } else { prefix };
-            return (base, true);
-        }
+    if let Some((prefix, num)) = trimmed.rsplit_once("/page/")
+        && (1..=9).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        let base = if prefix.is_empty() { "/" } else { prefix };
+        return (base, true);
     }
     (trimmed, false)
 }
@@ -425,21 +436,22 @@ fn is_page_indicator(raw: &str, allow_short_p: bool) -> bool {
         if is_ascii_digits(num, 6) {
             return true;
         }
-        if let Some((cur, total)) = num.split_once('/') {
-            if is_ascii_digits(cur.trim(), 6) && is_ascii_digits(total.trim(), 6) {
-                return true;
-            }
-        }
-    }
-    if let Some(num) = s.strip_prefix("ページ") {
-        if is_ascii_digits(num.trim(), 6) {
+        if let Some((cur, total)) = num.split_once('/')
+            && is_ascii_digits(cur.trim(), 6)
+            && is_ascii_digits(total.trim(), 6)
+        {
             return true;
         }
     }
-    if let Some(rest) = s.strip_prefix('第').and_then(|r| r.strip_suffix("ページ")) {
-        if is_ascii_digits(rest.trim(), 6) {
-            return true;
-        }
+    if let Some(num) = s.strip_prefix("ページ")
+        && is_ascii_digits(num.trim(), 6)
+    {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('第').and_then(|r| r.strip_suffix("ページ"))
+        && is_ascii_digits(rest.trim(), 6)
+    {
+        return true;
     }
 
     let lower = s.to_ascii_lowercase();
@@ -448,32 +460,36 @@ fn is_page_indicator(raw: &str, allow_short_p: bool) -> bool {
         if is_ascii_digits(rest, 6) {
             return true;
         }
-        if let Some((cur, total)) = rest.split_once(" of ") {
-            if is_ascii_digits(cur.trim(), 6) && is_ascii_digits(total.trim(), 6) {
-                return true;
-            }
+        if let Some((cur, total)) = rest.split_once(" of ")
+            && is_ascii_digits(cur.trim(), 6)
+            && is_ascii_digits(total.trim(), 6)
+        {
+            return true;
         }
-        if let Some((cur, total)) = rest.split_once('/') {
-            if is_ascii_digits(cur.trim(), 6) && is_ascii_digits(total.trim(), 6) {
-                return true;
-            }
+        if let Some((cur, total)) = rest.split_once('/')
+            && is_ascii_digits(cur.trim(), 6)
+            && is_ascii_digits(total.trim(), 6)
+        {
+            return true;
         }
     }
     if allow_short_p {
-        if let Some(rest) = lower.strip_prefix("p.") {
-            if is_ascii_digits(rest.trim(), 6) {
-                return true;
-            }
+        if let Some(rest) = lower.strip_prefix("p.")
+            && is_ascii_digits(rest.trim(), 6)
+        {
+            return true;
         }
-        if let Some((cur, total)) = lower.split_once('/') {
-            if is_ascii_digits(cur.trim(), 4) && is_ascii_digits(total.trim(), 4) {
-                return true;
-            }
+        if let Some((cur, total)) = lower.split_once('/')
+            && is_ascii_digits(cur.trim(), 4)
+            && is_ascii_digits(total.trim(), 4)
+        {
+            return true;
         }
-        if let Some((cur, total)) = lower.split_once(" of ") {
-            if is_ascii_digits(cur.trim(), 4) && is_ascii_digits(total.trim(), 4) {
-                return true;
-            }
+        if let Some((cur, total)) = lower.split_once(" of ")
+            && is_ascii_digits(cur.trim(), 4)
+            && is_ascii_digits(total.trim(), 4)
+        {
+            return true;
         }
     }
     false
@@ -486,15 +502,15 @@ fn strip_bracketed_page_indicators(input: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if let Some(&(_, close)) = PAIRS.iter().find(|&&(open, _)| open == ch) {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
-                let end = i + 1 + rel_end;
-                let inner: String = chars[i + 1..end].iter().collect();
-                if is_page_indicator(&inner, true) {
-                    out.push(' ');
-                    i = end + 1;
-                    continue;
-                }
+        if let Some(&(_, close)) = PAIRS.iter().find(|&&(open, _)| open == ch)
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close)
+        {
+            let end = i + 1 + rel_end;
+            let inner: String = chars[i + 1..end].iter().collect();
+            if is_page_indicator(&inner, true) {
+                out.push(' ');
+                i = end + 1;
+                continue;
             }
         }
         out.push(ch);

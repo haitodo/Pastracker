@@ -2,6 +2,58 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "vite";
 
+test("dashboard discards earlier refreshes and loads apps even if today's status fails", async (t) => {
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { createTabRefresh } = await vite.ssrLoadModule("/src/liveRefresh.ts");
+  const requests = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: (cmd, args) => new Promise((resolve, reject) => {
+        requests.push({ cmd, args, resolve, reject });
+      }),
+    },
+  };
+  t.after(() => { delete globalThis.window; });
+  const seen = [];
+  const options = {
+    dayCutoffHour: 4, scope: "windows", appsPeriod: "today",
+    onToday: (day) => seen.push(day.categories),
+    onApps: (apps) => seen.push(apps.period_label),
+  };
+  const apps = createTabRefresh(options);
+  const first = apps.refresh();
+  const second = apps.refresh();
+  assert.deepEqual(requests.map(({ cmd }) => cmd), [
+    "cmd_get_timeline_day_view", "cmd_get_apps_sites_view",
+    "cmd_get_timeline_day_view", "cmd_get_apps_sites_view",
+  ]);
+  assert.equal(requests[1].args.period, "today");
+  requests[2].reject(new Error("status unavailable"));
+  requests[3].resolve({ period_label: "new" });
+  await second;
+  requests[0].resolve({ categories: ["old"] });
+  requests[1].resolve({ period_label: "old" });
+  await first;
+  assert.deepEqual(seen, ["new"]);
+
+  const leaving = apps.refresh();
+  apps.cancel();
+  const history = createTabRefresh({ ...options, appsPeriod: null, scope: "android" });
+  const current = history.refresh();
+  assert.equal(requests.length, 7);
+  assert.equal(requests[6].args.scope, "android");
+  requests[6].resolve({ categories: ["current"] });
+  await current;
+  requests[4].resolve({ categories: ["abandoned"] });
+  requests[5].resolve({ period_label: "abandoned" });
+  await leaving;
+  assert.deepEqual(seen, ["new", ["current"]]);
+});
+
 test("dashboard requests sync once after subscribing and stops observing on close", async (t) => {
   const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },

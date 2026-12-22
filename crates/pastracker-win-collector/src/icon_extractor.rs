@@ -466,7 +466,7 @@ fn bitmap_to_png(
     }
 
     let pixel_count = (width as usize) * (height as usize);
-    let mut bgra = vec![0u8; pixel_count * 4];
+    let mut bgra = vec![[0u8; 4]; pixel_count];
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -504,9 +504,9 @@ fn bitmap_to_png(
 
     // Legacy icons without an alpha channel leave every alpha byte == 0;
     // derive alpha from the icon's monochrome mask bitmap in that case.
-    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = bgra.iter().any(|px| px[3] != 0);
     if !has_alpha && !mask_bitmap.is_null() {
-        let mut mask = vec![0u8; pixel_count * 4];
+        let mut mask = vec![[0u8; 4]; pixel_count];
         let mut mask_bmi = bmi;
         let mask_lines = unsafe {
             GetDIBits(
@@ -520,7 +520,7 @@ fn bitmap_to_png(
             )
         };
         if mask_lines != 0 {
-            for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+            for (px, mpx) in bgra.iter_mut().zip(&mask) {
                 px[3] = if mpx[0] == 0 && mpx[1] == 0 && mpx[2] == 0 {
                     255
                 } else {
@@ -528,7 +528,7 @@ fn bitmap_to_png(
                 };
             }
         } else {
-            for px in bgra.chunks_exact_mut(4) {
+            for px in &mut bgra {
                 px[3] = 255;
             }
         }
@@ -538,11 +538,11 @@ fn bitmap_to_png(
         DeleteDC(hdc);
     }
 
-    if !bgra.chunks_exact(4).any(|px| px[3] != 0) {
+    if !has_alpha && !bgra.iter().any(|px| px[3] != 0) {
         return None;
     }
     // Convert BGRA -> RGBA
-    for px in bgra.chunks_exact_mut(4) {
+    for px in &mut bgra {
         px.swap(0, 2);
         // Shell image factories return premultiplied BGRA. PNG stores straight alpha.
         let a = u32::from(px[3]);
@@ -553,8 +553,9 @@ fn bitmap_to_png(
         }
     }
 
-    ensure_icon_contrast(&mut bgra);
-    bounded_png(&bgra, width as usize, height as usize)
+    let rgba = bgra.as_flattened_mut();
+    ensure_icon_contrast(rgba);
+    bounded_png(rgba, width as usize, height as usize)
 }
 
 fn recover_cached_png(path: &Path) -> Option<Vec<u8>> {
@@ -579,7 +580,11 @@ fn recover_cached_png(path: &Path) -> Option<Vec<u8>> {
 // Shell may return a bitmap larger than the requested 64px. Average premultiplied
 // colors so transparent edges stay clean, and retry at 48px for noisy bitmaps.
 fn bounded_png(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
-    if !rgba.chunks_exact(4).any(|p| p[3] != 0) {
+    let (pixels, remainder) = rgba.as_chunks::<4>();
+    if !remainder.is_empty() || pixels.len() != width.checked_mul(height)? {
+        return None;
+    }
+    if !pixels.iter().any(|p| p[3] != 0) {
         return None;
     }
     for limit in [64, 48] {
@@ -597,7 +602,7 @@ fn bounded_png(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
                     let mut count = 0;
                     for sy in y * height / h..(y + 1) * height / h {
                         for sx in x * width / w..(x + 1) * width / w {
-                            let p = &rgba[(sy * width + sx) * 4..];
+                            let p = &pixels[sy * width + sx];
                             let a = u32::from(p[3]);
                             for c in 0..3 {
                                 sum[c] += u32::from(p[c]) * a;
@@ -633,11 +638,12 @@ fn bounded_png(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
 /// pixels. Give only such glyphs a contrasting backing in both UI themes.
 #[cfg(any(windows, test))]
 fn ensure_icon_contrast(rgba: &mut [u8]) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
     let mut low = 255;
     let mut high = 0;
     let mut transparent = false;
     let mut grayscale = true;
-    for px in rgba.chunks_exact(4) {
+    for px in pixels.iter() {
         if px[3] < 32 {
             transparent = true;
             continue;
@@ -660,7 +666,7 @@ fn ensure_icon_contrast(rgba: &mut [u8]) {
     } else {
         return;
     };
-    for px in rgba.chunks_exact_mut(4) {
+    for px in pixels {
         let alpha = u32::from(px[3]);
         for (c, bg) in px[..3].iter_mut().zip(backdrop) {
             *c = ((u32::from(*c) * alpha + u32::from(bg) * (255 - alpha) + 127) / 255) as u8;

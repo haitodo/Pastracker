@@ -24,6 +24,16 @@ export interface PendingLogRow {
   payload: Record<string, unknown>;
 }
 
+// Keep the original request immutable while a cloud ACK is outstanding.
+// Later checkpoints share its record ID, so only the latest merge needs storage.
+interface StoredPendingRow extends PendingLogRow {
+  next_payload?: PendingLogRow["payload"];
+}
+
+function releaseBatch({ next_payload, ...row }: StoredPendingRow): PendingLogRow {
+  return { ...row, assigned_batch_id: null, payload: next_payload ?? row.payload };
+}
+
 export interface PausedInterval {
   start_at: number;
   end_at: number;
@@ -93,14 +103,19 @@ export async function idbSetKv<T>(key: string, value: T): Promise<void> {
   });
 }
 
-/**
- * Atomic IndexedDB Upsert-Supersede enqueue:
- * - If an unassigned `web_session` / `collection_gap` checkpoint already exists with the same `record_id`,
- *   merges `end_at = Math.max(...)`, `quality = Math.min(...)`, and keeps the latest non-null `title`
- *   in place instead of fragmenting sessions across 5-minute alarms.
- * - If a row is currently locked in an inflight `assigned_batch_id`, preserves the inflight row untouched;
- *   subsequent checkpoints or D1 `ON CONFLICT DO UPDATE` will supersede it cleanly after batch ACK.
- */
+function mergeCheckpoint(previous: PendingLogRow["payload"], next: PendingLogRow["payload"]) {
+  const merged = { ...previous, ...next };
+  if (typeof previous.end_at === "number" && typeof next.end_at === "number") {
+    merged.end_at = Math.max(previous.end_at, next.end_at);
+  }
+  if (typeof previous.quality === "number" && typeof next.quality === "number") {
+    merged.quality = Math.min(previous.quality, next.quality);
+  }
+  if (!merged.title && previous.title) merged.title = previous.title;
+  return merged;
+}
+
+// Advance the collector state in the same transaction as the pending records.
 export async function idbPutPending(
   rows: PendingLogRow[],
   checkpoint?: Record<string, unknown>,
@@ -114,37 +129,25 @@ export async function idbPutPending(
     for (const r of rows) {
       const getReq = ps.get(r.record_id);
       getReq.onsuccess = () => {
-        const existing = getReq.result as PendingLogRow | undefined;
+        const existing = getReq.result as StoredPendingRow | undefined;
         if (!existing) {
           ps.put(r);
           return;
         }
-        if (existing.assigned_batch_id !== null) {
-          // Preserve inflight batch payload integrity during network retry
+        const previous = existing.next_payload ?? existing.payload;
+        const payload = mergeCheckpoint(previous, r.payload);
+        if (existing.assigned_batch_id === null) {
+          ps.put({ ...r, payload });
           return;
         }
-        const prevEnd = Number(existing.payload.end_at ?? 0);
-        const nextEnd = Number(r.payload.end_at ?? 0);
-        const prevQual = Number(existing.payload.quality ?? 0);
-        const nextQual = Number(r.payload.quality ?? 0);
-        const mergedPayload: Record<string, unknown> = {
-          ...existing.payload,
-          ...r.payload,
-        };
-        if (prevEnd > 0 || nextEnd > 0) {
-          mergedPayload.end_at = Math.max(prevEnd, nextEnd);
+        if (r.kind !== "web_session" && r.kind !== "collection_gap") return;
+        if (
+          payload.end_at !== previous.end_at ||
+          payload.quality !== previous.quality ||
+          payload.title !== previous.title
+        ) {
+          ps.put({ ...existing, next_payload: payload });
         }
-        if (typeof existing.payload.quality === "number" && typeof r.payload.quality === "number") {
-          mergedPayload.quality = Math.min(prevQual, nextQual);
-        }
-        if (!mergedPayload.title && existing.payload.title) {
-          mergedPayload.title = existing.payload.title;
-        }
-        ps.put({
-          ...r,
-          assigned_batch_id: null,
-          payload: mergedPayload,
-        });
       };
     }
     if (checkpoint) {
@@ -193,10 +196,9 @@ export async function idbAssignBatch(batchId: string | null, recordIds: string[]
     for (const id of recordIds) {
       const g = store.get(id);
       g.onsuccess = () => {
-        const row = g.result as PendingLogRow | undefined;
+        const row = g.result as StoredPendingRow | undefined;
         if (row) {
-          row.assigned_batch_id = batchId;
-          store.put(row);
+          store.put(batchId === null ? releaseBatch(row) : { ...row, assigned_batch_id: batchId });
         }
       };
     }
@@ -215,13 +217,15 @@ export async function idbFinalizeBatch(
     const tx = db.transaction(["pending_logs", "quarantine_logs"], "readwrite");
     const pStore = tx.objectStore("pending_logs");
     const qStore = tx.objectStore("quarantine_logs");
-    const finalize = (rows: PendingLogRow[]) => {
+    const finalize = (rows: StoredPendingRow[]) => {
       for (const row of rows) {
         const rej = rejMap.get(row.record_id);
         if (rej) {
-          qStore.put({ ...row, ...rej, quarantined_at: Date.now() });
+          const { next_payload, ...sent } = row;
+          qStore.put({ ...sent, ...rej, quarantined_at: Date.now() });
         }
-        pStore.delete(row.record_id);
+        if (row.next_payload) pStore.put(releaseBatch(row));
+        else pStore.delete(row.record_id);
       }
     };
     if (typeof batch === "string") {

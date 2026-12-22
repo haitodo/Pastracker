@@ -47,6 +47,10 @@ Windows はアプリの登録情報や実行ファイル、Android は端末か�
 
 ## 履歴検索の時刻と利用時間
 
+Windows・Android ともに、履歴検索の「今日」は設定した1日の区切りから始まります。「7日」「30日」「90日」は今日を含めて数えます。たとえば区切りが 04:00 の場合、12月10日 03:59 の「今日」は12月9日 04:00 から、12月10日 04:00 になると12月10日 04:00 からです。期間の開始をまたぐアプリの利用時間は、期間内の分だけを表示します。「全期間」には開始日の制限がありません。
+
+Windows 版で履歴検索に失敗した場合は、「再試行」を押すと同じ条件でもう一度検索できます。
+
 Windows・Android ともに、同じ端末で同じアプリを使った記録は、前回の終了から次の開始までが15分以内なら1行にまとめます（最初の開始から最長12時間まで）。Windows ではウィンドウタイトルも同じ場合に限ります。
 
 たとえば、12:11:00から30秒、12:17:30から30秒使った場合、一覧には「12:11–12:18」「利用計 1分」と表示します。行を開くと、合計から除いた6分も確認できます。開始と終了が同じ分に収まる場合、時刻は1つだけ表示します。
@@ -220,7 +224,7 @@ keytool -genkeypair -v `
 
 ### Windows でローカルビルド
 
-Windows 上でビルドするには、Rust (`aarch64-linux-android` ターゲット追加済み)、JDK 17、Android SDK Platform 35、Android SDK Build-Tools 35.0.0、Android NDK `28.2.13676358` を用意し、`ANDROID_HOME` と `JAVA_HOME` を設定します。
+Windows 上でビルドするには、Rust (`aarch64-linux-android` ターゲット追加済み)、JDK 17、Android SDK Platform 35、Android SDK Build-Tools 36.0.0、Android NDK `28.2.13676358` を用意し、`ANDROID_HOME` と `JAVA_HOME` を設定します。
 
 ```powershell
 rustup target add aarch64-linux-android

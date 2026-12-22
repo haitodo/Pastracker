@@ -1,13 +1,13 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
 use chrono_tz::Tz;
 
 use crate::analytics::{
-    build_effective_spans_from_rows, format_date_subtitle_ja, format_hhmm,
-    format_month_day_ja, gap_label, history_visits, inactive_state_label, logical_date_for_utc,
-    logical_day_bounds, merge_live_web_sessions, subtract_interval_set, timeline_device_matches,
-    total_duration_ms, union_intervals, weekday_ja, EffectiveSpan,
+    TimelineData, format_date_subtitle_ja, format_hhmm, format_month_day_ja, gap_label,
+    history_visits, inactive_state_label, logical_date_for_utc, logical_day_bounds,
+    subtract_union, timeline_device_matches, total_duration_ms, union_intervals, weekday_ja,
 };
 use crate::db::LocalStore;
 use crate::models::*;
@@ -94,100 +94,36 @@ pub fn compute_timeline_day_view(
         });
     }
 
-    let mut app_rows = store.query_app_sessions(start_at, observed_end)?;
-    let mut web_rows = store.query_web_sessions(start_at, observed_end)?;
-    let mut state_rows = store.query_device_states(start_at, observed_end)?;
-    let gaps = store.query_collection_gaps(start_at, observed_end)?;
-    let mut devices = store.load_activity_source_os()?;
-
-    let local_os = match local_device {
-        DeviceScope::Windows => Some("windows"),
-        DeviceScope::Android => Some("android"),
-        DeviceScope::All => None,
-    };
-
-    let active_pause = pause_state
-        .pause_started_at
-        .filter(|_| pause_state.is_paused)
-        .map(|since| (since, pause_state.pause_until.unwrap_or(now_ms)));
-
-    let mut pauses: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    for gap in gaps.iter().filter(|g| g.reason == "user_paused") {
-        if let Some(os) = devices.get(&gap.source_id) {
-            pauses
-                .entry(os.clone())
-                .or_default()
-                .push((gap.start_at, gap.end_at));
-        }
-    }
-    if let Some(os) = local_os {
-        let bounds = pauses.entry(os.to_string()).or_default();
-        bounds.extend(store.load_paused_intervals(start_at)?);
-        bounds.extend(active_pause);
-    }
-
+    let TimelineData {
+        spans,
+        states: state_rows,
+        devices,
+        gaps,
+        local_os,
+        active_pause,
+        pauses,
+        live_app,
+        live_states,
+        privacy,
+    } = TimelineData::load(
+        store, start_at, observed_end, scope, local_device, &pause_state, live.as_ref(),
+    )?;
     let day_is_current = now_ms < end_at;
-    let mut live_app = None;
-    let mut live_browser_family: Option<String> = None;
-    let mut live_states = HashSet::new();
-    if let Some(live) = live {
-        merge_live_web_sessions(&mut web_rows, store, start_at, observed_end, observed_end)?;
-        if let Some(open) = live.foreground.filter(|open| {
-            !app_rows.iter().any(|row| {
-                row.source_id == open.source_id
-                    && row.start_at == open.start_at
-                    && row.end_at >= open.end_at
-            })
-        }) {
-            app_rows.retain(|row| !(row.source_id == open.source_id && row.start_at == open.start_at));
-            devices.insert(open.source_id.clone(), open.os.clone());
-            live_browser_family = open
-                .browser_family
-                .clone()
-                .or_else(|| detect_browser_family(&open.app_key).map(str::to_string));
-            live_app = Some((open.source_id.clone(), open.record_id.clone(), open.end_at));
-            app_rows.push(open);
-        }
-        for state in live.states {
-            if !state_rows.iter().any(|row| {
-                row.source_id == state.source_id
-                    && row.state_kind == state.state_kind
-                    && row.start_at == state.start_at
-            }) {
-                live_states.insert(state.record_id.clone());
-                state_rows.push(state);
-            }
-        }
-    }
-
     let pause_bounds = |device: Option<&str>| {
         device
             .and_then(|os| pauses.get(os))
             .map_or(&[][..], Vec::as_slice)
     };
-
-    let privacy = store.load_privacy_engine();
-    let effective_spans = build_effective_spans_from_rows(
-        store,
-        start_at,
-        observed_end,
-        scope,
-        &app_rows,
-        &web_rows,
-        &state_rows,
-        Some(&devices),
-    )?;
+    let live_browser_family = live_app.as_ref().and_then(|app| {
+        app.browser_family.as_deref().or_else(|| detect_browser_family(&app.app_key))
+    });
 
     let mut sanitized_spans: Vec<SanitizedSpan> = Vec::new();
     let mut win_intervals = Vec::new();
     let mut and_intervals = Vec::new();
 
-    for span in effective_spans {
-        let (detail_title, url) = sanitize_span_detail(&privacy, &span);
-        if detail_title.is_none() && url.is_none() && is_dropped_by_privacy(&privacy, &span) {
-            continue;
-        }
-        let unpaused = subtract_interval_set(
+    for span in spans {
+        let unpaused = subtract_union(
             &[(span.start_at, span.end_at)],
             pause_bounds(Some(&span.device)),
         );
@@ -202,12 +138,11 @@ pub fn compute_timeline_day_view(
             }
             let is_current = day_is_current
                 && !pause_state.is_paused
-                && live_app.as_ref().is_some_and(|(sid, id, live_end)| {
-                    e == *live_end
-                        && ((span.source_id == *sid && span.record_id == *id)
+                && live_app.as_ref().is_some_and(|app| {
+                    e == app.end_at
+                        && ((span.source_id == app.source_id && span.record_id == app.record_id)
                             || (span.entity_type == "website"
-                                && span.browser_family.as_deref()
-                                    == live_browser_family.as_deref()))
+                                && span.browser_family.as_deref() == live_browser_family))
                 });
             sanitized_spans.push(SanitizedSpan {
                 start_at: s,
@@ -221,8 +156,8 @@ pub fn compute_timeline_day_view(
                 category_color: span.category_color.clone(),
                 brand_color: span.brand_color.clone(),
                 device: span.device.clone(),
-                detail_title: detail_title.clone(),
-                url: url.clone(),
+                detail_title: span.detail_title.clone(),
+                url: span.url.clone(),
                 is_current,
             });
         }
@@ -301,10 +236,9 @@ pub fn compute_timeline_day_view(
     );
 
     // Add Idle / Gap blocks only where no Activity block already covers the interval
-    let activity_intervals: Vec<(i64, i64)> = blocks
-        .iter()
-        .map(|b| (b.start_at, b.end_at))
-        .collect();
+    let activity_intervals = union_intervals(
+        blocks.iter().map(|b| (b.start_at, b.end_at)).collect(),
+    );
 
     let mut idle_intervals: Vec<(i64, i64, String, Option<String>, bool)> = Vec::new();
     for state in state_rows {
@@ -315,7 +249,7 @@ pub fn compute_timeline_day_view(
         let device = devices
             .get(&state.source_id)
             .map(String::as_str)
-            .or_else(|| if is_live { local_os } else { None });
+            .or(if is_live { local_os } else { None });
         if !timeline_device_matches(scope, device) {
             continue;
         }
@@ -324,8 +258,8 @@ pub fn compute_timeline_day_view(
         if e <= s {
             continue;
         }
-        let unpaused = subtract_interval_set(&[(s, e)], pause_bounds(device));
-        let non_overlapping = subtract_interval_set(&unpaused, &activity_intervals);
+        let unpaused = subtract_union(&[(s, e)], pause_bounds(device));
+        let non_overlapping = subtract_union(&unpaused, &activity_intervals);
         for (ps, pe) in non_overlapping {
             if pe - ps >= MIN_IDLE_BLOCK_MS {
                 idle_intervals.push((
@@ -343,17 +277,17 @@ pub fn compute_timeline_day_view(
     idle_intervals.sort_by_key(|t| (t.0, t.1));
     let mut merged_idle: Vec<(i64, i64, String, Vec<String>, bool)> = Vec::new();
     for (s, e, label, dev, is_cur) in idle_intervals {
-        if let Some(last) = merged_idle.last_mut() {
-            if s <= last.1 + 60_000 {
-                last.1 = last.1.max(e);
-                last.4 = last.4 || is_cur;
-                if let Some(d) = dev {
-                    if !last.3.contains(&d) {
-                        last.3.push(d);
-                    }
-                }
-                continue;
+        if let Some(last) = merged_idle.last_mut()
+            && s <= last.1 + 60_000
+        {
+            last.1 = last.1.max(e);
+            last.4 = last.4 || is_cur;
+            if let Some(d) = dev
+                && !last.3.contains(&d)
+            {
+                last.3.push(d);
             }
+            continue;
         }
         merged_idle.push((s, e, label, dev.into_iter().collect(), is_cur));
     }
@@ -548,39 +482,6 @@ pub fn compute_week_timeline_view(
 
 // ---------- Internal Synthesis Helpers ----------
 
-fn is_dropped_by_privacy(privacy: &crate::privacy::PrivacyEngine, span: &EffectiveSpan) -> bool {
-    if let Some(url) = &span.url {
-        privacy.sanitize_web(url, span.detail_title.as_deref()).dropped
-    } else {
-        privacy
-            .sanitize_app(
-                &span.device,
-                &span.entity_key,
-                span.detail_title.as_deref(),
-                detect_browser_family(&span.entity_key).is_some(),
-            )
-            .dropped
-    }
-}
-
-fn sanitize_span_detail(
-    privacy: &crate::privacy::PrivacyEngine,
-    span: &EffectiveSpan,
-) -> (Option<String>, Option<String>) {
-    if let Some(url) = &span.url {
-        let res = privacy.sanitize_web(url, span.detail_title.as_deref());
-        (res.title, res.url)
-    } else {
-        let res = privacy.sanitize_app(
-            &span.device,
-            &span.entity_key,
-            span.detail_title.as_deref(),
-            detect_browser_family(&span.entity_key).is_some(),
-        );
-        (res.window_title, None)
-    }
-}
-
 fn synthesize_activity_blocks(
     spans: &[SanitizedSpan],
     visits: &[WebVisitItemView],
@@ -643,14 +544,13 @@ fn synthesize_activity_blocks(
                     if detour_end - cur.start_at > MULTI_DETOUR_MAX_MS {
                         break;
                     }
-                    if let Some(after) = ordered.get(j + 1) {
-                        if after.category_id == last.category_id
-                            && (after.start_at - detour_end) <= BLOCK_MERGE_GAP_MS
-                            && (after.end_at.max(last.end_at) - last.start_at) <= BLOCK_SOFT_MAX_MS
-                        {
-                            absorb_until = Some(j);
-                            break;
-                        }
+                    if let Some(after) = ordered.get(j + 1)
+                        && after.category_id == last.category_id
+                        && (after.start_at - detour_end) <= BLOCK_MERGE_GAP_MS
+                        && (after.end_at.max(last.end_at) - last.start_at) <= BLOCK_SOFT_MAX_MS
+                    {
+                        absorb_until = Some(j);
+                        break;
                     }
                 }
                 if let Some(end_idx) = absorb_until {
@@ -758,10 +658,10 @@ fn finalize_activity_block(
     let mut prev_entity: Option<&str> = None;
     for sp in &acc.spans {
         dev_set.insert(sp.device.clone());
-        if let Some(prev) = prev_entity {
-            if prev != sp.entity_key {
-                switch_count += 1;
-            }
+        if let Some(prev) = prev_entity
+            && prev != sp.entity_key
+        {
+            switch_count += 1;
         }
         prev_entity = Some(&sp.entity_key);
     }
@@ -869,10 +769,14 @@ fn aggregate_block_items(spans: &[SanitizedSpan]) -> Vec<TimelineBlockEntityItem
         if entry.browser_family.is_none() {
             entry.browser_family = sp.browser_family.clone();
         }
-        if let Some(t) = sp.detail_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if entry.best_title.as_ref().is_none_or(|(d, _)| dur > *d) {
-                entry.best_title = Some((dur, t.to_string()));
-            }
+        if let Some(t) = sp
+            .detail_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && entry.best_title.as_ref().is_none_or(|(d, _)| dur > *d)
+        {
+            entry.best_title = Some((dur, t.to_string()));
         }
         if entry.best_url.is_none() {
             entry.best_url = sp.url.clone();
@@ -905,7 +809,7 @@ fn aggregate_block_items(spans: &[SanitizedSpan]) -> Vec<TimelineBlockEntityItem
             }
         })
         .collect();
-    list.sort_by(|a, b| b.duration_sec.cmp(&a.duration_sec));
+    list.sort_by_key(|item| Reverse(item.duration_sec));
     list
 }
 
@@ -1070,7 +974,7 @@ fn build_day_summary(
             })
         })
         .collect();
-    category_donut.sort_by(|a, b| b.duration_sec.cmp(&a.duration_sec));
+    category_donut.sort_by_key(|category| Reverse(category.duration_sec));
 
     let top_entities = aggregate_block_items(spans).into_iter().take(8).collect();
 

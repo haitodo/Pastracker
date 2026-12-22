@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::subtract_interval_set;
 use crate::db::LocalStore;
 use crate::id::deterministic_session_id;
+pub use crate::models::ActiveWebSessionPayload;
 use crate::models::{IngestRecord, PauseState, RejectedRecordInfo, MAX_INTERVAL_MS};
 use crate::privacy::PrivacyRuleset;
 
@@ -19,17 +20,6 @@ pub const NATIVE_BRIDGE_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NATIVE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Chrome Native Messaging host -> extension single-message cap is 1 MiB.
 pub const MAX_HOST_RESPONSE_BYTES: usize = 960 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActiveWebSessionPayload {
-    pub url: String,
-    pub domain: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    pub start_at: i64,
-    #[serde(default)]
-    pub is_continued: u8,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeBridgeRequest {
@@ -328,11 +318,11 @@ pub fn handle_native_bridge_request(
 
             // Build full paused interval shield (historical + active pause)
             let mut paused = store.load_paused_intervals(now_ms - 30 * MAX_INTERVAL_MS)?;
-            if pause_state.is_paused {
-                if let Some(p_start) = pause_state.pause_started_at {
-                    let p_end = pause_state.pause_until.unwrap_or(now_ms + MAX_INTERVAL_MS);
-                    paused.push((p_start, p_end.max(now_ms + 60_000)));
-                }
+            if pause_state.is_paused
+                && let Some(p_start) = pause_state.pause_started_at
+            {
+                let p_end = pause_state.pause_until.unwrap_or(now_ms + MAX_INTERVAL_MS);
+                paused.push((p_start, p_end.max(now_ms + 60_000)));
             }
 
             let mut accepted_count = 0usize;
@@ -508,12 +498,14 @@ pub fn handle_native_bridge_request(
                             store.save_live_web_session(
                                 &source_id,
                                 &bf,
-                                &clean_url,
-                                &clean_domain,
-                                san.title.as_deref(),
-                                eff_start,
+                                ActiveWebSessionPayload {
+                                    url: clean_url,
+                                    domain: clean_domain,
+                                    title: san.title,
+                                    start_at: eff_start,
+                                    is_continued: act.is_continued,
+                                },
                                 now_ms,
-                                act.is_continued,
                             )?;
                         }
                     } else {

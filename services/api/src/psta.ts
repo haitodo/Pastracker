@@ -932,9 +932,9 @@ export function searchPstaV1(
         origin_visit_id: visitId,
       });
     } else if (kindCode === PSTA_KIND_APP_SESSION && !appDone) {
-      const sAt = Number(d.dv.getBigInt64(off + 20, true));
-      const eAt = Number(d.dv.getBigInt64(off + 28, true));
-      if (eAt <= opts.fromMs || sAt >= opts.toMs) continue;
+      const sAt = Math.max(opts.fromMs, Number(d.dv.getBigInt64(off + 20, true)));
+      const eAt = Math.min(opts.toMs, Number(d.dv.getBigInt64(off + 28, true)));
+      if (sAt >= eAt) continue;
 
       const flags = d.bytes[off + 1]!;
       const src = d.sources[d.dv.getUint16(off + 2, true)];
@@ -958,7 +958,7 @@ export function searchPstaV1(
         enc_window_title: title?.encTitleB64 ?? null,
         start_at: sAt,
         end_at: eAt,
-        active_ms: Math.max(0, eAt - sAt),
+        active_ms: eAt - sAt,
       });
     }
   }

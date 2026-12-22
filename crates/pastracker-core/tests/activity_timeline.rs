@@ -1,9 +1,12 @@
 use chrono::NaiveDate;
 use chrono_tz::Asia::Tokyo;
-use pastracker_core::analytics::{compute_activity_timeline, logical_day_bounds};
+use pastracker_core::analytics::{
+    compute_activity_timeline, compute_apps_sites_view_with_live, logical_day_bounds,
+};
+use pastracker_core::timeline_blocks::compute_timeline_day_view;
 use pastracker_core::{
-    ActivityTimelineEntryKind, ActivityTimelineLive, AppSessionRecord, DeviceScope, IngestRecord,
-    LocalStore,
+    ActivityTimelineEntryKind, ActivityTimelineLive, AppSessionRecord, DeviceScope, DeviceStateRecord,
+    IngestRecord, LocalStore, TimelineBlockKind,
 };
 
 const CUTOFF: u8 = 4;
@@ -48,6 +51,70 @@ fn visit(record_id: &str, domain: &str, path: &str, title: &str, visited_at: i64
         origin_kind: 0,
         origin_visit_id: None,
     }
+}
+
+#[test]
+fn a_live_idle_interval_extends_its_checkpoint_in_every_view() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let (start, _) = logical_day_bounds(date(), Tokyo, CUTOFF);
+    let now = start + 10 * MINUTE;
+    let idle_start = start + 2 * MINUTE;
+    store
+        .enqueue_and_cache_batch(
+            WINDOWS,
+            "windows",
+            None,
+            &[
+                app("editor", "windows:exe:editor.exe", "Editor", None, None, (start, now)),
+                IngestRecord::DeviceState {
+                    record_id: "checkpoint".into(),
+                    state_kind: "presence".into(),
+                    state: "away".into(),
+                    start_at: idle_start,
+                    end_at: idle_start + MINUTE,
+                    quality: 0,
+                    is_continued: 0,
+                },
+            ],
+        )
+        .unwrap();
+    let live = ActivityTimelineLive {
+        foreground: None,
+        states: vec![DeviceStateRecord {
+            record_id: "live".into(),
+            source_id: WINDOWS.into(),
+            state_kind: "presence".into(),
+            state: "away".into(),
+            start_at: idle_start,
+            end_at: now,
+            quality: 0,
+            is_continued: 0,
+        }],
+    };
+    let scope = DeviceScope::Windows;
+    let apps = compute_apps_sites_view_with_live(
+        &store, date(), "today", Tokyo, CUTOFF, scope, Some(&live),
+    )
+    .unwrap();
+    let timeline = compute_activity_timeline(
+        &store, date(), Tokyo, CUTOFF, scope, scope, now, Some(live.clone()),
+    )
+    .unwrap();
+    let day = compute_timeline_day_view(
+        &store, date(), Tokyo, CUTOFF, scope, scope, now, Some(live),
+    )
+    .unwrap();
+
+    assert_eq!(apps.total_sec, 120);
+    assert_eq!(timeline.active_sec, apps.total_sec);
+    assert_eq!(day.active_sec, apps.total_sec);
+    let mut idle = timeline.entries.iter().filter(|e| e.kind == ActivityTimelineEntryKind::Idle);
+    let entry = idle.next().unwrap();
+    assert_eq!((entry.start_at, entry.end_at), (idle_start, now));
+    assert!(entry.is_current && idle.next().is_none());
+    let block = day.blocks.iter().find(|b| b.kind == TimelineBlockKind::Idle).unwrap();
+    assert_eq!((block.start_at, block.end_at), (idle_start, now));
+    assert!(block.is_current);
 }
 
 #[test]
