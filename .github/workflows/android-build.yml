@@ -87,6 +87,15 @@ jobs:
           version_name="$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)"
           echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
 
+      - name: Verify WorkManager database initialization after R8
+        if: inputs.build_type == 'release'
+        shell: bash
+        working-directory: apps/android
+        run: |
+          # Room looks up this constructor before the application starts.
+          apkanalyzer dex code --class androidx.work.impl.WorkDatabase_Impl \
+            --method '<init>()V' app/build/outputs/apk/release/app-release-unsigned.apk > /dev/null
+
       - name: Sign and verify the release APK
         if: inputs.build_type == 'release'
         shell: bash
