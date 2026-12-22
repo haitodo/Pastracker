@@ -30,9 +30,13 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -350,6 +354,13 @@ internal enum class AppIcon {
     ArrowUp,
     ArrowDown,
     Fit,
+    Cloud,
+}
+
+private val CloudIconPath: Path by lazy {
+    PathParser()
+        .parsePathString("M5.2 13.5h8.1a3.2 3.2 0 0 0 .55-6.35A4.6 4.6 0 0 0 4.9 6.2a3.3 3.3 0 0 0 .3 7.3z")
+        .toPath()
 }
 
 @Composable
@@ -527,6 +538,22 @@ internal fun OutlineIcon(icon: AppIcon, tint: Color, modifier: Modifier = Modifi
                 line(4f, 20f, 9f, 20f)
                 line(20f, 15f, 20f, 20f)
                 line(20f, 20f, 15f, 20f)
+            }
+            AppIcon.Cloud -> {
+                val scale = size.minDimension / 18f
+                withTransform({
+                    translate(
+                        left = (size.width - size.minDimension) / 2f,
+                        top = (size.height - size.minDimension) / 2f + 0.75f * scale,
+                    )
+                    scale(scale, scale, Offset.Zero)
+                }) {
+                    drawPath(
+                        path = CloudIconPath,
+                        color = tint,
+                        style = Stroke(width = 1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+                }
             }
         }
     }

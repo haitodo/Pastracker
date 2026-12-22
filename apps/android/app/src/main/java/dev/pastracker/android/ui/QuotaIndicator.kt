@@ -1,6 +1,7 @@
 package dev.pastracker.android.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,6 +14,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -21,12 +23,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pastracker.android.collector.CloudSyncWorker
 import dev.pastracker.android.ui.components.AppIcon
 import dev.pastracker.android.ui.components.CompactAction
 import dev.pastracker.android.ui.components.ControlShape
+import dev.pastracker.android.ui.components.OutlineIcon
 import dev.pastracker.android.ui.components.PillShape
 import dev.pastracker.android.ui.components.SheetShape
 import dev.pastracker.android.ui.theme.LocalPastrackerColors
@@ -36,6 +40,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Locale
+
+private val TrailingPercentRegex = Regex("""(<?\d+(?:\.\d+)?%)$""")
+
+internal fun formatQuotaChipLabel(compact: String?): String {
+    val raw = compact?.trim().orEmpty()
+    if (raw.isEmpty() || raw == "—" || raw == "-" || raw.endsWith(" —")) return "—"
+    TrailingPercentRegex.find(raw)?.let { return it.groupValues[1] }
+    return raw
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,25 +85,66 @@ internal fun QuotaIndicator(revision: Int) {
         "ok" -> colors.statusLive
         else -> colors.textMuted
     }
-    val compact = info?.optString("compact") ?: "無料枠 —"
-    val message = info?.optString("message") ?: "使用量は未取得です"
+    val compact = info?.optString("compact")?.takeIf { it.isNotBlank() } ?: "無料枠 —"
+    val chipLabel = formatQuotaChipLabel(compact)
+    val message = info?.optString("message")?.takeIf { it.isNotBlank() } ?: "使用量は未取得です"
     val config = LocalConfiguration.current
     val narrow = config.screenWidthDp / config.fontScale < 380
     Box(
         Modifier
-            .widthIn(min = 48.dp, max = if (narrow) 70.dp else 104.dp)
-            .heightIn(min = 44.dp)
+            .heightIn(min = 40.dp)
+            .clip(ControlShape)
             .semantics { contentDescription = "無料枠 $compact。$message" }
             .clickable(role = Role.Button, onClickLabel = "無料枠の詳細") { open = true },
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            (if (narrow) compact.replace(" ", "\n") else compact) + if (alert) " !" else "",
-            modifier = Modifier.background(tone.copy(alpha = 0.11f), ControlShape)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            style = TabularStyle, fontSize = 11.sp, lineHeight = 14.sp, textAlign = TextAlign.Center,
-            color = if (alert) tone else colors.textPrimary, fontWeight = FontWeight.Medium,
-        )
+        Row(
+            modifier = Modifier
+                .widthIn(min = 44.dp, max = if (narrow) 82.dp else 112.dp)
+                .then(
+                    if (alert) {
+                        Modifier
+                            .background(tone.copy(alpha = 0.13f), ControlShape)
+                            .border(1.dp, tone.copy(alpha = 0.55f), ControlShape)
+                    } else {
+                        Modifier
+                            .background(colors.chipFace, ControlShape)
+                            .border(1.dp, colors.buttonEdge, ControlShape)
+                    },
+                )
+                .padding(horizontal = 7.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        ) {
+            OutlineIcon(AppIcon.Cloud, tone, Modifier.size(15.dp))
+            Text(
+                text = chipLabel,
+                modifier = Modifier.weight(1f, fill = false),
+                style = TabularStyle,
+                fontSize = 11.5.sp,
+                lineHeight = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = when {
+                    alert -> tone
+                    chipLabel == "—" -> colors.textMuted
+                    else -> colors.textPrimary
+                },
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (alert) {
+                Text(
+                    text = "!",
+                    style = TabularStyle,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tone,
+                    maxLines = 1,
+                )
+            }
+        }
     }
     if (!open) return
 
