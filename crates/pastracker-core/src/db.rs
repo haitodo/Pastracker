@@ -2203,7 +2203,11 @@ impl LocalStore {
         }
 
         tx.commit()?;
-        self.prune_old_cache(now_ms)?;
+        // Defer full-table cache pruning until the final page so multi-page pulls
+        // do not scan all cached tables on every page or fail a committed delta.
+        if !delta.has_more_batches {
+            let _ = self.prune_old_cache(now_ms);
+        }
         Ok(delta.records.len())
     }
 

@@ -372,16 +372,47 @@ impl Session<'_> {
     }
 
     fn pull(&mut self, auth: &str) -> Result<(), String> {
-        for page in 0..80 {
+        const MAX_PULL_PAGES: usize = 500;
+        const MAX_TRANSIENT_RETRIES: usize = 2;
+        let mut retried_cpu = false;
+        let mut last_progress: Option<(i64, i64, String)> = None;
+        let mut page = 0usize;
+        while page < MAX_PULL_PAGES {
             let now = now_utc_ms();
             let url = SansIoSync::build_pull_url_with_opts(
                 self.store,
                 self.base_url,
                 Some(self.source_id),
                 now,
-                page == 0,
+                page == 0 && !retried_cpu,
             )?;
-            let resp = (self.send)("GET", &url, &[("Authorization", auth)], None)?;
+            let mut attempt = 0usize;
+            let resp = loop {
+                match (self.send)("GET", &url, &[("Authorization", auth)], None) {
+                    Ok(resp) if !retried_cpu && resp.status >= 500 && resp.body.contains("1102") => {
+                        retried_cpu = true;
+                        pastracker_core::sync::cpu_retry(self.store, "", "");
+                        break None;
+                    }
+                    Ok(resp)
+                        if matches!(resp.status, 502..=504) && attempt < MAX_TRANSIENT_RETRIES =>
+                    {
+                        attempt += 1;
+                        #[cfg(not(test))]
+                        thread::sleep(Duration::from_millis(attempt as u64 * 500));
+                    }
+                    Ok(resp) => break Some(resp),
+                    Err(_) if attempt < MAX_TRANSIENT_RETRIES => {
+                        attempt += 1;
+                        #[cfg(not(test))]
+                        thread::sleep(Duration::from_millis(attempt as u64 * 500));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let Some(resp) = resp else {
+                continue;
+            };
             let summary = SansIoSync::apply_pull_delta_detailed(
                 self.store,
                 self.keyring,
@@ -393,6 +424,16 @@ impl Session<'_> {
             if !summary.has_more_batches {
                 return Ok(());
             }
+            let progress = (
+                summary.latest_batch_seq,
+                summary.latest_meta_seq,
+                summary.pull_cursor.unwrap_or_default(),
+            );
+            if last_progress.as_ref() == Some(&progress) {
+                return Err("受信が進まないため中断しました。時間をおいて再試行してください".into());
+            }
+            last_progress = Some(progress);
+            page += 1;
         }
         Err("未受信のログがあります。次の同期で続きを受信します".into())
     }
@@ -872,5 +913,74 @@ mod tests {
             store.get_kv("last_pull_batch_seq").unwrap().as_deref(),
             Some("45")
         );
+    }
+
+    #[test]
+    fn pull_drains_over_80_pages_recovers_from_1102_and_aborts_when_stalled() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let keys = E2eeKeyring::from_secret("test-secret").unwrap();
+        let now = now_utc_ms();
+        store.set_kv("cpu_batch", &format!("[{now},20]")).unwrap();
+        let mut seq = 0i64;
+        let mut hit_1102 = false;
+        let mut saw_backoff_5 = false;
+        let res = sync(
+            &store,
+            "desktop",
+            "https://test",
+            None,
+            Some("app"),
+            &keys,
+            &mut |_, url, _, _| {
+                assert!(url.contains("/v1/sync/pull?"));
+                if seq == 5 && !hit_1102 {
+                    hit_1102 = true;
+                    return response(503, json!({"code":1102}));
+                }
+                if hit_1102 && seq == 5 {
+                    assert!(url.contains("page_records=5"));
+                    saw_backoff_5 = true;
+                }
+                seq += 1;
+                response(
+                    200,
+                    json!({
+                        "latest_batch_seq": seq,
+                        "has_more_batches": seq < 120,
+                        "records": []
+                    }),
+                )
+            },
+        )
+        .unwrap();
+        assert!(hit_1102 && saw_backoff_5);
+        assert_eq!(res.latest_batch_seq, 120);
+
+        // Stalled server returning identical progress aborts instead of looping 500 times
+        let mut calls = 0;
+        let err = sync(
+            &store,
+            "desktop",
+            "https://test",
+            None,
+            Some("app"),
+            &keys,
+            &mut |_, _, _, _| {
+                calls += 1;
+                response(
+                    200,
+                    json!({
+                        "latest_batch_seq": 120,
+                        "latest_meta_seq": 0,
+                        "pull_cursor": "121-1-0-1-aa",
+                        "has_more_batches": true,
+                        "records": []
+                    }),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err.contains("受信が進まない"));
     }
 }

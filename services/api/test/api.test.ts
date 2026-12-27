@@ -328,6 +328,192 @@ describe("Free-tier guard and archive integrity", () => {
     expect(all.find(r=>r.record_id==="state")?.end_at).toBe(old+4000);
   });
 
+  it("coalesces alternating multi-source batches, skips empty heartbeats, isolates wide gaps, and keeps cursors stable across concurrent uploads", async () => {
+    const { env, raw, appToken, keyring } = await setupEnv();
+    const base = Date.UTC(2026, 11, 20, 9, 0, 0);
+    const post = (path: string, token: string, payload: unknown) =>
+      worker.fetch(new Request(`https://test/v1/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }), env);
+    const winRes = await post("admin/sources", appToken, {
+      device_id: "dev-win", device_name: "PC", name: "PC", os: "windows",
+      device_type: "desktop", source_id: "src-win", source_type: "windows_os",
+    });
+    const { token_once: winTok } = await winRes.json() as { token_once: string };
+    const andRes = await post("admin/sources", appToken, {
+      device_id: "dev-and", device_name: "Phone", name: "Phone", os: "android",
+      device_type: "mobile", source_id: "src-and", source_type: "android_usage",
+    });
+    const { token_once: andTok } = await andRes.json() as { token_once: string };
+
+    // 1. Seed 100 alternating small batches across windows_os + browser_ext + empty heartbeats + Android
+    //    plus overlapping long-running checkpoints. Previously this required >100 pages!
+    const expectedIds = new Set<string>();
+    const longStart = base;
+    for (let i = 0; i < 30; i++) {
+      const t = base + i * 3 * 60_000;
+      const appId = `win-app-${i}`;
+      const webId = `web-visit-${i}`;
+      expectedIds.add(appId);
+      expectedIds.add(webId);
+      const longId = "win-long-session";
+      expectedIds.add(longId);
+      const res = await worker.fetch(new Request("https://test/v2/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${winTok}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 3,
+          batches: [
+            {
+              batch_id: `b-win-${i}`,
+              source_id: "src-win",
+              records: [
+                keyring.encryptAppSessionRecord({
+                  record_id: longId, os: "windows",
+                  app_key: "windows:exe:code.exe", app_name: "VS Code",
+                  start_at: longStart, end_at: t + 60_000,
+                }),
+                keyring.encryptAppSessionRecord({
+                  record_id: appId, os: "windows",
+                  app_key: "windows:exe:terminal.exe", app_name: "Terminal",
+                  start_at: t + 1_000, end_at: t + 30_000,
+                }),
+              ],
+            },
+            {
+              batch_id: `b-web-${i}`,
+              source_id: "src-browser",
+              source_type: "browser_ext",
+              records: [
+                keyring.encryptWebVisitRecord({
+                  record_id: webId, url: `https://example.org/p/${i}`,
+                  domain: "example.org", visited_at: t + 2_000, origin_kind: 0,
+                }),
+              ],
+            },
+            {
+              batch_id: `b-hb-${i}`,
+              source_id: "src-browser",
+              source_type: "browser_ext",
+              records: [],
+              coverage: [{ stream_kind: "web_session", through_at: t + 5_000, status: "ok" }],
+            },
+          ],
+        }),
+      }), env);
+      expect(res.status).toBe(200);
+      if (i % 3 === 0) {
+        await post("ingest", andTok, {
+          schema_version: 3,
+          batch_id: `b-and-${i}`,
+          source_id: "src-and",
+          records: [
+            keyring.encryptAppSessionRecord({
+              record_id: `and-app-${i}`, os: "android",
+              app_key: "android:dev.test", app_name: "Test",
+              start_at: t, end_at: t + 10_000,
+            }),
+          ],
+        });
+      }
+    }
+    // Add a pending icon meta row to verify deferMeta avoids repeating icon payloads on cursor pages
+    raw.prepare("INSERT INTO apps(app_tag,enc_icon_meta,icon_updated_at,updated_at,meta_seq) VALUES(?,zeroblob(15000),1,1,1)")
+      .run(new Uint8Array(16).fill(9));
+
+    // Also add a delayed backfill batch 8 hours later (> MAX_MERGE_GAP_MS) so we verify gap isolation
+    const lateTs = base + 8 * 3_600_000;
+    expectedIds.add("win-late-1");
+    await post("ingest", winTok, {
+      schema_version: 3,
+      batch_id: "b-win-late",
+      source_id: "src-win",
+      records: [
+        keyring.encryptAppSessionRecord({
+          record_id: "win-late-1", os: "windows",
+          app_key: "windows:exe:notepad.exe", app_name: "Notepad",
+          start_at: lateTs, end_at: lateTs + 10_000,
+        }),
+      ],
+    });
+
+    // Pull as Android (excluding src-and), injecting a brand-new upload mid-cursor!
+    let sinceBatch = 0;
+    let sinceMeta = 0;
+    let cursor = "";
+    let pages = 0;
+    let injectedMidPull = false;
+    const pulled = new Map<string, number>();
+    let pulledIcons = 0;
+    for (; pages < 20; pages++) {
+      const qs = `paged=1&since_batch_seq=${sinceBatch}&since_meta_seq=${sinceMeta}&exclude_source_id=src-and`
+        + (cursor ? `&cursor=${cursor}` : "")
+        + (pages === 0 ? "&include_storage=1" : "&page_records=40");
+      const res = await worker.fetch(new Request(`https://test/v1/sync/pull?${qs}`, {
+        headers: { authorization: `Bearer ${appToken}` },
+      }), env);
+      expect(res.status).toBe(200);
+      const data = await res.json<{
+        latest_batch_seq: number;
+        latest_meta_seq: number;
+        pull_cursor?: string;
+        has_more_batches: boolean;
+        records: Array<{ record: { record_id: string } }>;
+        apps_meta: Array<{ meta_seq: number }>;
+      }>();
+      // Pull stays capped at 20 records/page (5 on include_storage=1) for Workers 10ms CPU headroom.
+      expect(data.records.length).toBeLessThanOrEqual(pages === 0 ? 5 : 20);
+      if (cursor) {
+        // Mid-cursor pages defer heavy metadata/icons so they never re-read icon blobs
+        expect(data.apps_meta).toHaveLength(0);
+      }
+      for (const item of data.records) {
+        pulled.set(item.record.record_id, (pulled.get(item.record.record_id) ?? 0) + 1);
+      }
+      pulledIcons += data.apps_meta.length;
+      sinceBatch = data.latest_batch_seq;
+      sinceMeta = data.latest_meta_seq;
+      cursor = data.pull_cursor ?? "";
+      if (!injectedMidPull && cursor) {
+        injectedMidPull = true;
+        expectedIds.add("win-concurrent-1");
+        await post("ingest", winTok, {
+          schema_version: 3,
+          batch_id: "b-win-concurrent",
+          source_id: "src-win",
+          records: [
+            keyring.encryptAppSessionRecord({
+              record_id: "win-concurrent-1", os: "windows",
+              app_key: "windows:exe:calc.exe", app_name: "Calc",
+              start_at: lateTs + 60_000, end_at: lateTs + 90_000,
+            }),
+          ],
+        });
+      }
+      if (!data.has_more_batches) break;
+    }
+
+    // 101 batches (including 30 heartbeats, 10 excluded Android batches, 30 overlapping checkpoints)
+    // completed in just a handful of pages with zero missed records and zero duplicates!
+    expect(pages).toBeLessThan(10);
+    expect(pulledIcons).toBe(1);
+    expect(new Set(pulled.keys())).toEqual(expectedIds);
+    for (const [id, count] of pulled.entries()) {
+      expect(count, `unexpected duplicate pull for ${id}`).toBe(1);
+    }
+
+    // Legacy 4-part cursor compatibility: resumes a single batch without error
+    const firstBatch = raw.prepare("SELECT batch_seq FROM ingest_batches WHERE accepted_count > 0 ORDER BY batch_seq ASC LIMIT 1")
+      .get() as { batch_seq: number };
+    const legacyCursorRes = await worker.fetch(new Request(
+      `https://test/v1/sync/pull?paged=1&since_batch_seq=0&cursor=${firstBatch.batch_seq}-0-${longStart}-00`,
+      { headers: { authorization: `Bearer ${appToken}` } },
+    ), env);
+    expect(legacyCursorRes.status).toBe(200);
+  });
+
   it("advances metadata only through a shared prefix, even for large icons", async () => {
     const {env,raw,appToken} = await fixture();
     for(let i=1; i<=6; i++) {

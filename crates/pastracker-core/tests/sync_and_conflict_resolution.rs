@@ -50,22 +50,32 @@ fn partial_pull_is_resumable_and_a_failed_page_does_not_advance_it() {
 
     let first = apply(serde_json::json!({
         "latest_batch_seq": 41, "latest_meta_seq": 8, "has_more_batches": true,
-        "pull_cursor": "42-0-1700000000000-abcd", "records": []
+        "pull_cursor": "42-1-0-1700000000000-abcd", "records": []
     })).unwrap();
     assert!(first.has_more_batches);
+    assert_eq!(first.pull_cursor.as_deref(), Some("42-1-0-1700000000000-abcd"));
     let resume = url();
     assert!(resume.contains("since_batch_seq=41&since_meta_seq=8"));
-    assert!(resume.contains("&cursor=42-0-1700000000000-abcd"));
+    assert!(resume.contains("&cursor=42-1-0-1700000000000-abcd"));
 
     assert!(apply(serde_json::json!({
         "latest_batch_seq": 42, "records": [{"record":{"kind":"invalid"}}]
     })).is_err());
     assert_eq!(url(), resume);
-    apply(serde_json::json!({
+    let done = apply(serde_json::json!({
         "latest_batch_seq": 42, "latest_meta_seq": 9, "records": []
     })).unwrap();
+    assert!(done.pull_cursor.is_none());
     assert!(!url().contains("&cursor="));
     assert!(url().contains("since_batch_seq=42&since_meta_seq=9"));
+
+    // Pulls stay capped at 20 rows even when ingest hint is 40, and cold-start min_ts is hour-aligned.
+    db.set_kv("cpu_batch", &format!("[{now},40]")).unwrap();
+    assert!(!url().contains("&page_records="));
+    db.set_kv("last_pull_batch_seq", "0").unwrap();
+    let cold_a = SansIoSync::build_pull_url_with_opts(&db, "https://example.com", None, now, false).unwrap();
+    let cold_b = SansIoSync::build_pull_url_with_opts(&db, "https://example.com", None, now + 500, false).unwrap();
+    assert_eq!(cold_a, cold_b);
 }
 
 #[test]

@@ -209,6 +209,8 @@ pub struct AppliedPullSummary {
     pub has_more_batches: bool,
     pub latest_batch_seq: i64,
     pub latest_meta_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_cursor: Option<String>,
 }
 
 pub fn normalize_cloud_base_url(input: &str) -> Option<String> {
@@ -1627,8 +1629,9 @@ impl SansIoSync {
             url.push_str(&cursor);
         }
         // Fast cold-start catchup: local SQLite cache only retains 30 days, so skip >31-day batches!
+        // Floor to the UTC hour boundary so multi-page cold starts keep a stable `min_ts`.
         if since_batch == 0 && now_ms > 31 * 86_400_000 {
-            let min_ts = now_ms - 31 * 86_400_000;
+            let min_ts = ((now_ms - 31 * 86_400_000) / 3_600_000) * 3_600_000;
             url.push_str(&format!("&min_ts={min_ts}"));
         }
         if include_storage {
@@ -1827,6 +1830,7 @@ impl SansIoSync {
             has_more_batches: dec_delta.has_more_batches,
             latest_batch_seq: dec_delta.latest_batch_seq,
             latest_meta_seq: dec_delta.latest_meta_seq,
+            pull_cursor: dec_delta.pull_cursor,
         })
     }
 

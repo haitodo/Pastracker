@@ -1,5 +1,6 @@
 package dev.pastracker.android.collector
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -38,6 +39,10 @@ class CloudSyncWorker(
     override suspend fun doWork(): Result {
         val um = applicationContext.getSystemService(UserManager::class.java)
         if (um != null && !um.isUserUnlocked) return Result.retry()
+        // KeystoreVault requires an unlocked device; retry after unlock instead
+        // of mistaking locked-screen decryption failure for unconfigured tokens.
+        val km = applicationContext.getSystemService(KeyguardManager::class.java)
+        if (km != null && km.isDeviceLocked) return Result.retry()
 
         val res = withContext(Dispatchers.IO) { syncAutomatically(applicationContext) }
         return if (res.ok || res.skipped || res.deferred) Result.success() else Result.retry()
@@ -339,22 +344,25 @@ class CloudSyncWorker(
                     }
                 },
                 pull = { token ->
-                    for (page in 0 until 80) {
-                        val pullUrl = NativeBridge.nativeBuildPullUrl(
-                            dbPath, baseUrl, sourceId,
-                            replayIcons = replayIcons && page == 0,
-                            includeStorage = page == 0,
-                        )
-                        check(pullUrl.isNotEmpty()) { "受信の準備に失敗しました" }
-                        val pullReq = Request.Builder()
-                            .url(pullUrl)
-                            .header("Authorization", "Bearer $token")
-                            .get()
-                            .build()
-
-                        val hasMore = httpClient.newCall(pullReq).execute().use { resp ->
-                            check(resp.isSuccessful) { "HTTP ${resp.code}" }
-                            val deltaText = resp.body?.string() ?: error("受信データが空です")
+                    drainPullPages(
+                        onCpuLimit = { NativeBridge.nativeCpuRetry(dbPath, "", "") },
+                        fetchPage = { page, includeStorage ->
+                            val pullUrl = NativeBridge.nativeBuildPullUrl(
+                                dbPath, baseUrl, sourceId,
+                                replayIcons = replayIcons && page == 0,
+                                includeStorage = includeStorage,
+                            )
+                            check(pullUrl.isNotEmpty()) { "受信の準備に失敗しました" }
+                            val pullReq = Request.Builder()
+                                .url(pullUrl)
+                                .header("Authorization", "Bearer $token")
+                                .get()
+                                .build()
+                            httpClient.newCall(pullReq).execute().use { resp ->
+                                PullHttpResponse(resp.code, resp.body?.string().orEmpty())
+                            }
+                        },
+                        applyPage = { deltaText ->
                             val summaryRaw = NativeBridge.nativeApplyPullDeltaJson(
                                 dbPath,
                                 masterKey,
@@ -365,13 +373,15 @@ class CloudSyncWorker(
                                 "復号または保存に失敗しました。PC と共通のマスターキーを確認してください"
                             }
                             val summary = JSONObject(summaryRaw)
-                            pulledRecords += summary.getInt("records_applied")
-                            latestBatchSeq = summary.getLong("latest_batch_seq")
-                            summary.getBoolean("has_more_batches")
-                        }
-                        if (!hasMore) break
-                        check(page < 79) { "未受信のログがあります。次の同期で続きを受信します" }
-                    }
+                            PullPageOutcome(
+                                recordsApplied = summary.getInt("records_applied"),
+                                latestBatchSeq = summary.getLong("latest_batch_seq"),
+                                latestMetaSeq = summary.optLong("latest_meta_seq", 0L),
+                                pullCursor = if (summary.isNull("pull_cursor")) "" else summary.optString("pull_cursor", ""),
+                                hasMore = summary.getBoolean("has_more_batches"),
+                            )
+                        },
+                    )
                 },
             )
 

@@ -69,4 +69,89 @@ class SyncPhasesTest {
         assertTrue(receiveOnly.message.contains("受信 0件 (seq #52)"))
         assertTrue(receiveOnly.message.contains("ログ送信なし"))
     }
+
+    @Test
+    fun drainPullPagesCompletesLargeBacklogAndRecoversFromCpu1102AndTransientGlitches() {
+        var cpuBackoffs = 0
+        var page = 0
+        var failed1102 = false
+        var failedIo = false
+        var failed503 = false
+        val summary = runSyncPhases(
+            null, "read",
+            pushLogs = { throw AssertionError() },
+            pushSettings = {},
+            pull = {
+                drainPullPages(
+                    sleepMs = {},
+                    onCpuLimit = { cpuBackoffs++ },
+                    fetchPage = { p, includeStorage ->
+                        if (p == 0 && !failed1102) {
+                            assertTrue(includeStorage)
+                            failed1102 = true
+                            return@drainPullPages PullHttpResponse(503, """{"code":1102}""")
+                        }
+                        if (p == 0 && failed1102) {
+                            assertFalse(includeStorage)
+                        }
+                        if (p == 10 && !failedIo) {
+                            failedIo = true
+                            throw IOException("reset")
+                        }
+                        if (p == 50 && !failed503) {
+                            failed503 = true
+                            return@drainPullPages PullHttpResponse(503, """{"error":"temporary"}""")
+                        }
+                        PullHttpResponse(200, "page-$p")
+                    },
+                    applyPage = {
+                        page++
+                        PullPageOutcome(
+                            recordsApplied = 2,
+                            latestBatchSeq = page.toLong(),
+                            latestMetaSeq = 0L,
+                            pullCursor = "",
+                            hasMore = page < 120,
+                        )
+                    },
+                )
+            },
+        )
+        assertTrue(summary.ok)
+        assertEquals(1, cpuBackoffs)
+        assertEquals(240, summary.pulledRecords)
+        assertTrue(summary.message.contains("seq #120"))
+    }
+
+    @Test
+    fun drainPullPagesAbortsImmediatelyWhenProgressStalls() {
+        var calls = 0
+        val summary = runSyncPhases(
+            null, "read",
+            pushLogs = { throw AssertionError() },
+            pushSettings = {},
+            pull = {
+                drainPullPages(
+                    sleepMs = {},
+                    onCpuLimit = {},
+                    fetchPage = { _, _ ->
+                        calls++
+                        PullHttpResponse(200, "stalled")
+                    },
+                    applyPage = {
+                        PullPageOutcome(
+                            recordsApplied = 0,
+                            latestBatchSeq = 10L,
+                            latestMetaSeq = 2L,
+                            pullCursor = "11-1-0-1000-abcd",
+                            hasMore = true,
+                        )
+                    },
+                )
+            },
+        )
+        assertFalse(summary.ok)
+        assertEquals(2, calls)
+        assertTrue(summary.message.contains("受信が進まない"))
+    }
 }
