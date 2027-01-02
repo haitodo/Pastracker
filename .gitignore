@@ -15,11 +15,14 @@
 **/.keys/
 .secrets/
 **/.secrets/
+.android-signing/
+**/.android-signing/
 *.pem
 *.key
 *.p8
 *.p12
 *.pfx
+*.pass
 *.jks
 *.keystore
 *.pk8
